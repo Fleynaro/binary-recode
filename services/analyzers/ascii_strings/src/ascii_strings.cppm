@@ -6,6 +6,7 @@ export module analyzer_ascii_strings;
 import analyzer;
 import analyzer_ascii_string_model;
 import recode.observability.telemetry;
+import recode.core;
 import std;
 
 // Original Ghidra sources:
@@ -60,6 +61,170 @@ struct DataOverlapState {
     bool undefined{};
     /// Whether at least one overlapping object carries a defined interpretation.
     bool defined{};
+};
+
+/// Provenance assigned by `LegacyAnalysisAdapter` to this analyzer's durable selected string objects.
+constexpr std::string_view ascii_string_data_provenance{"legacy-analysis:13:ASCII Strings"};
+
+/// Merges selected persisted data roots with the local PE-context overlap view using one range cursor.
+/// Address order matches the string scan, so this retains only one page and the immediately preceding root.
+class PersistedDataObjectOverlapCursor final {
+public:
+    PersistedDataObjectOverlapCursor(const AnalysisContext& context, recode::core::AddressRange range)
+        : query_(context.project_query()), source_(context.project_model_read_source()), range_(std::move(range)) {}
+
+    /// Classifies persisted selected data objects intersecting one ascending scan range.
+    [[nodiscard]] std::expected<DataOverlapState, std::string> overlap(Address start, Address end) {
+        if (query_ == nullptr && (!source_ || !source_->data_object_range_page))
+            return DataOverlapState{};
+        if (start > end || !range_.contains(recode::core::Address{ram_space_, start}) ||
+            !range_.contains(recode::core::Address{ram_space_, end}))
+            return std::unexpected(std::string{"ASCII string data query escaped its mapped memory region"});
+        if (!initialized_) {
+            if (const auto initialized = initialize_predecessor(); !initialized)
+                return std::unexpected(initialized.error());
+            initialized_ = true;
+        }
+
+        DataOverlapState result;
+        for (const auto& previous : predecessors_)
+            include_overlap(result, previous, start, end);
+        if (previous_)
+            include_overlap(result, *previous_, start, end);
+
+        for (;;) {
+            if (page_index_ >= page_.size()) {
+                if (!page_has_more_)
+                    break;
+                if (const auto loaded = load_page(); !loaded)
+                    return std::unexpected(loaded.error());
+                if (page_.empty())
+                    break;
+            }
+            const auto& current = page_[page_index_];
+            if (current.start > end)
+                break;
+            include_overlap(result, current, start, end);
+            previous_ = current;
+            ++page_index_;
+        }
+        return result;
+    }
+
+private:
+    struct CompactDataObject final {
+        Address start{};
+        Address end{};
+        bool undefined{};
+        bool defined{};
+        bool owned_by_ascii_strings{};
+    };
+
+    [[nodiscard]] static CompactDataObject compact(const recode::core::DataObject& object) {
+        std::string_view type = object.type.value();
+        constexpr std::string_view canonical_prefix{"type."};
+        if (type.starts_with(canonical_prefix))
+            type.remove_prefix(canonical_prefix.size());
+        const bool undefined = type.starts_with("undefined");
+        return CompactDataObject{object.range.start.offset, object.range.end.offset, undefined, !undefined,
+                                 object.provenance == ascii_string_data_provenance};
+    }
+
+    static void include_overlap(DataOverlapState& state, const CompactDataObject& object, Address start,
+                                Address end) noexcept {
+        if (object.start > end || object.end < start)
+            return;
+        // A prior selected string from this same analyzer is its previous output, not an external Listing barrier.
+        // Treating its alignment padding as defined data makes repeated scans alternate between padded and
+        // unpadded extents (for example, 0x1B and 0x1E bytes). Other producer/user objects remain barriers.
+        if (object.owned_by_ascii_strings)
+            return;
+        state.undefined = state.undefined || object.undefined;
+        state.defined = state.defined || object.defined;
+    }
+
+    [[nodiscard]] std::expected<void, std::string> initialize_predecessor() {
+        const std::array probes{range_.start};
+        std::expected<std::vector<recode::core::DataObject>, std::string> covering;
+        if (query_ != nullptr) {
+            auto rows = query_->data_objects_covering_addresses(probes);
+            if (!rows)
+                return std::unexpected(rows.error().message);
+            covering = std::move(*rows);
+        } else if (source_ && source_->data_objects_covering_addresses) {
+            covering = source_->data_objects_covering_addresses(probes);
+        } else {
+            covering = std::vector<recode::core::DataObject>{};
+        }
+        if (!covering)
+            return std::unexpected(covering.error());
+        if (covering->size() > 1U)
+            return std::unexpected(std::string{"Mapped range start has multiple selected covering data objects"});
+        for (const auto& object : *covering) {
+            if (!object.range.contains(range_.start) || object.selection != recode::core::CandidateSelectionState::selected)
+                return std::unexpected(std::string{"Covering data-object query returned an unrelated root"});
+            predecessors_.push_back(compact(object));
+        }
+        page_has_more_ = true;
+        return {};
+    }
+
+    [[nodiscard]] std::expected<void, std::string> load_page() {
+        constexpr std::size_t page_limit =
+            recode::core::contracts::maximum_project_model_enumeration_page_size;
+        std::expected<recode::core::contracts::ProjectModelDataObjectRangePage, std::string> queried;
+        if (query_ != nullptr) {
+            auto page = query_->data_objects_in_range_page(range_, page_cursor_, page_limit);
+            if (!page)
+                return std::unexpected(page.error().message);
+            queried = std::move(*page);
+        } else {
+            queried = source_->data_object_range_page(range_, page_cursor_, page_limit);
+        }
+        if (!queried)
+            return std::unexpected(queried.error());
+        auto page = std::move(*queried);
+        if (page.objects.size() > page_limit)
+            return std::unexpected(std::string{"ASCII string data-object page exceeds its bound"});
+        page_.clear();
+        page_.reserve(page.objects.size());
+        std::optional<recode::core::Address> previous_start = page_cursor_;
+        for (const auto& object : page.objects) {
+            if (!range_.contains(object.range.start) || object.range.start.space != object.range.end.space ||
+                object.range.start.offset > object.range.end.offset ||
+                object.selection != recode::core::CandidateSelectionState::selected ||
+                (previous_start && object.range.start <= *previous_start))
+                return std::unexpected(std::string{"ASCII string data-object page is malformed or unordered"});
+            previous_start = object.range.start;
+            page_.push_back(compact(object));
+        }
+        if (page.objects.empty()) {
+            if (page.has_more || page.next_cursor)
+                return std::unexpected(std::string{"ASCII string data-object page has an invalid empty cursor"});
+            page_has_more_ = false;
+            page_index_ = 0U;
+            return {};
+        }
+        if (!page.next_cursor || *page.next_cursor != page.objects.back().range.start ||
+            (page_cursor_ && page.next_cursor->offset <= page_cursor_->offset))
+            return std::unexpected(std::string{"ASCII string data-object page returned an invalid cursor"});
+        page_cursor_ = page.next_cursor;
+        page_has_more_ = page.has_more;
+        page_index_ = 0U;
+        return {};
+    }
+
+    const recode::core::contracts::IProjectQuery* query_{};
+    std::shared_ptr<const ProjectModelReadSource> source_;
+    recode::core::AddressSpaceId ram_space_{"ram"};
+    recode::core::AddressRange range_;
+    std::vector<CompactDataObject> predecessors_;
+    std::vector<CompactDataObject> page_;
+    std::optional<CompactDataObject> previous_;
+    std::optional<recode::core::Address> page_cursor_;
+    std::size_t page_index_{};
+    bool page_has_more_{};
+    bool initialized_{};
 };
 
 /// Represents a mapped inclusive span that Ghidra's PE importer owns as typed resource data.
@@ -233,6 +398,8 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
     std::size_t strings_added = 0;
     std::size_t contained_strings_replaced = 0;
     std::size_t duplicate_strings = 0;
+    bool project_data_query_failed = false;
+    std::string project_data_query_error;
     std::vector<std::string> address_samples;
     constexpr std::size_t maximum_address_samples = 16U;
     if (!context.options().ascii_strings) {
@@ -320,6 +487,16 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
     }
     // The shared context imports Ghidra's typed PE header Data; resource payloads remain indexed locally.
     const auto resource_ranges = imported_resource_ranges(context);
+    const auto project_data_overlap = [&](PersistedDataObjectOverlapCursor& cursor, Address start,
+                                          Address end) -> std::expected<DataOverlapState, std::string> {
+        auto result = overlapping_data(context, start, end);
+        const auto persisted = cursor.overlap(start, end);
+        if (!persisted)
+            return std::unexpected(persisted.error());
+        result.undefined = result.undefined || persisted->undefined;
+        result.defined = result.defined || persisted->defined;
+        return result;
+    };
     constexpr std::uint64_t progress_interval = 4U * 1024U * 1024U;
     std::uint64_t completed_searchable_bytes = 0U;
     std::uint64_t last_reported_searchable_bytes = 0U;
@@ -361,6 +538,16 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
             completed_searchable_bytes = saturated_add(region_progress_base, region.size);
             continue;
         }
+        if (region.size == 0U || region.size - 1U > std::numeric_limits<Address>::max() - region.start) {
+            project_data_query_failed = true;
+            project_data_query_error = "ASCII string scan received an invalid mapped memory range";
+            break;
+        }
+        const Address region_end = region.start + region.size - 1U;
+        const recode::core::AddressSpaceId ram_space{"ram"};
+        const recode::core::AddressRange project_range{recode::core::Address{ram_space, region.start},
+                                                       recode::core::Address{ram_space, region_end}};
+        PersistedDataObjectOverlapCursor ascii_data_cursor{context, project_range};
         std::size_t offset = 0;
         while (offset < bytes->size()) {
             if (cancellation.is_cancelled()) {
@@ -400,7 +587,14 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                 ++resource_payload_candidate_overlaps;
                 continue;
             }
-            const auto candidate_data = overlapping_data(context, start, start + unpadded_size - 1U);
+            const auto candidate_data_result =
+                project_data_overlap(ascii_data_cursor, start, start + unpadded_size - 1U);
+            if (!candidate_data_result) {
+                project_data_query_failed = true;
+                project_data_query_error = candidate_data_result.error();
+                break;
+            }
+            const auto candidate_data = *candidate_data_result;
             std::uint64_t size = unpadded_size;
             if (terminated && context.options().ascii_require_null_termination && end_alignment > 1U) {
                 const auto remainder = (start + size) % end_alignment;
@@ -421,7 +615,14 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                         // valid padding; explicit defined data, instructions, and imported resources remain barriers.
                         const bool instruction_blocked =
                             context.instruction_range_overlaps(padding_start, padding_end);
-                        const auto data_overlap = overlapping_data(context, padding_start, padding_end);
+                        const auto data_overlap_result =
+                            project_data_overlap(ascii_data_cursor, padding_start, padding_end);
+                        if (!data_overlap_result) {
+                            project_data_query_failed = true;
+                            project_data_query_error = data_overlap_result.error();
+                            break;
+                        }
+                        const auto data_overlap = *data_overlap_result;
                         const bool resource_blocked =
                             overlaps_resource_payload(resource_ranges, padding_start, padding_end);
                         alignment_padding_instruction_blocked += instruction_blocked ? 1U : 0U;
@@ -486,8 +687,13 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
             }
         }
 
+        if (project_data_query_failed) {
+            break;
+        }
+
         // Windows PE programs use a two-byte wide-character ABI, so Ghidra's default StringSearcher also runs
         // UTF-16 matchers even when its optional all-character-widths setting is disabled.
+        PersistedDataObjectOverlapCursor wide_data_cursor{context, project_range};
         std::size_t wide_offset = 0U;
         while (wide_offset + 1U < bytes->size()) {
             if (cancellation.is_cancelled()) {
@@ -553,7 +759,14 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                 }
                 continue;
             }
-            const auto candidate_data = overlapping_data(context, start, start + unpadded_size - 1U);
+            const auto candidate_data_result =
+                project_data_overlap(wide_data_cursor, start, start + unpadded_size - 1U);
+            if (!candidate_data_result) {
+                project_data_query_failed = true;
+                project_data_query_error = candidate_data_result.error();
+                break;
+            }
+            const auto candidate_data = *candidate_data_result;
             std::uint64_t size = unpadded_size;
             if (terminated && context.options().ascii_require_null_termination && end_alignment > 1U) {
                 const auto remainder = (start + size) % end_alignment;
@@ -574,7 +787,14 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                         // with ASCII so one analyzer span explains both candidate families.
                         const bool instruction_blocked =
                             context.instruction_range_overlaps(padding_start, padding_end);
-                        const auto data_overlap = overlapping_data(context, padding_start, padding_end);
+                        const auto data_overlap_result =
+                            project_data_overlap(wide_data_cursor, padding_start, padding_end);
+                        if (!data_overlap_result) {
+                            project_data_query_failed = true;
+                            project_data_query_error = data_overlap_result.error();
+                            break;
+                        }
+                        const auto data_overlap = *data_overlap_result;
                         const bool resource_blocked =
                             overlaps_resource_payload(resource_ranges, padding_start, padding_end);
                         alignment_padding_instruction_blocked += instruction_blocked ? 1U : 0U;
@@ -652,13 +872,24 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                 wide_offset += 2U;
             }
         }
+        if (project_data_query_failed) {
+            break;
+        }
         publish_progress_if_due(static_cast<std::uint64_t>(offset));
         completed_searchable_bytes = saturated_add(region_progress_base, static_cast<std::uint64_t>(offset));
     }
     publish_progress(completed_searchable_bytes);
     // Cache only a complete readable pass. If cancellation or a read failure left a region unchecked, a later
     // scheduler callback must be allowed to retry instead of treating partial results as final.
-    completed_initialized_image_scan_ = !cancellation.is_cancelled() && read_failures == 0U;
+    completed_initialized_image_scan_ = !cancellation.is_cancelled() && read_failures == 0U &&
+                                        !project_data_query_failed;
+    if (project_data_query_failed) {
+        const FunctionCandidateDecisionFacts facts{{"error", project_data_query_error}};
+        context.report_analyzer_diagnostic("ascii_strings.project_data_query", facts);
+        telemetry::log(telemetry::Severity::error, "analyzer",
+                       "ASCII string analysis stopped because persisted Listing data could not be read",
+                       std::array{telemetry::Field{"recode.analyzer.error", project_data_query_error}});
+    }
     span.attribute("recode.analyzer.eligible_region_count", static_cast<std::int64_t>(eligible_regions));
     span.attribute("recode.analyzer.searchable_bytes", static_cast<std::int64_t>(searchable_bytes));
     span.attribute("recode.analyzer.read_failures", static_cast<std::int64_t>(read_failures));
@@ -701,7 +932,10 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                    static_cast<std::int64_t>(contained_strings_replaced));
     span.attribute("recode.analyzer.duplicate_string_noops", static_cast<std::int64_t>(duplicate_strings));
     span.attribute("recode.analyzer.cancelled", cancellation.is_cancelled());
-    const auto outcome = cancellation.is_cancelled() ? "cancelled" : strings_added != 0U ? "strings_added" : "no_match";
+    const auto outcome = project_data_query_failed ? "project_data_query_failed"
+                          : cancellation.is_cancelled() ? "cancelled"
+                          : strings_added != 0U ? "strings_added"
+                                                : "no_match";
     span.result(outcome);
     if (cancellation.is_cancelled()) {
         telemetry::log(telemetry::Severity::warning, "analyzer", "ASCII string scan was cancelled",

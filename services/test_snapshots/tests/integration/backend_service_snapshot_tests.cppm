@@ -106,6 +106,26 @@ native_report_trace_targets(const std::filesystem::path& report_directory, std::
     return targets;
 }
 
+/// Builds a filesystem-safe, fixture-stable golden stem from the selected function's recovered name.
+/// @param function_name Demangled function name from the native report.
+/// @return A readable function-oriented stem independent of its relocated entry address.
+[[nodiscard]] std::string native_report_snapshot_golden_name(std::string_view function_name) {
+    std::string result{"native_report_"};
+    for (std::size_t index{}; index < function_name.size(); ++index) {
+        const auto value = static_cast<unsigned char>(function_name[index]);
+        if ((value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
+            (value >= '0' && value <= '9') || value == '_') {
+            result.push_back(static_cast<char>(value));
+        } else if (value == ':' && index + 1U < function_name.size() && function_name[index + 1U] == ':') {
+            result.append("__");
+            ++index;
+        } else {
+            result.push_back('_');
+        }
+    }
+    return result;
+}
+
 /// Reads a complete UTF-8 JSON artifact so tests compare persisted bytes rather than reconstructed DTO fields.
 /// @param path Snapshot or prepared-schema file emitted by the production RPC.
 /// @return Every byte in the file, including its canonical final newline.
@@ -145,7 +165,18 @@ void compare_snapshot_artifacts(const std::filesystem::path& snapshot_path, std:
     ASSERT_NO_THROW(schema = JsonValue::parse(schema_text)) << schema_path.string();
     ASSERT_EQ(schema.at("format").string(), "recode.snapshot_recording_schema") << schema_text;
 
+    // Production stores immutable recording schemas by content hash. Test goldens instead use their existing stable
+    // scenario stem so fixture address/layout changes update one readable schema file instead of accumulating hash
+    // variants in the repository.
+    const auto stable_schema_reference =
+        std::filesystem::path{"schemas"} / (std::string{golden_name} + ".schema.json");
     auto comparable_snapshot_text = snapshot_text;
+    const auto generated_schema_link = "\"schemaPath\": \"" + schema_reference.generic_string() + "\"";
+    const auto stable_schema_link = "\"schemaPath\": \"" + stable_schema_reference.generic_string() + "\"";
+    const auto schema_link_position = comparable_snapshot_text.find(generated_schema_link);
+    ASSERT_NE(schema_link_position, std::string::npos) << snapshot_text;
+    comparable_snapshot_text.replace(schema_link_position, generated_schema_link.size(), stable_schema_link);
+
     std::vector<std::string> address_or_bytes_ids;
     for (const auto& schema_entry : schema.at("schemas").array()) {
         for (const auto section : {std::string_view{"bindings"}, std::string_view{"cells"}}) {
@@ -212,10 +243,9 @@ void compare_snapshot_artifacts(const std::filesystem::path& snapshot_path, std:
     EXPECT_TRUE(schema_comparison.success) << schema_comparison.message;
     if (schema_comparison.snapshot_written)
         std::cout << schema_comparison.message << '\n';
-    // Keep the checked-in snapshot's relative link valid under the separate schema directory as well as its readable,
-    // function-named schema golden.
+    // Keep the checked-in snapshot's stable scenario-named relative link resolvable beside its readable schema golden.
     const auto linked_schema_comparison = recode::tests::report_snapshots::verify_or_rewrite(
-        generated_root / schema_reference, golden_root / schema_reference, schema_text);
+        generated_root / stable_schema_reference, golden_root / stable_schema_reference, schema_text);
     EXPECT_TRUE(linked_schema_comparison.success) << linked_schema_comparison.message;
     if (linked_schema_comparison.snapshot_written)
         std::cout << linked_schema_comparison.message << '\n';
@@ -534,31 +564,39 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationNativeReportCatalogContain
     const auto report_directory = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} /
                                   "tests/integration/reports/native-function-report-generation";
     const auto report_targets = native_report_trace_targets(report_directory, preferred_image_base());
-    ASSERT_EQ(report_targets.size(), 356U) << report_directory.string();
+    ASSERT_EQ(report_targets.size(), 396U) << report_directory.string();
 
-    // Keep the original checked trace subset stable so each run exercises the same fifty names and code paths.
-    constexpr std::array<std::uint64_t, 50> selected_report_entries{
-        0x1000U, 0x1020U, 0x1040U, 0x1060U, 0x1070U, 0x1090U, 0x10B0U, 0x10E0U, 0x10F0U, 0x1100U,
-        0x1120U, 0x1130U, 0x1180U, 0x11B0U, 0x1260U, 0x12B0U, 0x1320U, 0x1360U, 0x1390U, 0x13C0U,
-        0x14B0U, 0x14D0U, 0x1500U, 0x1550U, 0x15C0U, 0x15D0U, 0x15F0U, 0x1610U, 0x1630U, 0x16D0U,
-        0x1720U, 0x1840U, 0x1BD0U, 0x1BF0U, 0x1E90U, 0x1EB0U, 0x1FD0U, 0x1FE0U, 0x2070U, 0x2080U,
-        0x20D0U, 0x20E0U, 0x20F0U, 0x2100U, 0x2120U, 0x2140U, 0x2160U, 0x2190U, 0x5040U, 0xB440U};
+    // Keep the trace subset stable by recovered names so adding exception support can move RVAs without changing
+    // which fifty functions the snapshot catalog exercises.
+    constexpr std::array<std::string_view, 50> selected_report_names{
+        "filler_engine_a", "filler_engine_b", "filler_engine_c", "filler_engine_d",
+        "demangle_fixture::Calculator::add", "demangle_fixture::Calculator::scale", "overload_fixture::combine",
+        "callback_add", "callback_rotate", "callback_mask", "overloaded_sum", "overloaded_sum_float",
+        "mutual_alpha", "mutual_beta", "sparse_mode", "update_entity", "snapshot::damage", "abort_path_one",
+        "abort_path_two", "abort_path_three", "snapshot::kernel_api", "snapshot::kernel_filetime",
+        "snapshot::kernel_heap_publish", "snapshot::kernel_heap_graph_publish", "snapshot::kernel_api_tail",
+        "snapshot::global_write_helper", "snapshot::global_write_caller", "snapshot::compare_ints",
+        "snapshot::static_qsort", "snapshot::nested_leaf", "snapshot::nested_control_flow",
+        "snapshot::pointer_retarget", "snapshot::eight_argument_callee", "snapshot::eight_argument_caller",
+        "engine::Asset::Asset", "engine::Entity::Entity", "engine::Asset::_Asset", "engine::Entity::_Entity",
+        "engine::ScriptAsset::checksum", "engine::Ped::damage", "engine::Vehicle::refuel",
+        "engine::Player::select_weapon", "engine::Asset::size", "engine::ScriptAsset::size",
+        "engine::TextureAsset::size", "engine::Entity::update", "engine::Ped::update", "engine::Player::update",
+        "guard::check_icall_nop", "__security_check_cookie"};
     std::string selected_rvas;
-    for (const auto relative_entry : selected_report_entries) {
-        const auto target = std::ranges::find(report_targets, relative_entry, &NativeReportTraceTarget::relative_entry);
-        ASSERT_NE(target, report_targets.end()) << "Missing native report RVA 0x" << std::hex << relative_entry;
+    for (const auto& name : selected_report_names) {
+        const auto target = std::ranges::find(report_targets, name, &NativeReportTraceTarget::name);
+        ASSERT_NE(target, report_targets.end()) << "Missing native report function " << name;
         if (!selected_rvas.empty())
             selected_rvas.push_back(';');
-        selected_rvas += std::format("0x{:X}", relative_entry);
+        selected_rvas += std::format("0x{:X}", target->relative_entry);
     }
-    // snapshot_static_qsort at 0x1630 calls the statically linked qsort body at 0x2200. Analyze that dependency so
+    // snapshot::static_qsort calls the statically linked qsort body. Analyze that dependency by its PDB name so
     // the trace recorder can bind the call site to its durable function instead of recording an opaque passthrough.
-    constexpr std::uint64_t qsort_dependency_rva = 0x2200U;
-    ASSERT_NE(std::ranges::find(report_targets, qsort_dependency_rva, &NativeReportTraceTarget::relative_entry),
-              report_targets.end());
-    selected_rvas += ";0x2200";
-    // Native report headers may use short display names such as `add`; selecting by exact RVA keeps analysis and
-    // snapshot lookup stable even when that spelling is not unique in the PDB's source-name index.
+    const auto qsort_dependency = std::ranges::find(report_targets, std::string{"qsort"},
+                                                    &NativeReportTraceTarget::name);
+    ASSERT_NE(qsort_dependency, report_targets.end());
+    selected_rvas += std::format(";0x{:X}", qsort_dependency->relative_entry);
     try {
         auto pdb_path = fixture_path_;
         pdb_path.replace_extension(".pdb");
@@ -584,8 +622,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationNativeReportCatalogContain
 
     JsonValue::Array function_ids;
     std::vector<std::pair<std::string, NativeReportTraceTarget>> targets_by_id;
-    for (const auto relative_entry : selected_report_entries) {
-        const auto target = std::ranges::find(report_targets, relative_entry, &NativeReportTraceTarget::relative_entry);
+    for (const auto name : selected_report_names) {
+        const auto target = std::ranges::find(report_targets, name, &NativeReportTraceTarget::name);
         ASSERT_NE(target, report_targets.end());
         const auto function_id = function_id_at_entry(
             std::format("0x{:X}", preferred_image_base() + target->relative_entry));
@@ -693,8 +731,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationNativeReportCatalogContain
         complete_targets.push_back(std::move(target));
     }
     result = object({{"targets", JsonValue{std::move(complete_targets)}}});
-    ASSERT_EQ(result.at("targets").array().size(), selected_report_entries.size()) << result.stringify();
+    ASSERT_EQ(result.at("targets").array().size(), selected_report_names.size()) << result.stringify();
     std::size_t validated_snapshots{};
+    std::set<std::string, std::less<>> golden_names;
     for (const auto& [function_id, target_identity] : targets_by_id) {
         const auto target_result = std::ranges::find_if(result.at("targets").array(), [&](const JsonValue& value) {
             return value.at("functionId").string() == function_id;
@@ -722,7 +761,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationNativeReportCatalogContain
         const auto schema = JsonValue::parse(read_snapshot_text(schema_path));
         ASSERT_EQ(schema.at("format").string(), "recode.snapshot_recording_schema");
         ASSERT_EQ(schema.at("target").at("key").string(), snapshot.at("targetKey").string());
-        const auto golden_name = std::format("native_report_{:04x}", target_identity.relative_entry);
+        const auto golden_name = native_report_snapshot_golden_name(target_identity.name);
+        ASSERT_TRUE(golden_names.insert(golden_name).second)
+            << "Native report function names must map to unique stable schema goldens: " << target_identity.name;
         // Each catalog row is independently frozen as complete snapshot and schema text so success status alone
         // cannot hide a malformed memory route, missing call boundary, or changed result value.
         compare_snapshot_artifacts(snapshot_path, golden_name);

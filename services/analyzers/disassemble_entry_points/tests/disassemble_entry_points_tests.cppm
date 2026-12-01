@@ -1056,7 +1056,9 @@ TEST(AnalyzerPipelineTest, RepairsUnreferencedProviderPlaceholderAfterDisassembl
     ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
 
     AnalysisContext context{std::move(*image), "x86-64.sla"};
-    constexpr Address entry = 0x140005C60ULL;
+    const auto entry_value = find_pdb_function_address(context, "memset_repstos");
+    ASSERT_TRUE(entry_value.has_value());
+    const Address entry = *entry_value;
     const auto runtime = std::find_if(context.image().exception_functions().begin(),
                                       context.image().exception_functions().end(),
                                       [entry](const pe::RuntimeFunction& function) {
@@ -1086,7 +1088,11 @@ TEST(AnalyzerPipelineTest, ReportsUnchangedProviderPlaceholderBodyAsUnrepaired) 
     ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
 
     AnalysisContext context{std::move(*image), "x86-64.sla"};
-    constexpr std::array<Address, 2> entries{0x140007200ULL, 0x140007210ULL};
+    const auto nlg_dispatch = find_pdb_function_address(context, "__NLG_Dispatch2");
+    const auto nlg_notify = find_pdb_function_address(context, "__NLG_Return2");
+    ASSERT_TRUE(nlg_dispatch.has_value());
+    ASSERT_TRUE(nlg_notify.has_value());
+    const std::array<Address, 2> entries{*nlg_dispatch, *nlg_notify};
     for (const Address entry : entries) {
         const auto runtime = std::find_if(context.image().exception_functions().begin(),
                                           context.image().exception_functions().end(),
@@ -1099,9 +1105,9 @@ TEST(AnalyzerPipelineTest, ReportsUnchangedProviderPlaceholderBodyAsUnrepaired) 
 
     std::map<Address, std::pair<std::string, std::string>> placeholder_decisions;
     context.set_function_candidate_decision_handler(
-        [&placeholder_decisions](Address entry, std::string_view, std::string_view outcome, std::string_view reason,
+        [&placeholder_decisions, &entries](Address entry, std::string_view, std::string_view outcome, std::string_view reason,
                                  std::optional<Address>) {
-            if (entry == 0x140007200ULL || entry == 0x140007210ULL) {
+            if (std::ranges::find(entries, entry) != entries.end()) {
                 placeholder_decisions[entry] = {std::string{outcome}, std::string{reason}};
             }
         });

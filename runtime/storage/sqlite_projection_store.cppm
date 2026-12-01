@@ -45,15 +45,15 @@ namespace {
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
 
-/// Reports whether two projected rows are the same effective mapped region, ignoring only their source identity.
-/// Duplicate GZF and PE-loader records with identical bounds and backing bytes describe one address mapping; conflicting
-/// overlaps must remain visible to the caller as an error.
+/// Reports whether two projected rows are the same effective mapped region, ignoring their source identity and the
+/// header flag. GZF import may not preserve that flag, while the PE loader does; callers merge the flag across the pair.
+/// Conflicting bounds, permissions, metadata, or backing bytes remain visible to the caller as an error.
 [[nodiscard]] bool same_mapped_region_payload(const std::vector<std::string>& left,
                                               const std::vector<std::string>& right) noexcept {
     if (left.size() != 19U || right.size() != 19U)
         return false;
     for (std::size_t index = 1U; index < left.size(); ++index) {
-        if (index == 14U) // Provenance records which producer supplied the otherwise identical mapping.
+        if (index == 9U || index == 14U) // Header metadata and provenance may differ between import/load producers.
             continue;
         if (left[index] != right[index])
             return false;
@@ -68,8 +68,8 @@ namespace telemetry = recode::observability::telemetry;
            left.permissions.readable == right.permissions.readable &&
            left.permissions.writable == right.permissions.writable &&
            left.permissions.executable == right.permissions.executable && left.initialized == right.initialized &&
-           left.headers == right.headers && left.file_backed == right.file_backed &&
-           left.artifact_range == right.artifact_range && left.artifact_range_state == right.artifact_range_state &&
+           left.file_backed == right.file_backed && left.artifact_range == right.artifact_range &&
+           left.artifact_range_state == right.artifact_range_state &&
            left.content_object_id == right.content_object_id &&
            left.content_object_namespace == right.content_object_namespace &&
            left.content_object_schema_version == right.content_object_schema_version &&
@@ -572,7 +572,7 @@ public:
             "space,address_key,module_id,candidate_id,event_sequence);"
             "CREATE TABLE IF NOT EXISTS functions(entity_id TEXT PRIMARY KEY, space TEXT NOT NULL, entry_address "
             "INTEGER NOT NULL, end_address INTEGER NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL, "
-            "source_service TEXT NOT NULL);"
+            "source_service TEXT NOT NULL, undefined INTEGER NOT NULL);"
             "CREATE TABLE IF NOT EXISTS memory_regions(entity_id TEXT PRIMARY KEY, space TEXT NOT NULL, "
             "start_address INTEGER NOT NULL, end_address INTEGER NOT NULL, name TEXT NOT NULL, readable INTEGER NOT "
             "NULL, writable INTEGER NOT NULL, executable INTEGER NOT NULL, initialized INTEGER NOT NULL, headers "
@@ -813,6 +813,7 @@ public:
             "current_type_references(project_id,type_id,owner_kind,owner_id);"
             "CREATE TABLE IF NOT EXISTS function_current_by_name(project_id TEXT NOT NULL,entity_id TEXT NOT NULL,"
             "name TEXT NOT NULL,namespace TEXT NOT NULL,namespace_id TEXT NOT NULL,external INTEGER NOT NULL,"
+            "is_undefined INTEGER NOT NULL,"
             "event_id TEXT NOT NULL,"
             "sequence_key TEXT NOT NULL,"
             "PRIMARY KEY(project_id,entity_id));"
@@ -822,6 +823,8 @@ public:
             "namespace_id,name,external,entity_id);"
             "CREATE INDEX IF NOT EXISTS function_current_by_external ON function_current_by_name(project_id,external,"
             "entity_id);"
+            "CREATE INDEX IF NOT EXISTS function_current_by_undefined ON function_current_by_name(project_id,is_undefined,"
+            "external,entity_id);"
             "CREATE INDEX IF NOT EXISTS function_current_by_event ON function_current_by_name(project_id,event_id,"
             "entity_id);"
             "CREATE TABLE IF NOT EXISTS instruction_current_by_address(project_id TEXT NOT NULL,space TEXT NOT NULL,"
@@ -3235,6 +3238,7 @@ private:
                 "DROP INDEX IF EXISTS generated_source_files_by_path;"
                 "DROP INDEX IF EXISTS function_current_by_namespace_name;"
                 "DROP INDEX IF EXISTS function_current_by_external;"
+                "DROP INDEX IF EXISTS function_current_by_undefined;"
                 // Do not perform one dirty-scope B-tree lookup per imported function and symbol. Finalization
                 // derives the distinct affected scopes with set-based scans, then restores these runtime triggers.
                 "DROP TRIGGER IF EXISTS listing_rank_function_insert;"
@@ -3345,6 +3349,8 @@ private:
                 "namespace_id,name,external,entity_id);"
                 "CREATE INDEX IF NOT EXISTS function_current_by_external ON function_current_by_name(project_id,external,"
                 "entity_id);"
+                "CREATE INDEX IF NOT EXISTS function_current_by_undefined ON function_current_by_name(project_id,is_undefined,"
+                "external,entity_id);"
                 "CREATE INDEX IF NOT EXISTS project_namespaces_by_search_path ON "
                 "project_namespaces(project_id,current_path COLLATE NOCASE,namespace_id);"
                 "CREATE INDEX IF NOT EXISTS project_namespaces_by_leaf_name ON "
@@ -6314,6 +6320,7 @@ private:
             std::string name_space;
             std::string namespace_id;
             bool external{};
+            bool undefined{};
             std::string status;
             std::string source_service;
             std::string event_id;
@@ -6363,6 +6370,8 @@ private:
             row.namespace_id = field("namespace_id");
             const auto external = field("external");
             row.external = external == "1";
+            const auto undefined = field("is_undefined");
+            row.undefined = undefined == "1";
             row.status = field("status");
             row.source_service = event->source_service;
             row.event_id = event->event_id.value();
@@ -6505,16 +6514,16 @@ private:
         std::vector<SqliteParameter> prototypes;
         std::vector<SqliteParameter> type_reference_rows;
         std::vector<SqliteParameter> ranges;
-        functions.reserve(rows.size() * 7U);
+        functions.reserve(rows.size() * 8U);
         current_events.reserve(rows.size() * 6U);
-        names.reserve(rows.size() * 8U);
+        names.reserve(rows.size() * 9U);
         entries.reserve(rows.size() * 7U);
         prototypes.reserve(rows.size() * 5U);
         for (const auto& row : rows) {
             detail::append_sqlite_parameters(functions, SqliteTextView{row.entity_id}, SqliteTextView{row.space},
                                      sqlite_integer_or_text(row.entry), sqlite_integer_or_text(row.end),
                                      SqliteTextView{row.name}, SqliteTextView{row.status},
-                                     SqliteTextView{row.source_service});
+                                     SqliteTextView{row.source_service}, static_cast<std::int64_t>(row.undefined));
             detail::append_sqlite_parameters(current_events, SqliteTextView{project_->value()},
                                      SqliteTextView{"function"}, SqliteTextView{row.entity_id},
                                      SqliteTextView{row.event_id}, SqliteTextView{row.sequence_key},
@@ -6522,6 +6531,7 @@ private:
             detail::append_sqlite_parameters(names, SqliteTextView{project_->value()}, SqliteTextView{row.entity_id},
                                      SqliteTextView{row.name}, SqliteTextView{row.name_space},
                                      SqliteTextView{row.namespace_id}, static_cast<std::int64_t>(row.external),
+                                     static_cast<std::int64_t>(row.undefined),
                                      SqliteTextView{row.event_id},
                                      SqliteTextView{row.sequence_key});
             detail::append_sqlite_parameters(entries, SqliteTextView{project_->value()}, SqliteTextView{row.space},
@@ -6542,10 +6552,10 @@ private:
                                          SqliteTextView{range.event_id}, SqliteTextView{range.sequence_key});
         }
         if (const auto written = execute_rows(
-                "INSERT INTO functions(entity_id,space,entry_address,end_address,name,status,source_service) VALUES ",
+                "INSERT INTO functions(entity_id,space,entry_address,end_address,name,status,source_service,undefined) VALUES ",
                 " ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,entry_address=excluded.entry_address,"
                 "end_address=excluded.end_address,name=excluded.name,status=excluded.status,"
-                "source_service=excluded.source_service;", 7U, functions);
+                "source_service=excluded.source_service,undefined=excluded.undefined;", 8U, functions);
             !written)
             return written;
         if (const auto written = execute_rows(
@@ -6555,10 +6565,10 @@ private:
             !written)
             return written;
         if (const auto written = execute_rows(
-                "INSERT INTO function_current_by_name(project_id,entity_id,name,namespace,namespace_id,external,event_id,sequence_key) VALUES ",
+                "INSERT INTO function_current_by_name(project_id,entity_id,name,namespace,namespace_id,external,is_undefined,event_id,sequence_key) VALUES ",
                 " ON CONFLICT(project_id,entity_id) DO UPDATE SET name=excluded.name,namespace=excluded.namespace,"
                 "namespace_id=excluded.namespace_id,external=excluded.external,"
-                "event_id=excluded.event_id,sequence_key=excluded.sequence_key;", 8U, names);
+                "is_undefined=excluded.is_undefined,event_id=excluded.event_id,sequence_key=excluded.sequence_key;", 9U, names);
             !written)
             return written;
         if (const auto written = execute_rows(
@@ -7795,14 +7805,16 @@ private:
                 auto end = number("end");
                 if (!entry || !end)
                     return fail(!entry ? entry.error() : end.error());
+                const auto undefined = field("is_undefined") == "1" ? std::string_view{"1"}
+                                                                       : std::string_view{"0"};
                 const std::vector<SqliteParameter> values{
                     field("id"), field("space"), sqlite_integer_or_text(*entry), sqlite_integer_or_text(*end),
-                    field("name"), field("status"), event.source_service};
+                    field("name"), field("status"), event.source_service, SqliteTextView{undefined}};
                 entity_result = execute_entity(
-                    "INSERT INTO functions(entity_id,space,entry_address,end_address,name,status,source_service) "
-                    "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,"
+                    "INSERT INTO functions(entity_id,space,entry_address,end_address,name,status,source_service,undefined) "
+                    "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,"
                     "entry_address=excluded.entry_address,end_address=excluded.end_address,name=excluded.name,"
-                    "status=excluded.status,source_service=excluded.source_service;",
+                    "status=excluded.status,source_service=excluded.source_service,undefined=excluded.undefined;",
                     values);
             }
         } else if (event.event_type == "SymbolStateChanged") {
@@ -8623,16 +8635,37 @@ private:
             const auto name_space = field("namespace");
             const auto namespace_id = field("namespace_id");
             const auto external = field("external");
+            const auto undefined_field = field("is_undefined");
+            const std::string_view undefined = undefined_field.empty() ? std::string_view{"0"}
+                                                                       : std::string_view{undefined_field};
             const auto has_signature = field("has_signature");
             const auto signature_id = field("signature_id");
             const auto entry = parse_offset(field("entry"));
             const auto end = parse_offset(field("end"));
             if (space.empty() || name.empty() || !entry || !end || (external != "0" && external != "1") ||
-                name_space.empty() != namespace_id.empty())
+                (undefined != "0" && undefined != "1") ||
+                name_space.empty() != namespace_id.empty()) {
+                std::string invalid_fields;
+                const auto append_invalid_field = [&invalid_fields](std::string_view field_name, bool invalid) {
+                    if (!invalid)
+                        return;
+                    if (!invalid_fields.empty())
+                        invalid_fields += ",";
+                    invalid_fields += field_name;
+                };
+                append_invalid_field("space", space.empty());
+                append_invalid_field("name", name.empty());
+                append_invalid_field("entry", !entry);
+                append_invalid_field("end", !end);
+                append_invalid_field("external", external != "0" && external != "1");
+                append_invalid_field("is_undefined", undefined != "0" && undefined != "1");
+                append_invalid_field("namespace_identity", name_space.empty() != namespace_id.empty());
                 return std::unexpected(!entry ? entry.error()
                                              : !end ? end.error()
                                                     : core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                                        "Function query index is missing its address or name"));
+                                                                        "Function query index contains invalid fields: " +
+                                                                            invalid_fields));
+            }
             if (has_signature == "1" ? signature_id.size() != 64U
                                       : has_signature != "0" || !signature_id.empty())
                 return std::unexpected(core::Error::make(
@@ -8665,9 +8698,10 @@ private:
                 !removed)
                 return removed;
             if (const auto named = execute(
-                "INSERT INTO function_current_by_name(project_id,entity_id,name,namespace,namespace_id,external,event_id,sequence_key) "
-                "VALUES(?,?,?,?,?,?,?,?);",
-                {project_->value(), entity_id, name, name_space, namespace_id, external, event.event_id.value(),
+                "INSERT INTO function_current_by_name(project_id,entity_id,name,namespace,namespace_id,external,is_undefined,event_id,sequence_key) "
+                "VALUES(?,?,?,?,?,?,?,?,?);",
+                {project_->value(), entity_id, name, name_space, namespace_id, external, SqliteTextView{undefined},
+                     event.event_id.value(),
                      padded_decimal(event.global_sequence)});
                 !named)
                 return named;
@@ -8856,6 +8890,8 @@ public:
         region.content_object_namespace = row[16];
         region.content_object_schema_version = static_cast<std::uint32_t>(*schema);
         region.content_object_byte_length = *object_length;
+        if (rows->size() == 2U)
+            region.headers = row[9] == "1" || rows->back()[9] == "1";
         return std::optional<core::MemoryRegion>{std::move(region)};
     }
 
@@ -8939,11 +8975,21 @@ public:
                 return left.range.end < right.range.end;
             return left.id.value() < right.id.value();
         });
-        regions.erase(std::unique(regions.begin(), regions.end(),
-                                  [](const auto& left, const auto& right) {
-                                      return left.id == right.id || detail::same_mapped_region_payload(left, right);
-                                  }),
-                      regions.end());
+        std::vector<core::MemoryRegion> canonical_regions;
+        canonical_regions.reserve(regions.size());
+        for (auto& region : regions) {
+            if (!canonical_regions.empty() &&
+                (canonical_regions.back().id == region.id ||
+                 detail::same_mapped_region_payload(canonical_regions.back(), region))) {
+                const bool headers = canonical_regions.back().headers || region.headers;
+                if (region.headers && !canonical_regions.back().headers)
+                    canonical_regions.back() = std::move(region);
+                canonical_regions.back().headers = headers;
+                continue;
+            }
+            canonical_regions.push_back(std::move(region));
+        }
+        regions = std::move(canonical_regions);
         if (regions.size() > limit)
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::resource_unavailable,

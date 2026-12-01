@@ -9,6 +9,7 @@ set(RECODE_RUNTIME_RPC_MODULES
     service/analysis.cppm
     service/backend_state.cppm
     service/backend_source_rpc.cppm
+    service/dynamic_data_type_listing.cppm
     service/events.cppm
     service/functions.cppm
     service/listing_row.cppm

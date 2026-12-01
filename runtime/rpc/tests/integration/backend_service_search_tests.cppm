@@ -65,7 +65,7 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchPinsOneProjectionSnapshotForEn
     const auto function_search_count = std::ranges::count_if(captured_spans.spans(), [&](const auto& span) {
         return belongs_to_search(span) && span.name == "storage.sqlite_entity_query.function_text_search";
     });
-    EXPECT_EQ(function_search_count, 3U);
+    EXPECT_EQ(function_search_count, 4U);
     // All function categories are selected from snapshots; symbols remain a separate combined/global-search source.
     const auto symbol_search_count = std::ranges::count_if(captured_spans.spans(), [&](const auto& span) {
         return belongs_to_search(span) && span.name == "storage.sqlite_entity_query.symbol_text_search";
@@ -81,6 +81,22 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchPinsOneProjectionSnapshotForEn
     });
     EXPECT_LE(internal_page_size, 5U);
     EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+}
+
+/// Verifies Undefined is a separate Functions category and can be selected as its own page group.
+TEST_F(BackendServiceIntegrationTest, GlobalSearchAcceptsUndefinedFunctionCategoryAndPage) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+
+    const auto response = service().handle(
+        "search/global", object({{"query", ""}, {"filter", "functions"}, {"categoryFilter", "undefined"},
+                                  {"pageCategory", "undefined"}, {"limit", std::int64_t{5}},
+                                  {"requestId", "rpc-undefined-function-search"}}));
+
+    ASSERT_TRUE(response.at("categoryCounts").find("undefined") != nullptr) << response.stringify();
+    EXPECT_EQ(response.at("totalCount").integer(), response.at("categoryCounts").at("undefined").integer());
+    EXPECT_LE(response.at("results").array().size(), 5U);
+    for (const auto& result : response.at("results").array())
+        EXPECT_EQ(result.at("category").string(), "undefined") << result.stringify();
 }
 
 /// Verifies empty and exact-ID type searches page through SQLite and hydrate only the returned parent descriptors.

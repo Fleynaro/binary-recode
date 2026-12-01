@@ -12,7 +12,9 @@ import std;
 import recode.core.address;
 import recode.core.bytes;
 import recode.core.contracts.migration;
+import recode.core.data_type;
 import recode.core.diagnostics;
+import recode.core.dynamic_data_type;
 import recode.core.entity_namespace_inference;
 import recode.core.flow;
 import recode.core.generated_source;
@@ -23,6 +25,7 @@ import recode.observability.telemetry;
 import recode.services.migrators.ghidra.gzf.chained_buffer_reader;
 import recode.services.migrators.ghidra.gzf.database_reader;
 import recode.services.migrators.ghidra.gzf.bitfield_type_id;
+import recode.services.migrators.ghidra.gzf.dynamic_data_types;
 import recode.services.migrators.ghidra.gzf.source_file_grouping;
 import sleigh_runtime;
 
@@ -31,6 +34,7 @@ export namespace recode::services::migrators::ghidra::gzf {
 namespace core = recode::core;
 namespace contracts = recode::core::contracts;
 namespace telemetry = recode::observability::telemetry;
+namespace ghidra_gzf = recode::services::migrators::ghidra::gzf;
 using contracts::MigrationEntity;
 using contracts::MigrationEntityHandler;
 using contracts::MigrationEntityProgress;
@@ -84,32 +88,6 @@ struct GzfStringType final {
     std::size_t length_prefix_bytes{};
 };
 
-/// Normalized layout produced by a class-registered Ghidra dynamic-datatype resolver.
-///
-/// Dynamic layouts are resolved from saved Data instances because the GZF datatype row stores only the Java class,
-/// not the instance-dependent component list. Fields use the same descriptor schema as persisted composites.
-struct GzfDynamicTypeLayout final {
-    /// Byte extent discovered from the bounded instance sample.
-    std::uint32_t byte_length{};
-    /// Natural alignment used by the materialized C++ structure.
-    std::uint32_t alignment{};
-    /// Canonical DataTypeField records matching the ordinary GZF composite model.
-    Json fields{Json::array()};
-    /// Ordinary datatype models synthesized for dynamic component types absent from persisted GZF tables.
-    Json helper_types{Json::array()};
-
-    /// Compares layouts from multiple instances of the same saved dynamic datatype.
-    [[nodiscard]] bool operator==(const GzfDynamicTypeLayout&) const = default;
-};
-
-/// Keeps an instance sample at the provider's fixed byte cap without retaining a full Ghidra memory block.
-struct GzfDynamicTypeSample final {
-    /// Maximum source bytes inspected by a dynamic datatype provider.
-    std::array<std::uint8_t, 400U> values{};
-    /// Number of initialized bytes copied from the matching source sub-block.
-    std::size_t size{};
-};
-
 /// Holds the canonical identity and bounded display name needed to normalize a Ghidra Data row without repeated
 /// SQLite table probes. Oversized or uncached names retain a fallback marker so the row can still resolve exactly.
 struct GzfResolvedDataType final {
@@ -129,12 +107,10 @@ struct GzfResolvedDataType final {
     bool has_referenced_type{};
     /// Whether the entry is a fixed array whose count contributes to its inferred byte extent.
     bool is_array{};
-    /// Persisted implementation class used to select an extensible dynamic-layout provider.
+    /// Persisted Ghidra implementation identity recognized by the shared DynamicDataType registry.
     std::string source_class_name;
-    /// Instance-derived fixed layout when all observed Data rows agree on one representation.
-    std::optional<GzfDynamicTypeLayout> dynamic_layout;
-    /// True when instances of this dynamic datatype have conflicting component layouts.
-    bool dynamic_layout_conflict{};
+    /// Registered dynamic datatype provider ID, empty when this is an ordinary fixed-layout type.
+    std::string dynamic_type_id;
 };
 
 /// Bounded immutable lookup for source datatypes referenced by high-volume data rows and function signatures.
@@ -150,14 +126,8 @@ struct GzfDataTypeLookup final {
     std::uint64_t inferred_array_sizes{};
     /// Arrays that had no recoverable fixed element extent in the bounded type graph.
     std::uint64_t unresolved_array_sizes{};
-    /// Data instances inspected for registered dynamic datatype providers.
-    std::uint64_t dynamic_data_instances_seen{};
-    /// Dynamic instances for which a provider recovered a valid layout.
-    std::uint64_t dynamic_data_instances_resolved{};
-    /// Dynamic instances with missing bytes or invalid provider-specific layout.
-    std::uint64_t dynamic_data_instances_unresolved{};
-    /// Dynamic types whose instances did not agree on one materializable fixed layout.
-    std::uint64_t dynamic_layout_conflicts{};
+    /// Built-in Ghidra types linked to a registered DynamicDataType provider.
+    std::uint64_t registered_dynamic_type_count{};
 };
 
 /// Immutable lookup for Ghidra calling-convention IDs, including whether it represents the full source table.
@@ -828,7 +798,8 @@ public:
     /// @return Migration manifest and exact family totals, or the first read, normalization, or sink error.
     [[nodiscard]] static core::Result<MigrationManifest> extract(
         const std::filesystem::path& database_path, const MigrationSourceInspection& inspection,
-        const MigrationEntityHandler& accept, const MigrationProgressHandler& report = {}) {
+        const MigrationEntityHandler& accept, const MigrationProgressHandler& report = {},
+        bool preserve_dynamic_data_types = false) {
         telemetry::Span extraction_span{"migration.ghidra.gzf.extract", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "project"};
         extraction_span.attribute("recode.migration.format_id", inspection.format.id);
@@ -1187,10 +1158,7 @@ public:
             telemetry::Span data_type_lookup_span{"migration.ghidra.gzf.data_type_lookup",
                                                   telemetry::current_operation_id(),
                                                   telemetry::SpanKind::internal, "project"};
-            const auto source_language_id = program_payload.value("language_id", std::string{});
-            const bool source_big_endian = source_language_id.find(":BE:") != std::string::npos;
-            auto data_type_lookup_result = build_data_type_lookup(
-                database_path, *catalog, *address_decoder, source_big_endian, source_index, builtin_type_widths);
+            auto data_type_lookup_result = build_data_type_lookup(source_index, builtin_type_widths);
             if (!data_type_lookup_result) {
                 data_type_lookup_span.fail(data_type_lookup_result.error(), "resolve_data_type_metadata");
                 extraction_span.fail(data_type_lookup_result.error(), "resolve_data_type_metadata");
@@ -1214,29 +1182,12 @@ public:
                     data_type_lookup.unresolved_array_sizes,
                     static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
             data_type_lookup_span.attribute(
-                "recode.migration.data_type_lookup_dynamic_instances_seen",
-                static_cast<std::int64_t>(std::min<std::uint64_t>(
-                    data_type_lookup.dynamic_data_instances_seen,
-                    static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
-            data_type_lookup_span.attribute(
-                "recode.migration.data_type_lookup_dynamic_instances_resolved",
-                static_cast<std::int64_t>(std::min<std::uint64_t>(
-                    data_type_lookup.dynamic_data_instances_resolved,
-                    static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
-            data_type_lookup_span.attribute(
-                "recode.migration.data_type_lookup_dynamic_instances_unresolved",
-                static_cast<std::int64_t>(std::min<std::uint64_t>(
-                    data_type_lookup.dynamic_data_instances_unresolved,
-                    static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
-            data_type_lookup_span.attribute(
-                "recode.migration.data_type_lookup_dynamic_layout_conflicts",
-                static_cast<std::int64_t>(std::min<std::uint64_t>(
-                    data_type_lookup.dynamic_layout_conflicts,
-                    static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+                "recode.migration.data_type_lookup_dynamic_types_registered",
+                static_cast<std::int64_t>(data_type_lookup.registered_dynamic_type_count));
             data_type_lookup_span.result("completed");
         }
         telemetry::log_required(
-            telemetry::Severity::info, "project", "GZF defined-data datatype lookup completed",
+            telemetry::Severity::info, "project", "GZF datatype identity lookup completed",
             std::array{telemetry::Field{"recode.migration.data_type_lookup_entries",
                                         static_cast<std::int64_t>(std::min<std::size_t>(
                                             data_type_lookup.entries.size(),
@@ -1251,22 +1202,8 @@ public:
                                         static_cast<std::int64_t>(std::min<std::uint64_t>(
                                             data_type_lookup.unresolved_array_sizes,
                                             static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
-                       telemetry::Field{"recode.migration.data_type_lookup_dynamic_instances_seen",
-                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
-                                            data_type_lookup.dynamic_data_instances_seen,
-                                            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
-                       telemetry::Field{"recode.migration.data_type_lookup_dynamic_instances_resolved",
-                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
-                                            data_type_lookup.dynamic_data_instances_resolved,
-                                            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
-                       telemetry::Field{"recode.migration.data_type_lookup_dynamic_instances_unresolved",
-                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
-                                            data_type_lookup.dynamic_data_instances_unresolved,
-                                            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
-                       telemetry::Field{"recode.migration.data_type_lookup_dynamic_layout_conflicts",
-                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
-                                            data_type_lookup.dynamic_layout_conflicts,
-                                            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))}});
+                       telemetry::Field{"recode.migration.data_type_lookup_dynamic_types_registered",
+                                        static_cast<std::int64_t>(data_type_lookup.registered_dynamic_type_count)}});
         GzfCallingConventionLookup calling_convention_lookup;
         {
             telemetry::Span convention_lookup_span{"migration.ghidra.gzf.calling_convention_lookup",
@@ -1371,13 +1308,20 @@ public:
             std::string relative_path;
             /// Canonical entity roles owned by this generic physical file.
             std::vector<core::GeneratedSourceFileMember> members;
-        /// Type-owned uses of function-definition types, in field and source discovery order.
+            /// Supporting GZF layouts are structurally interned; roots remain unique per saved address.
+            std::unordered_set<std::string> materialized_type_ids;
+            /// Human-readable supporting type names are unique within this generated header.
+            GzfDynamicTypeNameAllocator dynamic_type_names;
+            /// Type-owned uses of function-definition types, in field and source discovery order.
             std::vector<core::GeneratedTypeFunctionOwner> function_signature_owners;
         };
         std::vector<ImportedGeneratedSourceFile> imported_generated_source_files;
         std::unordered_map<std::string, std::size_t> imported_source_file_group_index;
+        std::unordered_map<std::string, std::size_t> dynamic_source_file_group_index;
+        /// Shared layout IDs are an import-wide dedup index; once its fixed cap is reached, later roots remain address-scoped.
+        std::size_t shared_dynamic_supporting_type_count{};
+        bool shared_dynamic_type_interning_enabled{true};
         std::unordered_map<std::string, std::vector<std::uint16_t>> type_shard_occupancy;
-        std::set<std::string> emitted_dynamic_helper_type_ids;
         std::set<std::string> occupied_type_source_paths;
         static constexpr std::size_t maximum_function_signature_owner_relations{1'000'000U};
         std::size_t function_signature_owner_relation_count{};
@@ -1452,6 +1396,50 @@ public:
             }
             const auto file_id = "generated-source:" + relative_path.generic_string();
             return ImportedGeneratedSourceFile{file_id, relative_path.generic_string(), {}};
+        };
+
+        /// Creates one grouped header for address-specific ordinary instances of a Ghidra dynamic datatype.
+        const auto make_dynamic_generated_source_file = [&](std::string_view provider_id,
+                                                            std::string_view source_name) {
+            const auto key = std::string{provider_id} + "\n" + std::string{source_name};
+            const auto safe_name = safe_path_component(source_name.empty() ? "dynamic_type" : source_name);
+            auto relative_path = std::filesystem::path{"types"} / "dynamic_types" / (safe_name + ".h");
+            auto candidate = relative_path.generic_string();
+            if (!occupied_type_source_paths.emplace(type_path_key(candidate)).second) {
+                const auto suffix = stable_path_suffix(key);
+                relative_path = std::filesystem::path{"types"} / "dynamic_types" /
+                                (safe_name.substr(0U, 38U) + "__" + suffix + ".h");
+                candidate = relative_path.generic_string();
+                for (std::uint32_t collision{};
+                     !occupied_type_source_paths.emplace(type_path_key(candidate)).second; ++collision) {
+                    relative_path = std::filesystem::path{"types"} / "dynamic_types" /
+                                    (safe_name.substr(0U, 38U) + "__" + suffix + "_" +
+                                     std::to_string(collision + 1U) + ".h");
+                    candidate = relative_path.generic_string();
+                }
+            }
+            const auto file_id = "generated-source:" + candidate;
+            return std::pair{key, ImportedGeneratedSourceFile{file_id, candidate, {}}};
+        };
+
+        /// Serializes the fixed-layout descriptor graph emitted by the generic dynamic-layout lowerer.
+        const auto materialized_type_model_json = [](const core::DataTypeDescriptor& type,
+                                                     std::string_view file_id) {
+            Json fields = Json::array();
+            for (const auto& field : type.fields)
+                fields.push_back(Json{{"id", field.id}, {"name", field.name}, {"type_id", field.type_id},
+                                      {"offset", field.offset}, {"length", field.length},
+                                      {"bit_offset", field.bit_offset}, {"bit_size", field.bit_size},
+                                      {"ordinal", field.ordinal}, {"comment", field.comment}});
+            const auto kind = type.kind == core::DataTypeKind::array ? "array" : "structure";
+            return Json{{"id", type.id}, {"path", type.path}, {"name", type.name},
+                        {"namespace_name", type.namespace_name}, {"kind", kind}, {"size", type.size},
+                        {"alignment", type.alignment}, {"signed_value", type.signed_value},
+                        {"element_type", type.element_type}, {"element_count", type.element_count},
+                        {"fields", std::move(fields)}, {"enum_values", Json::array()},
+                        {"function_signature", nullptr},
+                        {"source_archive", type.source_archive.value_or("ghidra.gzf")},
+                        {"declaration", type.declaration}, {"comment", type.comment}, {"file_id", file_id}};
         };
 
         std::atomic<std::uint64_t> function_type_lookup_hits{};
@@ -2260,7 +2248,6 @@ public:
                     if (!payload)
                         return std::unexpected(payload.error());
                     auto record_payload = std::move(*payload);
-                    std::vector<Json> dynamic_helper_types_to_emit;
                     if (kind == "symbol") {
                         const auto symbol_type = unsigned_value(field_value(row.fields_json, "Symbol Type"));
                         if (symbol_type && *symbol_type != 6U && *symbol_type != 7U) {
@@ -2324,17 +2311,12 @@ public:
                             return std::unexpected(record_error(
                                 "A normalized GZF datatype has no stable model identity", table.name, row.key));
                         auto& model_value = *model;
-                        if (auto helpers = model_value.find("_migration_dynamic_helper_types");
-                            helpers != model_value.end()) {
-                            if (helpers->is_array())
-                                for (auto& helper : *helpers)
-                                    if (helper.is_object() && helper.contains("id") && helper["id"].is_string() &&
-                                        emitted_dynamic_helper_type_ids.emplace(
-                                            helper["id"].get<std::string>()).second)
-                                        dynamic_helper_types_to_emit.push_back(std::move(helper));
-                            model_value.erase("_migration_dynamic_helper_types");
-                        }
                         const auto type_id = model_value["id"].get<std::string>();
+                        const bool dynamic_descriptor = model_value.contains("dynamic_type_id") &&
+                                                        model_value["dynamic_type_id"].is_string() &&
+                                                        !model_value["dynamic_type_id"].get<std::string>().empty();
+                        if (dynamic_descriptor && !preserve_dynamic_data_types)
+                            model_value.erase("dynamic_type_id");
                         const auto namespace_name = model_value.value("namespace_name", std::string{});
                         const auto root_key = GzfSourceFileGrouping::root_key(namespace_name, table.name);
                         const auto shard_count = generated_source_grouping_plan.shard_count_by_root.find(root_key);
@@ -2356,7 +2338,8 @@ public:
                             imported_generated_source_files.push_back(make_generated_source_file(generated_source_group));
                             group = imported_source_file_group_index.emplace(generated_source_group.key, index).first;
                         }
-                        if (!type_id.starts_with("type.")) {
+                        if (!type_id.starts_with("type.") &&
+                            (!dynamic_descriptor || preserve_dynamic_data_types)) {
                             auto& generated_file = imported_generated_source_files[group->second];
                             generated_file.members.push_back({core::GeneratedSourceEntityKind::data_type, type_id,
                                                               core::GeneratedSourceEntityRole::declaration});
@@ -2381,36 +2364,155 @@ public:
                                                                   generated_file.function_signature_owners);
                             }
                         }
-                        for (const auto& helper_model : dynamic_helper_types_to_emit) {
-                            const auto helper_id = helper_model["id"].get<std::string>();
-                            const auto helper_namespace = helper_model.value("namespace_name", std::string{});
-                            constexpr std::string_view helper_table{"Composite Data Types"};
-                            const auto helper_root_key = GzfSourceFileGrouping::root_key(helper_namespace, helper_table);
-                            const auto helper_shard_count = generated_source_grouping_plan.shard_count_by_root.find(
-                                helper_root_key);
-                            const auto planned_helper_shard_count =
-                                helper_shard_count == generated_source_grouping_plan.shard_count_by_root.end()
-                                    ? 1U
-                                    : helper_shard_count->second;
-                            std::span<std::uint16_t> helper_shard_type_counts;
-                            if (planned_helper_shard_count > 1U) {
-                                auto [occupancy, inserted] = type_shard_occupancy.try_emplace(
-                                    helper_root_key, planned_helper_shard_count, std::uint16_t{});
-                                (void)inserted;
-                                helper_shard_type_counts = std::span<std::uint16_t>{occupancy->second};
+                    }
+                    if (table.name == "Data" && !preserve_dynamic_data_types) {
+                        const auto source_type_id = unsigned_value(field_value(row.fields_json, "Data Type ID"));
+                        const auto address_key = parse_signed_key(row.key);
+                        if (source_type_id && address_key) {
+                            const auto resolved = data_type_lookup.entries.find(*source_type_id);
+                            if (resolved != data_type_lookup.entries.end() &&
+                                !resolved->second.dynamic_type_id.empty()) {
+                                const auto* provider = dynamic_data_type_registry()->find(
+                                    resolved->second.dynamic_type_id);
+                                if (provider == nullptr)
+                                    return std::unexpected(record_error(
+                                        "A GZF dynamic datatype has no registered native layout provider",
+                                        table.name, row.key));
+                                const auto source_address = address_decoder->decode(
+                                    static_cast<std::uint64_t>(*address_key));
+                                const auto decoded_address = parse_default_space_address(source_address);
+                                if (!decoded_address)
+                                    return std::unexpected(record_error(
+                                        "A GZF dynamic datatype instance is outside the saved default memory space",
+                                        table.name, row.key));
+                                const auto address = *decoded_address;
+                                auto source_name = resolved->second.source_name.value_or(std::string{});
+                                if (source_name.empty()) {
+                                    const auto loaded_name = source_type_name(source_index, *source_type_id);
+                                    if (!loaded_name)
+                                        return std::unexpected(loaded_name.error());
+                                    if (*loaded_name)
+                                        source_name = **loaded_name;
+                                }
+                                if (source_name.empty())
+                                    source_name = "dynamic_type_" + std::to_string(*source_type_id);
+                                const auto memory_sample = source_index.memory_bytes_at(address,
+                                                                                       provider->maximum_read_size());
+                                if (!memory_sample)
+                                    return std::unexpected(memory_sample.error());
+                                if (!memory_sample->has_value() || memory_sample->value().empty())
+                                    return std::unexpected(record_error(
+                                        "A GZF dynamic datatype instance has no initialized bytes to materialize",
+                                        table.name, row.key));
+                                const auto language_id = program_payload.value("language_id", std::string{});
+                                const core::DynamicDataTypeContext context{
+                                    .data_type_id = resolved->second.canonical_identity,
+                                    .address_offset = address,
+                                    .architecture = language_id,
+                                    .big_endian = language_id.find(":BE:") != std::string::npos,
+                                    .maximum_component_nodes = core::maximum_dynamic_data_type_component_nodes,
+                                    .memory_reader = [&source_index](std::uint64_t target_address,
+                                                                     std::size_t maximum_bytes)
+                                        -> std::expected<std::optional<std::vector<std::uint8_t>>, std::string> {
+                                        if (maximum_bytes == 0U ||
+                                            maximum_bytes > core::maximum_dynamic_data_type_read_size)
+                                            return std::unexpected(
+                                                "A dynamic datatype requested an invalid referenced-memory range");
+                                        const auto target_bytes = source_index.memory_bytes_at(
+                                            target_address, maximum_bytes);
+                                        if (!target_bytes)
+                                            return std::unexpected(target_bytes.error().message);
+                                        return std::move(*target_bytes);
+                                    },
+                                };
+                                const auto layout = dynamic_data_type_registry()->get_all_components(
+                                    resolved->second.dynamic_type_id, context, memory_sample->value());
+                                if (!layout)
+                                    return std::unexpected(record_error(
+                                        "Unable to resolve a GZF dynamic datatype instance: " + layout.error(),
+                                        table.name, row.key));
+                                const auto address_suffix = std::format("{:X}", address);
+                                std::string instance_name;
+                                instance_name.reserve(source_name.size() + address_suffix.size() + 1U);
+                                for (const unsigned char character : source_name)
+                                    instance_name.push_back(
+                                        ((character >= 'a' && character <= 'z') ||
+                                         (character >= 'A' && character <= 'Z') ||
+                                         (character >= '0' && character <= '9') || character == '_')
+                                            ? static_cast<char>(character)
+                                            : '_');
+                                if (instance_name.empty())
+                                    instance_name = "dynamic_type";
+                                if (instance_name.front() >= '0' && instance_name.front() <= '9')
+                                    instance_name.insert(instance_name.begin(), '_');
+                                const auto family_name = instance_name;
+                                instance_name += "_" + address_suffix;
+                                const auto instance_id = "ghidra.dynamic.instance." +
+                                                         std::to_string(*source_type_id) + "." + address_suffix;
+                                const bool intern_supporting_types =
+                                    shared_dynamic_type_interning_enabled &&
+                                    gzf_dynamic_interning_budget_available(shared_dynamic_supporting_type_count);
+                                if (!intern_supporting_types)
+                                    shared_dynamic_type_interning_enabled = false;
+                                const auto supporting_family_id = intern_supporting_types
+                                                                      ? resolved->second.dynamic_type_id + "\n" +
+                                                                            source_name
+                                                                      : instance_id;
+                                const auto& supporting_family_name = intern_supporting_types ? family_name : instance_name;
+                                auto materialized = materialize_dynamic_data_type_layout(
+                                    *layout, instance_id, instance_name, {}, supporting_family_id,
+                                    supporting_family_name, intern_supporting_types);
+                                if (!materialized)
+                                    return std::unexpected(record_error(
+                                        "Unable to lower a GZF dynamic datatype instance: " + materialized.error(),
+                                        table.name, row.key));
+
+                                const auto group_key = resolved->second.dynamic_type_id + "\n" + source_name;
+                                auto group = dynamic_source_file_group_index.find(group_key);
+                                if (group == dynamic_source_file_group_index.end()) {
+                                    auto [new_key, source_file] = make_dynamic_generated_source_file(
+                                        resolved->second.dynamic_type_id, source_name);
+                                    const auto index = imported_generated_source_files.size();
+                                    imported_generated_source_files.push_back(std::move(source_file));
+                                    group = dynamic_source_file_group_index.emplace(std::move(new_key), index).first;
+                                }
+                                auto& generated_file = imported_generated_source_files[group->second];
+                                const auto emit_materialized_type = [&](core::DataTypeDescriptor& type,
+                                                                        bool supporting_type)
+                                    -> core::Result<void> {
+                                    if (supporting_type) {
+                                        if (intern_supporting_types) {
+                                            if (!generated_file.materialized_type_ids.emplace(type.id).second)
+                                                return {};
+                                            ++shared_dynamic_supporting_type_count;
+                                            type.name = generated_file.dynamic_type_names.allocate(std::move(type.name));
+                                        }
+                                    }
+                                    generated_file.members.push_back({core::GeneratedSourceEntityKind::data_type,
+                                                                      type.id,
+                                                                      core::GeneratedSourceEntityRole::declaration});
+                                    const auto model_json = materialized_type_model_json(type, generated_file.id);
+                                    progress.extend_total("data_type");
+                                    const auto emitted_type = emit(
+                                        MigrationEntity{"data_type", type.id,
+                                                        Json{{"schema_version", 1}, {"model", model_json}}.dump()},
+                                        accept, progress);
+                                    if (!emitted_type)
+                                        return std::unexpected(emitted_type.error());
+                                    return {};
+                                };
+                                for (auto& supporting_type : materialized->supporting_types) {
+                                    const auto emitted_type = emit_materialized_type(supporting_type, true);
+                                    if (!emitted_type)
+                                        return emitted_type;
+                                }
+                                const auto emitted_root = emit_materialized_type(materialized->root, false);
+                                if (!emitted_root)
+                                    return emitted_root;
+                                record_payload["data_type_id"] = materialized->root.id;
+                                record_payload["data_type_name"] = materialized->root.name;
+                                record_payload["byte_length"] = materialized->root.size;
                             }
-                            const auto helper_group = GzfSourceFileGrouping::assign(
-                                helper_namespace, helper_table, helper_id, planned_helper_shard_count,
-                                helper_shard_type_counts);
-                            auto helper_file = imported_source_file_group_index.find(helper_group.key);
-                            if (helper_file == imported_source_file_group_index.end()) {
-                                const auto index = imported_generated_source_files.size();
-                                imported_generated_source_files.push_back(make_generated_source_file(helper_group));
-                                helper_file = imported_source_file_group_index.emplace(helper_group.key, index).first;
-                            }
-                            imported_generated_source_files[helper_file->second].members.push_back(
-                                {core::GeneratedSourceEntityKind::data_type, helper_id,
-                                 core::GeneratedSourceEntityRole::declaration});
                         }
                     }
                     if (table.name == "Data" && record_payload.contains("data_type_id") &&
@@ -2440,19 +2542,6 @@ public:
                                                              record_payload.dump()}, accept, progress);
                     if (!result)
                         return std::unexpected(result.error());
-                    if (!dynamic_helper_types_to_emit.empty()) {
-                        progress.extend_total("data_type", dynamic_helper_types_to_emit.size());
-                        for (const auto& helper_model : dynamic_helper_types_to_emit) {
-                            const auto helper_id = helper_model["id"].get<std::string>();
-                            const auto helper_result = emit(
-                                MigrationEntity{"data_type", "ghidra-dynamic-type:" + helper_id,
-                                                Json{{"schema_version", 1U}, {"model", helper_model}}.dump()},
-                                accept, progress);
-                            if (!helper_result)
-                                return std::unexpected(helper_result.error());
-                        }
-                    }
-
                     if (*is_string) {
                         auto string_payload = record_payload;
                         string_payload["source_table"] = "Data";
@@ -2862,6 +2951,8 @@ public:
                                                            function_signature_owners);
         }
         std::ranges::sort(generated_source_files, {}, &core::GeneratedSourceFile::relative_path);
+        progress.extend_total("generated_source_file",
+                              static_cast<std::uint64_t>(dynamic_source_file_group_index.size()));
         for (const auto& source_file : generated_source_files) {
             Json members = Json::array();
             for (const auto& member : source_file.members)
@@ -4764,6 +4855,80 @@ private:
                 std::max(instruction_memory_window_peak_bytes_,
                          static_cast<std::uint64_t>(instruction_memory_window_bytes_.size()));
             return copy_sample(instruction_memory_window_start_address_, instruction_memory_window_bytes_);
+        }
+
+        /// Reads an address-specific dynamic datatype sample without loading its whole initialized memory block.
+        /// @param address Default-space start address of the saved Data row.
+        /// @param maximum_bytes Provider-declared sample bound, no larger than the domain's 64 KiB cap.
+        /// @return Bounded bytes from the containing initialized range, empty when memory is unavailable.
+        [[nodiscard]] core::Result<std::optional<std::vector<std::uint8_t>>> memory_bytes_at(
+            std::uint64_t address, std::size_t maximum_bytes) {
+            if (maximum_bytes == 0U || maximum_bytes > core::maximum_dynamic_data_type_read_size)
+                return std::unexpected(storage_error("A GZF dynamic datatype requested an invalid byte sample"));
+            constexpr std::string_view range_sql{
+                "SELECT row_id,start_address,byte_count FROM memory_byte_ranges "
+                "WHERE start_address<=? ORDER BY start_address DESC,row_id DESC LIMIT 1;"};
+            if (!prepare_cached(instruction_memory_range_lookup_, range_sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF dynamic datatype memory lookup",
+                                                     database_));
+            reset_statement(instruction_memory_range_lookup_);
+            const auto encoded_address = encode_address(address);
+            if (!bind_blob(instruction_memory_range_lookup_, 1, encoded_address)) {
+                reset_statement(instruction_memory_range_lookup_);
+                return std::unexpected(storage_error("Unable to bind a GZF dynamic datatype memory lookup",
+                                                     database_));
+            }
+            const auto range_step = sqlite3_step(instruction_memory_range_lookup_);
+            if (range_step == SQLITE_DONE) {
+                reset_statement(instruction_memory_range_lookup_);
+                return std::optional<std::vector<std::uint8_t>>{};
+            }
+            if (range_step != SQLITE_ROW) {
+                const auto error = storage_error("Unable to read GZF dynamic datatype memory metadata", database_);
+                reset_statement(instruction_memory_range_lookup_);
+                return std::unexpected(error);
+            }
+            const auto range_row_id = sqlite3_column_int64(instruction_memory_range_lookup_, 0);
+            const auto range_start = column_blob(instruction_memory_range_lookup_, 1);
+            const auto range_size = sqlite3_column_int64(instruction_memory_range_lookup_, 2);
+            reset_statement(instruction_memory_range_lookup_);
+            if (range_row_id <= 0 || !range_start || range_start->size() != 8U || range_size <= 0)
+                return std::unexpected(storage_error("A GZF dynamic datatype memory range is malformed"));
+            const auto start_address = decode_address(*range_start);
+            const auto byte_count = static_cast<std::uint64_t>(range_size);
+            if (address < start_address || address - start_address >= byte_count)
+                return std::optional<std::vector<std::uint8_t>>{};
+            const auto relative_address = address - start_address;
+            const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(
+                static_cast<std::uint64_t>(maximum_bytes), byte_count - relative_address));
+            constexpr std::string_view slice_sql{
+                "SELECT substr(bytes,?,?) FROM memory_byte_ranges WHERE row_id=?;"};
+            if (!prepare_cached(instruction_memory_window_slice_, slice_sql))
+                return std::unexpected(storage_error("Unable to prepare a bounded GZF dynamic datatype sample",
+                                                     database_));
+            reset_statement(instruction_memory_window_slice_);
+            const bool slice_bound =
+                sqlite3_bind_int64(instruction_memory_window_slice_, 1,
+                                   static_cast<sqlite3_int64>(relative_address + 1U)) == SQLITE_OK &&
+                sqlite3_bind_int64(instruction_memory_window_slice_, 2,
+                                   static_cast<sqlite3_int64>(count)) == SQLITE_OK &&
+                sqlite3_bind_int64(instruction_memory_window_slice_, 3, range_row_id) == SQLITE_OK;
+            if (!slice_bound) {
+                reset_statement(instruction_memory_window_slice_);
+                return std::unexpected(storage_error("Unable to bind a bounded GZF dynamic datatype sample",
+                                                     database_));
+            }
+            const auto slice_step = sqlite3_step(instruction_memory_window_slice_);
+            if (slice_step != SQLITE_ROW) {
+                const auto error = storage_error("Unable to read a bounded GZF dynamic datatype sample", database_);
+                reset_statement(instruction_memory_window_slice_);
+                return std::unexpected(error);
+            }
+            auto sample = column_blob(instruction_memory_window_slice_, 0);
+            reset_statement(instruction_memory_window_slice_);
+            if (!sample || sample->size() != count)
+                return std::unexpected(storage_error("A bounded GZF dynamic datatype sample is incomplete"));
+            return std::optional<std::vector<std::uint8_t>>{std::move(*sample)};
         }
 
         /// Looks up the initialized range containing one address and loads only that range for string decoding.
@@ -7677,304 +7842,18 @@ private:
         return MigrationEntity{"program", "program:" + source_name, payload.dump()};
     }
 
-    using GzfDynamicTypeResolver = std::optional<GzfDynamicTypeLayout> (*) (
-        std::span<const std::uint8_t>, bool, std::uint64_t);
-
-    /// Registers providers by Ghidra implementation class; the ordinary type model consumes their common layout.
-    struct GzfDynamicTypeProvider final {
-        /// Fully-qualified persisted Java class from Ghidra's Built-in datatypes table.
-        std::string_view source_class_name;
-        /// Resolves one bounded instance into a provider-neutral structure layout.
-        GzfDynamicTypeResolver resolve{};
-    };
-
-    /// Resolves a little- or big-endian 32-bit value from a bounded dynamic-type sample.
-    /// @param bytes Instance bytes supplied by the saved GZF memory map.
-    /// @param offset Byte offset of the requested value.
-    /// @param big_endian Source Program byte order.
-    /// @return Value only when the full four-byte range is available.
-    [[nodiscard]] static std::optional<std::uint32_t> dynamic_type_u32(
-        std::span<const std::uint8_t> bytes, std::size_t offset, bool big_endian) noexcept {
-        if (offset > bytes.size() || bytes.size() - offset < 4U)
-            return std::nullopt;
-        std::uint32_t value{};
-        for (std::size_t index{}; index < 4U; ++index) {
-            const auto source_index = big_endian ? index : 3U - index;
-            value = (value << 8U) | bytes[offset + source_index];
-        }
-        return value;
-    }
-
-    /// Resolves Ghidra's instance-dependent PE Rich table into its ordinary structure components.
-    ///
-    /// This is a provider for the persisted DynamicDataType implementation class, not a type-name override. It ports
-    /// the bounded Rich/DanS scan from Ghidra's RichTable and emits the component list from PERichTableDataType.
-    /// @param bytes At most 400 initialized bytes at the Data instance address.
-    /// @param big_endian Source Program byte order used by Ghidra MemBuffer reads.
-    /// @param source_type_id Persisted Built-in datatypes key used to make stable field IDs.
-    /// @return A fixed layout only when the signatures, XOR pads, and record bounds are internally consistent.
-    [[nodiscard]] static std::optional<GzfDynamicTypeLayout> resolve_rich_table_dynamic_layout(
-        std::span<const std::uint8_t> bytes, bool big_endian, std::uint64_t source_type_id) {
-        constexpr std::uint32_t rich_signature{0x68636952U};
-        constexpr std::uint32_t pe_signature{0x00004550U};
-        constexpr std::uint32_t dans_signature{0x536e6144U};
-        constexpr std::size_t maximum_search_dwords{100U};
-        constexpr std::size_t maximum_sample_bytes{maximum_search_dwords * 4U};
-        bytes = bytes.first(std::min(bytes.size(), maximum_sample_bytes));
-
-        std::optional<std::size_t> rich_offset;
-        for (std::size_t offset{}; offset + 4U <= bytes.size() && offset / 4U < maximum_search_dwords;
-             offset += 4U) {
-            const auto value = dynamic_type_u32(bytes, offset, big_endian);
-            if (!value)
-                break;
-            if (*value == rich_signature) {
-                rich_offset = offset;
-                break;
-            }
-            if (*value == pe_signature)
-                break;
-        }
-        if (!rich_offset || *rich_offset > bytes.size() || bytes.size() - *rich_offset < 8U)
-            return std::nullopt;
-
-        const auto mask = dynamic_type_u32(bytes, *rich_offset + 4U, big_endian);
-        if (!mask)
-            return std::nullopt;
-        std::optional<std::size_t> dans_offset;
-        for (std::size_t offset = *rich_offset; offset >= 4U;) {
-            offset -= 4U;
-            const auto value = dynamic_type_u32(bytes, offset, big_endian);
-            if (!value)
-                break;
-            if ((*value ^ *mask) == dans_signature) {
-                dans_offset = offset;
-                break;
-            }
-        }
-        // Ghidra's Data item starts at the Rich table's DanS word; fields are laid out from that same base.
-        if (!dans_offset || *dans_offset != 0U || *rich_offset < 16U || (*rich_offset - 16U) % 8U != 0U)
-            return std::nullopt;
-        for (std::size_t offset = 4U; offset < 16U; offset += 4U) {
-            const auto padding = dynamic_type_u32(bytes, offset, big_endian);
-            if (!padding || (*padding ^ *mask) != 0U)
-                return std::nullopt;
-        }
-
-        const auto record_count = (*rich_offset - 16U) / 8U;
-        const auto byte_length = *rich_offset + 8U;
-        if (record_count > 0xffffffffU || byte_length > 0xffffffffU)
-            return std::nullopt;
-        std::uint32_t product_name_width{1U};
-        for (auto remaining = record_count; remaining > 10U; remaining /= 10U)
-            ++product_name_width;
-
-        GzfDynamicTypeLayout layout;
-        layout.byte_length = static_cast<std::uint32_t>(byte_length);
-        layout.alignment = 4U;
-        layout.fields = Json::array();
-        layout.helper_types = Json::array();
-        const std::string product_info_type_id{"ghidra.dynamic.PERichTableDataType.ProductInfo"};
-        const std::string rich_record_type_id{"ghidra.dynamic.PERichTableDataType.MSRichRecord"};
-        const std::string product_id_type_id{"ghidra.dynamic.PERichTableDataType.MSProductID"};
-        const std::string build_number_type_id{"ghidra.dynamic.PERichTableDataType.MSProductBuildNumber"};
-        const std::string object_count_type_id{"ghidra.dynamic.PERichTableDataType.RichObjectCount"};
-        const auto add_field = [&](std::string name, std::string_view type_id, std::uint32_t offset,
-                                   std::uint32_t length, std::uint32_t ordinal, std::string comment = {}) {
-            layout.fields.push_back(Json{
-                {"id", "ghidra.dynamic.field." + std::to_string(source_type_id) + "." +
-                           std::to_string(ordinal)},
-                {"name", std::move(name)}, {"type_id", type_id}, {"offset", offset}, {"length", length},
-                {"bit_offset", 0U}, {"bit_size", 0U}, {"ordinal", ordinal}, {"comment", std::move(comment)},
-            });
-        };
-        add_field("field0", "type.uint4", 0U, 4U, 0U, "DanS signature encoded with the Rich mask");
-        add_field("__pad0", "type.uint4", 4U, 4U, 1U, "XOR-encoded zero padding");
-        add_field("__pad1", "type.uint4", 8U, 4U, 2U, "XOR-encoded zero padding");
-        add_field("__pad2", "type.uint4", 12U, 4U, 3U, "XOR-encoded zero padding");
-        for (std::size_t index{}; index < record_count; ++index) {
-            std::array<char, 32U> digits{};
-            const auto [end, error] = std::to_chars(digits.data(), digits.data() + digits.size(), index);
-            if (error != std::errc{})
-                return std::nullopt;
-            std::string name{"product_"};
-            const auto digits_count = static_cast<std::size_t>(end - digits.data());
-            if (digits_count < product_name_width)
-                name.append(product_name_width - digits_count, '0');
-            name.append(digits.data(), end);
-            const auto offset = static_cast<std::uint32_t>(16U + index * 8U);
-            const auto product_info = dynamic_type_u32(bytes, offset, big_endian);
-            const auto object_count = dynamic_type_u32(bytes, offset + 4U, big_endian);
-            if (!product_info || !object_count)
-                return std::nullopt;
-            add_field(std::move(name), rich_record_type_id, offset, 8U, static_cast<std::uint32_t>(4U + index),
-                      "MSRichRecord");
-        }
-        const auto signature_offset = static_cast<std::uint32_t>(*rich_offset);
-        const auto signature_ordinal = static_cast<std::uint32_t>(4U + record_count);
-        add_field("signature", "type.uint4", signature_offset, 4U, signature_ordinal, "Rich signature");
-        add_field("mask", "type.uint4", signature_offset + 4U, 4U, signature_ordinal + 1U, "Rich XOR mask");
-
-        const auto helper_field = [&](std::string_view id, std::string name, std::string_view type_id,
-                                      std::uint32_t offset, std::uint32_t length, std::uint32_t ordinal) {
-            return Json{{"id", id}, {"name", std::move(name)}, {"type_id", type_id}, {"offset", offset},
-                        {"length", length}, {"bit_offset", 0U}, {"bit_size", 0U}, {"ordinal", ordinal},
-                        {"comment", "Reconstructed from Ghidra's dynamic Rich datatype implementation"}};
-        };
-        const auto helper_type = [&](std::string id, std::string name, std::string kind, std::uint32_t size,
-                                     std::uint32_t alignment, Json fields) {
-            layout.helper_types.push_back(Json{
-                {"id", std::move(id)}, {"path", ""}, {"name", std::move(name)}, {"namespace_name", "PE"},
-                {"kind", std::move(kind)}, {"size", size}, {"alignment", alignment},
-                {"signed_value", false}, {"element_type", ""}, {"element_count", 0U},
-                {"fields", std::move(fields)}, {"enum_values", Json::array()}, {"function_signature", nullptr},
-                {"source_archive", "ghidra.gzf"},
-                {"comment", "Runtime-only datatype reconstructed from Ghidra's dynamic Rich table provider"},
-                {"file_id", ""},
-            });
-        };
-        helper_type(product_id_type_id, "MSProductID", "unsigned_integer", 2U, 2U, Json::array());
-        helper_type(build_number_type_id, "MSProductBuildNumber", "unsigned_integer", 2U, 2U, Json::array());
-        helper_type(object_count_type_id, "RichObjectCount", "unsigned_integer", 4U, 4U, Json::array());
-        helper_type(product_info_type_id, "ProductInfo", "structure", 4U, 2U,
-                    Json::array({helper_field("ghidra.dynamic.field.PERichTableDataType.ProductInfo.product",
-                                              "product", product_id_type_id, 0U, 2U, 0U),
-                                 helper_field("ghidra.dynamic.field.PERichTableDataType.ProductInfo.buildNumber",
-                                              "buildNumber", build_number_type_id, 2U, 2U, 1U)}));
-        helper_type(rich_record_type_id, "MSRichRecord", "structure", 8U, 4U,
-                    Json::array({helper_field("ghidra.dynamic.field.PERichTableDataType.MSRichRecord.productInfo",
-                                              "productInfo", product_info_type_id, 0U, 4U, 0U),
-                                 helper_field("ghidra.dynamic.field.PERichTableDataType.MSRichRecord.objectCount",
-                                              "objectCount", object_count_type_id, 4U, 4U, 1U)}));
-        return layout;
-    }
-
-    /// Finds a Ghidra dynamic datatype provider by persisted implementation class.
-    /// @param source_class_name Fully-qualified Java class stored in the Built-in datatypes row.
-    /// @return Registered provider, or null when this importer has no layout resolver for the class.
-    [[nodiscard]] static const GzfDynamicTypeProvider* dynamic_type_provider(
-        std::string_view source_class_name) noexcept {
-        static constexpr std::array providers{
-            GzfDynamicTypeProvider{
-                "ghidra.app.util.bin.format.pe.rich.PERichTableDataType", &resolve_rich_table_dynamic_layout},
-        };
-        const auto found = std::ranges::find(providers, source_class_name, &GzfDynamicTypeProvider::source_class_name);
-        return found == providers.end() ? nullptr : &*found;
-    }
-
-    /// Checks whether two dynamic instances have the same reusable declaration shape.
-    ///
-    /// Ghidra's dynamic components may carry per-instance value comments. Those comments do not change the C++ type
-    /// shape and therefore must not make otherwise compatible instances conflict.
-    [[nodiscard]] static bool dynamic_type_layout_shapes_match(
-        const GzfDynamicTypeLayout& left, const GzfDynamicTypeLayout& right) {
-        if (left.byte_length != right.byte_length || left.alignment != right.alignment ||
-            !left.fields.is_array() || !right.fields.is_array() || left.fields.size() != right.fields.size() ||
-            left.helper_types != right.helper_types)
-            return false;
-        constexpr std::array<std::string_view, 8U> shape_keys{
-            "name", "type_id", "offset", "length", "bit_offset", "bit_size", "ordinal", "id"};
-        for (std::size_t index{}; index < left.fields.size(); ++index)
-            for (const auto key : shape_keys)
-                if (!left.fields[index].contains(key) || !right.fields[index].contains(key) ||
-                    left.fields[index][key] != right.fields[index][key])
-                    return false;
-        return true;
-    }
-
-    /// Reads a bounded dynamic-type sample directly from the one staged memory sub-block containing its address.
-    ///
-    /// This avoids waiting for full memory-entity streaming or retaining whole initialized blocks in RAM. FileBytes
-    /// samples use indexed SQLite slices; DBBuffer samples are capped to a short prefix before copying the requested
-    /// window. Only a dynamic Data instance triggers this scan of the already staged sub-block metadata.
-    /// @param database_path Expanded GZF database needed for BufferSubMemoryBlock data.
-    /// @param source_index Indexed Memory Blocks, Sub Memory Blocks, and File Bytes rows.
-    /// @param address_decoder Ghidra AddressMapDB decoder for the Data item address and block ranges.
-    /// @param target Data instance address in the default RAM space.
-    /// @return Up to 400 bytes, or no sample when the address is not in initialized source memory.
-    [[nodiscard]] static core::Result<std::optional<GzfDynamicTypeSample>> dynamic_type_sample_at_address(
-        const std::filesystem::path& database_path, SourceRecordIndex& source_index,
-        const GzfProgramAddressDecoder& address_decoder, const core::Address& target) {
-        constexpr std::size_t maximum_dynamic_sample_bytes{400U};
-        constexpr std::uint64_t maximum_database_buffer_prefix{64U * 1024U};
-        std::optional<GzfDynamicTypeSample> sample;
-        const auto scanned = source_index.for_each_record(
-            "Sub Memory Blocks", [&](const GzfDatabaseRecord& row) -> core::Result<void> {
-                if (sample)
-                    return {};
-                const auto block_type = unsigned_value(field_value(row.fields_json, "Type"));
-                const auto parent_id = unsigned_value(field_value(row.fields_json, "Parent ID"));
-                const auto length = unsigned_value(field_value(row.fields_json, "Length"));
-                const auto block_offset = unsigned_value(field_value(row.fields_json, "Starting Offset"));
-                const auto source_id = unsigned_value(field_value(row.fields_json, "Source ID"));
-                const auto source_offset = unsigned_value(field_value(row.fields_json, "Source Address/Offset"));
-                if (!block_type || (*block_type != 2U && *block_type != 4U) || !parent_id || !length ||
-                    *length == 0U || !block_offset || !source_id || !source_offset)
-                    return {};
-                const auto parent = source_index.find_record("Memory Blocks", std::to_string(*parent_id));
-                if (!parent)
-                    return std::unexpected(parent.error());
-                if (!*parent)
-                    return {};
-                const auto parent_start = unsigned_value(field_value((**parent).fields_json, "Start Address"));
-                if (!parent_start)
-                    return {};
-                const auto block_address = add_address_offset(address_decoder.decode(*parent_start), *block_offset);
-                if (!block_address)
-                    return {};
-                const auto block_start = parse_default_space_address(*block_address);
-                if (!block_start || target.space != "ram" || target.offset < *block_start ||
-                    target.offset - *block_start >= *length)
-                    return {};
-                const auto displacement = target.offset - *block_start;
-                const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(
-                    maximum_dynamic_sample_bytes, *length - displacement));
-                std::vector<std::uint8_t> bytes;
-                if (*block_type == 4U) {
-                    if (*source_offset > std::numeric_limits<std::uint64_t>::max() - displacement)
-                        return {};
-                    auto source_bytes = source_index.read_file_bytes_range(
-                        std::to_string(*source_id), *source_offset + displacement, count);
-                    if (!source_bytes)
-                        return std::unexpected(source_bytes.error());
-                    bytes = std::move(*source_bytes);
-                } else {
-                    if (*source_id > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) ||
-                        *source_offset != 0U || displacement > maximum_database_buffer_prefix ||
-                        count > maximum_database_buffer_prefix - displacement)
-                        return {};
-                    const auto required_prefix = static_cast<std::size_t>(displacement + count);
-                    auto source_bytes = GzfChainedBufferReader::read_database_buffer(
-                        database_path, static_cast<std::int32_t>(*source_id), required_prefix);
-                    if (!source_bytes)
-                        return std::unexpected(source_bytes.error());
-                    bytes.assign(source_bytes->begin() + static_cast<std::ptrdiff_t>(displacement),
-                                 source_bytes->begin() + static_cast<std::ptrdiff_t>(required_prefix));
-                }
-                GzfDynamicTypeSample resolved_sample;
-                resolved_sample.size = std::min(bytes.size(), resolved_sample.values.size());
-                std::ranges::copy(std::span{bytes}.first(resolved_sample.size), resolved_sample.values.begin());
-                sample = std::move(resolved_sample);
-                return {};
-            });
-        if (!scanned)
-            return std::unexpected(scanned.error());
-        return sample;
-    }
-
     /// Builds one bounded immutable lookup for the type identity/name fields repeated by Ghidra Data rows.
     /// @param source_index Committed disk-backed datatype tables from the inspected Program database.
     /// @param builtin_type_widths Source ABI widths used to recognize aliases with omitted serialized lengths.
     /// @return Canonical IDs and retained names for at most 131,072 source datatypes, or an index diagnostic.
     [[nodiscard]] static core::Result<GzfDataTypeLookup> build_data_type_lookup(
-        const std::filesystem::path& database_path, const std::vector<GzfTableDescriptor>& catalog,
-        const GzfProgramAddressDecoder& address_decoder, bool source_big_endian,
         SourceRecordIndex& source_index, const GzfBuiltinTypeWidths& builtin_type_widths) {
         static constexpr std::array<std::string_view, 7U> type_tables{
             "Built-in datatypes", "Typedefs", "Arrays", "Pointers", "Composite Data Types",
             "Function Definitions", "Enumeration Data Types"};
         GzfDataTypeLookup lookup;
         lookup.entries.reserve(maximum_data_type_lookup_entries);
+        const auto dynamic_types = ghidra_gzf::dynamic_data_type_registry();
         std::size_t retained_name_bytes{};
         for (const auto table_name : type_tables) {
             const auto scanned = source_index.for_each_record(table_name, [&](const GzfDatabaseRecord& row) {
@@ -8016,8 +7895,13 @@ private:
                 }
                 if (table_name == "Built-in datatypes") {
                     const auto class_name = field_value(row.fields_json, "Class Name");
-                    if (class_name.is_string())
+                    if (class_name.is_string()) {
                         resolved.source_class_name = class_name.get<std::string>();
+                        if (const auto* provider = dynamic_types->find(resolved.source_class_name)) {
+                            resolved.dynamic_type_id = std::string{provider->provider_id()};
+                            ++lookup.registered_dynamic_type_count;
+                        }
+                    }
                 }
                 if (table_name == "Arrays") {
                     const auto dimension = unsigned_value(field_value(row.fields_json, "Dimension")).value_or(0U);
@@ -8112,68 +7996,6 @@ private:
                 ++lookup.unresolved_array_sizes;
         }
 
-        const bool has_dynamic_providers = std::ranges::any_of(lookup.entries, [](const auto& entry) {
-            return dynamic_type_provider(entry.second.source_class_name) != nullptr;
-        });
-        if (!has_dynamic_providers)
-            return lookup;
-        const auto data_table = std::ranges::find_if(catalog, [](const GzfTableDescriptor& table) {
-            return table.indexed_column == -1 && table.name == "Data";
-        });
-        if (data_table == catalog.end())
-            return lookup;
-        const auto scanned = GzfDatabaseReader::for_each_table_record(
-            database_path, *data_table, [&](const GzfDatabaseRecord& row) -> core::Result<void> {
-                const auto source_type_id = unsigned_value(field_value(row.fields_json, "Data Type ID"));
-                if (!source_type_id)
-                    return {};
-                const auto resolved = lookup.entries.find(*source_type_id);
-                if (resolved == lookup.entries.end())
-                    return {};
-                const auto* provider = dynamic_type_provider(resolved->second.source_class_name);
-                if (provider == nullptr)
-                    return {};
-                ++lookup.dynamic_data_instances_seen;
-                const auto signed_key = parse_signed_key(row.key);
-                if (!signed_key) {
-                    ++lookup.dynamic_data_instances_unresolved;
-                    return {};
-                }
-                const auto address = address_decoder.decode_address(std::bit_cast<std::uint64_t>(*signed_key));
-                if (address.space != "ram") {
-                    ++lookup.dynamic_data_instances_unresolved;
-                    return {};
-                }
-                auto sample = dynamic_type_sample_at_address(
-                    database_path, source_index, address_decoder, address);
-                if (!sample)
-                    return std::unexpected(sample.error());
-                if (!*sample) {
-                    ++lookup.dynamic_data_instances_unresolved;
-                    return {};
-                }
-                const auto layout = provider->resolve(
-                    std::span{(**sample).values}.first((**sample).size), source_big_endian, *source_type_id);
-                if (!layout) {
-                    ++lookup.dynamic_data_instances_unresolved;
-                    return {};
-                }
-                ++lookup.dynamic_data_instances_resolved;
-                if (resolved->second.dynamic_layout_conflict)
-                    return {};
-                if (!resolved->second.dynamic_layout) {
-                    resolved->second.byte_length = layout->byte_length;
-                    resolved->second.dynamic_layout = *layout;
-                } else if (!dynamic_type_layout_shapes_match(*resolved->second.dynamic_layout, *layout)) {
-                    resolved->second.dynamic_layout.reset();
-                    resolved->second.byte_length = 0U;
-                    resolved->second.dynamic_layout_conflict = true;
-                    ++lookup.dynamic_layout_conflicts;
-                }
-                return {};
-            });
-        if (!scanned)
-            return std::unexpected(scanned.error());
         return lookup;
     }
 
@@ -8642,10 +8464,10 @@ private:
         if (table_name == "Built-in datatypes") {
             const auto class_name = field_value(row.fields_json, "Class Name");
             const auto source_class = class_name.is_string() ? class_name.get<std::string>() : std::string{};
-            if (resolved_source_type != nullptr && resolved_source_type->dynamic_layout) {
-                // Dynamic Ghidra types use their resolved instance layout and then flow through the same structure
-                // descriptor, field navigation, source grouping, and materialization paths as persisted composites.
-                kind = "structure";
+            if (resolved_source_type != nullptr && !resolved_source_type->dynamic_type_id.empty()) {
+                // A Ghidra DynamicDataType has no stable fixed extent or component graph to place in the ordinary
+                // descriptor. Preserve the provider identity; Listing resolves its layout from each address.
+                kind = "unknown";
             } else if (source_class.find("VoidDataType") != std::string::npos || name == "void") {
                 kind = "void";
                 name = "void_t";
@@ -8711,6 +8533,8 @@ private:
             if (const auto resolved = builtin_type_size(class_name, builtin_name, builtin_type_widths))
                 size = *resolved;
         }
+        if (resolved_source_type != nullptr && !resolved_source_type->dynamic_type_id.empty())
+            size = 0U;
         const auto alignment = nonnegative_value(field_value(row.fields_json, "Alignment")).value_or(0U);
         auto size_u32 = static_cast<std::uint32_t>(std::min<std::uint64_t>(size, 0xffffffffU));
         auto alignment_u32 = static_cast<std::uint32_t>(std::min<std::uint64_t>(alignment, 0xffffffffU));
@@ -8736,6 +8560,8 @@ private:
             {"comment", comment_value.is_string() ? comment_value.get<std::string>() : ""},
             {"file_id", ""},
         };
+        if (resolved_source_type != nullptr && !resolved_source_type->dynamic_type_id.empty())
+            model["dynamic_type_id"] = resolved_source_type->dynamic_type_id;
 
         if (table_name == "Built-in datatypes" && kind == "pointer") {
             const auto class_name = field_value(row.fields_json, "Class Name");
@@ -8866,15 +8692,6 @@ private:
             if (!parameters)
                 return std::unexpected(parameters.error());
             model["function_signature"] = std::move(signature);
-        }
-        if (resolved_source_type != nullptr && resolved_source_type->dynamic_layout) {
-            model["kind"] = "structure";
-            model["size"] = resolved_source_type->dynamic_layout->byte_length;
-            model["alignment"] = resolved_source_type->dynamic_layout->alignment;
-            model["fields"] = resolved_source_type->dynamic_layout->fields;
-            if (resolved_source_type->dynamic_layout->helper_types.is_array() &&
-                !resolved_source_type->dynamic_layout->helper_types.empty())
-                model["_migration_dynamic_helper_types"] = resolved_source_type->dynamic_layout->helper_types;
         }
         if (entity_namespace_plan != nullptr) {
             const auto source_name = field_value(row.fields_json, "Name");

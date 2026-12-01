@@ -8,6 +8,7 @@ import pe_loader;
 import recode.core;
 import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.project.config;
+import recode.runtime.project.input_manifest;
 import recode.runtime.projections.software_model;
 import recode.runtime.storage.listing.instruction_chunk;
 import recode.runtime.storage.listing.instruction_chunk_publisher;
@@ -206,6 +207,18 @@ struct LegacyAnalysisOutput final {
     std::size_t unique_analyzer_count{};
 };
 
+/// Holds the parsed PE compatibility metadata for one live project session, excluding mapped bytes.
+/// The immutable project artifact is verified on the first compatibility run; later runs reuse this metadata while
+/// rebinding memory reads to the current revision-pinned ProjectMemoryProvider.
+struct LegacyPeImageCache final {
+    /// Mutable parser view whose mapped-image buffer is released after project memory is bound.
+    std::shared_ptr<pe::LoadedPeImage> image;
+    /// SHA-256 identity established from the verified project input on the cache miss path.
+    std::string input_sha256;
+    /// Exact source byte length established from the verified project input on the cache miss path.
+    std::uint64_t input_byte_size{};
+};
+
 /// Pairs one trusted legacy signature with any canonical descriptor nodes needed to represent its pointer types.
 struct LegacyImportedSignature final {
     /// Canonical return, parameter, and calling-convention facts mapped from the imported legacy prototype.
@@ -240,6 +253,42 @@ private:
         std::size_t disabled_boolean_count{};
     };
 
+    /// Reads the bounded project memory-region catalog needed by compatibility analyzers.
+    /// @param snapshot Immutable query and mapped-memory providers pinned for this analyzer run.
+    /// @return The complete catalog within the shared row/payload limits, or an empty vector when project providers
+    /// are unavailable.
+    [[nodiscard]] static core::Result<std::vector<core::MemoryRegion>>
+    read_project_memory_region_catalog(const core::contracts::AnalysisSnapshot& snapshot) {
+        if (!snapshot.query || !snapshot.memory)
+            return std::vector<core::MemoryRegion>{};
+        return core::contracts::read_project_memory_region_catalog(*snapshot.query);
+    }
+
+    /// Binds the revision-pinned project query and bounded executable-region catalog to the legacy context.
+    /// @param snapshot Immutable query and mapped-memory providers pinned for this analyzer run.
+    /// @param project_regions Bounded mapped-region catalog from the same pinned project snapshot.
+    /// @return Coverage source, or an empty pointer when project providers are unavailable.
+    [[nodiscard]] static core::Result<std::shared_ptr<const legacy::ProjectModelReadSource>>
+    make_project_model_read_source(const core::contracts::AnalysisSnapshot& snapshot,
+                                   const std::vector<core::MemoryRegion>& project_regions) {
+        if (!snapshot.query || !snapshot.memory)
+            return std::shared_ptr<const legacy::ProjectModelReadSource>{};
+
+        auto source = std::make_shared<legacy::ProjectModelReadSource>();
+        source->query = snapshot.query;
+        source->executable_ranges.reserve(project_regions.size());
+        for (const core::MemoryRegion& region : project_regions) {
+            if (!region.permissions.executable || region.range.start.space.name() != "ram" ||
+                region.range.end.space != region.range.start.space ||
+                region.range.start.offset > region.range.end.offset)
+                continue;
+            source->executable_ranges.push_back(
+                legacy::AddressRange{region.range.start.offset, region.range.end.offset});
+        }
+        std::ranges::sort(source->executable_ranges, {}, &legacy::AddressRange::start);
+        return std::shared_ptr<const legacy::ProjectModelReadSource>{std::move(source)};
+    }
+
 public:
     /// Runs the requested legacy profile, verifies the default profile, and optionally converts facts to events.
     /// @param config Project artifact, language specification, identity, and legacy-promotion policy.
@@ -261,7 +310,8 @@ public:
         std::uint64_t expected_primary_byte_size, std::string_view expected_sla_fingerprint,
         legacy::AnalysisProgressHandler progress_handler,
         const std::shared_ptr<storage_objects::ObjectStore>& object_store,
-        const std::shared_ptr<projections::SoftwareModelProjection>& projection) {
+        const std::shared_ptr<projections::SoftwareModelProjection>& projection,
+        LegacyPeImageCache& pe_image_cache) {
         bool progress_observer_available = static_cast<bool>(progress_handler);
         const auto report_progress = [&](legacy::AnalysisProgressSnapshot progress) {
             if (!progress_observer_available)
@@ -289,23 +339,80 @@ public:
             .stage = "loading_binary",
             .message = "Loading the executable and analysis inputs",
         });
-        auto legacy_image = pe::PeLoader::load_file(config.primary_input_content_path());
-        if (!legacy_image) {
-            span.fail("Legacy analyzer profile could not load the PE image");
-            return std::unexpected(core::Error::make(core::DiagnosticCode::parse_failure,
-                                                     "Legacy analyzer profile could not load the primary PE: " +
-                                                         legacy_image.error().message));
+        if (!snapshot.memory) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Legacy analysis requires the project's mapped-memory provider");
+            span.fail(error, "legacy_project_memory_provider");
+            return std::unexpected(error);
         }
+        const bool pe_image_cache_hit = static_cast<bool>(pe_image_cache.image);
+        if (!pe_image_cache_hit) {
+            auto prepared_input = InputArtifactManifestStore::prepare(
+                config.directory, config.primary_artifact, InputArtifactPreparationMode::capture_project_local_copy);
+            if (!prepared_input) {
+                span.fail(prepared_input.error(), "pinned_pe_input_prepare");
+                return std::unexpected(prepared_input.error());
+            }
+            span.attribute("recode.analysis.pe_input_source", "pinned_project_artifact");
+            pe::LoadOptions legacy_load_options;
+            legacy_load_options.strict = config.load_options.strict;
+            legacy_load_options.parse_directories = config.load_options.parse_directories;
+            legacy_load_options.maximum_image_size = config.load_options.maximum_image_size;
+            auto parsed_image = pe::PeLoader::load_file(prepared_input->resolved_path, legacy_load_options);
+            if (!parsed_image) {
+                span.fail("Legacy analyzer profile could not load the PE image");
+                return std::unexpected(core::Error::make(core::DiagnosticCode::parse_failure,
+                                                         "Legacy analyzer profile could not load the primary PE: " +
+                                                             parsed_image.error().message));
+            }
+            if (const auto recorded = InputArtifactManifestStore::record_loaded_image(
+                    *prepared_input, config.load_options, *parsed_image);
+                !recorded) {
+                span.fail(recorded.error(), "record_legacy_input_mapping");
+                return std::unexpected(recorded.error());
+            }
+            const auto loaded_primary_sha256 = core::sha256_digest_hex(parsed_image->file_bytes());
+            const auto loaded_primary_byte_size = static_cast<std::uint64_t>(parsed_image->file_bytes().size());
+            if (loaded_primary_sha256 != prepared_input->manifest.sha256 ||
+                loaded_primary_byte_size != prepared_input->manifest.byte_size) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "The compatibility PE parser did not read the verified project input bytes");
+                span.fail(error, "legacy_input_identity_mismatch");
+                return std::unexpected(error);
+            }
+            pe_image_cache.input_sha256 = prepared_input->manifest.sha256;
+            pe_image_cache.input_byte_size = prepared_input->manifest.byte_size;
+            pe_image_cache.image = std::make_shared<pe::LoadedPeImage>(std::move(*parsed_image));
+            span.attribute("recode.analysis.pe_metadata_cache", "loaded_and_cached");
+        } else {
+            span.attribute("recode.analysis.pe_metadata_cache", "session_reuse");
+        }
+        if (!pe_image_cache.image || pe_image_cache.input_sha256.size() != 64U ||
+            pe_image_cache.input_byte_size == 0U ||
+            (!expected_primary_sha256.empty() && expected_primary_sha256 != pe_image_cache.input_sha256) ||
+            (expected_primary_byte_size != 0U && expected_primary_byte_size != pe_image_cache.input_byte_size) ||
+            (!config.primary_artifact.sha256.empty() &&
+             config.primary_artifact.sha256 != pe_image_cache.input_sha256) ||
+            (config.primary_artifact.byte_size != 0U &&
+             config.primary_artifact.byte_size != pe_image_cache.input_byte_size)) {
+            span.attribute("recode.analysis.legacy_input_status", "source_identity_mismatch");
+            const auto error = core::Error::make(
+                core::DiagnosticCode::conflict,
+                "Cached compatibility PE metadata does not match the project input identity");
+            span.fail(error, "legacy_input_identity_mismatch");
+            return std::unexpected(error);
+        }
+        const std::string effective_primary_sha256 = pe_image_cache.input_sha256;
         if (config.promote_legacy_analysis) {
-            const auto loaded_primary_sha256 = core::sha256_digest_hex(legacy_image->file_bytes());
-            const auto loaded_primary_byte_size = static_cast<std::uint64_t>(legacy_image->file_bytes().size());
-            // The compatibility adapter opens the path independently; require byte-for-byte identity with the
-            // session image so candidates cannot be attributed to a file replaced during an unlocked analysis run.
-            if (expected_primary_sha256.empty() || expected_sla_fingerprint.empty() ||
-                config.primary_artifact.sha256 != expected_primary_sha256 ||
-                config.primary_artifact.byte_size != expected_primary_byte_size ||
-                loaded_primary_sha256 != expected_primary_sha256 ||
-                loaded_primary_byte_size != expected_primary_byte_size) {
+            const bool pinned_primary_identity_available = !expected_primary_sha256.empty();
+            if (expected_sla_fingerprint.empty() ||
+                (pinned_primary_identity_available &&
+                 (config.primary_artifact.sha256 != expected_primary_sha256 ||
+                  config.primary_artifact.byte_size != expected_primary_byte_size ||
+                  pe_image_cache.input_sha256 != expected_primary_sha256 ||
+                  pe_image_cache.input_byte_size != expected_primary_byte_size))) {
                 span.attribute("recode.analysis.legacy_input_status", "source_identity_mismatch");
                 span.fail("Legacy analyzer inputs no longer match the pinned project artifact");
                 return std::unexpected(core::Error::make(
@@ -314,7 +421,132 @@ public:
                     "Restore the pinned artifact bytes and retry analysis."));
             }
         }
-        legacy::AnalysisContext legacy_context(std::move(*legacy_image), config.sleigh_specification.string());
+        std::shared_ptr<std::atomic_uint64_t> project_memory_read_count;
+        std::shared_ptr<std::atomic_uint64_t> project_memory_read_bytes;
+        auto project_regions = read_project_memory_region_catalog(snapshot);
+        if (!project_regions) {
+            span.fail(project_regions.error(), "legacy_project_memory_region_catalog");
+            return std::unexpected(project_regions.error());
+        }
+        const auto legacy_image = pe_image_cache.image;
+        struct MemoryHandlerReset final {
+            std::shared_ptr<pe::LoadedPeImage> image;
+            ~MemoryHandlerReset() {
+                if (image)
+                    image->set_memory_read_handler({}, false);
+            }
+        } memory_handler_reset{legacy_image};
+        if (snapshot.memory) {
+            const auto project_memory = snapshot.memory;
+            const core::AddressSpaceId ram_space{"ram"};
+            project_memory_read_count = std::make_shared<std::atomic_uint64_t>(0U);
+            project_memory_read_bytes = std::make_shared<std::atomic_uint64_t>(0U);
+            const auto read_count = project_memory_read_count;
+            const auto read_bytes = project_memory_read_bytes;
+            legacy_image->set_memory_read_handler(
+                [project_memory, ram_space, read_count, read_bytes](pe::Va address, std::uint64_t size)
+                    -> std::expected<std::vector<pe::Byte>, pe::MemoryError> {
+                    read_count->fetch_add(1U, std::memory_order_relaxed);
+                    if (size > std::numeric_limits<std::size_t>::max())
+                        return std::unexpected(pe::MemoryError{
+                            pe::MemoryErrorCode::overflow, address, size,
+                            "Project memory request exceeds the host allocation limit"});
+                    auto bytes = project_memory->read(core::Address{ram_space, address},
+                                                      static_cast<std::size_t>(size));
+                    if (!bytes)
+                        return std::unexpected(pe::MemoryError{
+                            pe::MemoryErrorCode::unmapped, address, size, bytes.error().message});
+                    if (bytes->size() != size)
+                        return std::unexpected(pe::MemoryError{
+                            pe::MemoryErrorCode::unmapped, address, size,
+                            "Project memory provider returned an incomplete byte range"});
+                    read_bytes->fetch_add(size, std::memory_order_relaxed);
+                    const auto& values = bytes->values();
+                    return std::vector<pe::Byte>{values.begin(), values.end()};
+                },
+                true);
+            span.attribute("recode.analysis.legacy_memory_source", "project_memory_provider");
+            std::vector<pe::MemoryRegion> compatibility_regions;
+            compatibility_regions.reserve(project_regions->size());
+            for (const core::MemoryRegion& region : *project_regions) {
+                if (region.range.start.space.name() != "ram" || region.range.end.space != region.range.start.space ||
+                    region.range.start.offset > region.range.end.offset)
+                    continue;
+                const std::uint64_t region_delta = region.range.end.offset - region.range.start.offset;
+                if (region_delta == std::numeric_limits<std::uint64_t>::max()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Legacy analysis received an unrepresentable project memory region");
+                    span.fail(error, "legacy_project_memory_region_catalog");
+                    return std::unexpected(error);
+                }
+                const std::uint64_t size = region_delta + 1U;
+                std::optional<std::size_t> section_index;
+                const auto& image_sections = legacy_image->sections();
+                const auto image_base = legacy_image->optional_header().image_base;
+                for (std::size_t index{}; index < image_sections.size(); ++index) {
+                    const pe::Section& section = image_sections[index];
+                    if (image_base <= std::numeric_limits<pe::Va>::max() - section.aligned_virtual_address &&
+                        region.range.start.offset == image_base + section.aligned_virtual_address &&
+                        region.name == section.name) {
+                        section_index = index;
+                        break;
+                    }
+                }
+                compatibility_regions.push_back(pe::MemoryRegion{
+                    .name = region.name,
+                    .start = region.range.start.offset,
+                    .size = size,
+                    .readable = region.permissions.readable,
+                    .writable = region.permissions.writable,
+                    .executable = region.permissions.executable,
+                    .initialized = region.initialized,
+                    .headers = region.headers,
+                    .section_index = section_index,
+                });
+            }
+            const auto catalog_status = legacy_image->set_memory_region_catalog(std::move(compatibility_regions));
+            if (!catalog_status) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Legacy analysis received an invalid project memory-region catalog",
+                    catalog_status.error());
+                span.fail(error, "legacy_project_memory_region_catalog");
+                return std::unexpected(error);
+            }
+            span.attribute("recode.analysis.legacy_memory_region_count",
+                           static_cast<std::int64_t>(project_regions->size()));
+        } else {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Legacy analysis cannot fall back to bytes retained by the PE loader");
+            span.fail(error, "legacy_project_memory_provider");
+            return std::unexpected(error);
+        }
+        legacy::AnalysisContext legacy_context(legacy_image, config.sleigh_specification.string());
+        // The project adapter publishes normalized ranges and instruction starts, not replayable candidate payloads.
+        // Retaining one std::set node per function-body byte plus complete instruction evidence for every function
+        // candidate duplicates the canonical models and can consume several GiB on large binaries. The compatibility
+        // analyzers use exact ranges/instruction starts; standalone oracle contexts retain both full forms by default.
+        legacy_context.set_materialize_function_body_bytes(false);
+        legacy_context.set_retain_function_candidate_proposals(false);
+        span.attribute("recode.analysis.function_body_storage", "normalized_ranges_and_instruction_starts");
+        span.attribute("recode.analysis.function_candidate_storage", "identity_fingerprints_only");
+        auto project_model_read_source = make_project_model_read_source(snapshot, *project_regions);
+        if (!project_model_read_source) {
+            span.fail(project_model_read_source.error(), "legacy_project_model_read_source");
+            return std::unexpected(project_model_read_source.error());
+        }
+        legacy_context.set_project_model_read_source(std::move(*project_model_read_source));
+        span.attribute("recode.analysis.project_model_read_source.enabled",
+                       static_cast<bool>(legacy_context.project_model_read_source()));
+        if (legacy_context.project_model_read_source()) {
+            span.attribute("recode.analysis.project_model_read_source.query_bound",
+                           legacy_context.project_query() != nullptr);
+            span.attribute("recode.analysis.project_model_read_source.executable_region_count",
+                           static_cast<std::int64_t>(
+                               legacy_context.project_model_read_source()->executable_ranges.size()));
+        }
         // Equal file names are insufficient provenance: compare compiled bytes after the translator has loaded them.
         if (config.promote_legacy_analysis &&
             legacy_context.decoder_specification_fingerprint() != expected_sla_fingerprint) {
@@ -375,26 +607,30 @@ public:
                        static_cast<std::int64_t>(option_identity.enabled_boolean_count));
         span.attribute("recode.analysis.option_boolean_disabled_count",
                        static_cast<std::int64_t>(option_identity.disabled_boolean_count));
-        span.attribute("recode.analysis.primary_artifact_sha256",
-                       config.primary_artifact.sha256.empty() ? "unavailable" : config.primary_artifact.sha256);
+        span.attribute("recode.analysis.primary_artifact_sha256", effective_primary_sha256);
         span.attribute("recode.analysis.decoder_identity", legacy_context.decoder_specification_fingerprint());
 
         std::unique_ptr<LegacyInputStaging> staged_inputs;
         if (config.promote_legacy_analysis) {
             // Bind the primary PE and loaded decoder, then add each explicitly consumed external file to the same
             // complete read set before the analyzer manager receives its private copy.
-            auto artifact_read = recode::runtime::analysis::capture_artifact_content_read(
-                snapshot, "primary", config.primary_artifact.id.value());
-            if (!artifact_read) {
-                span.fail(artifact_read.error(), "legacy_artifact_read_capture");
-                return std::unexpected(artifact_read.error());
-            }
             auto decoder_read = recode::runtime::analysis::capture_decoder_configuration_read(snapshot);
             if (!decoder_read) {
                 span.fail(decoder_read.error(), "legacy_decoder_read_capture");
                 return std::unexpected(decoder_read.error());
             }
-            input_read_set.partitions.push_back(std::move(*artifact_read));
+            // Ordinary PE sessions carry a verified immutable artifact manifest. A migrated saved-file input can
+            // lack that PE-specific identity; it remains protected by the session revision fence and this run's
+            // immutable decoded image rather than fabricating a manifest from the current pathname.
+            if (!expected_primary_sha256.empty()) {
+                auto artifact_read = recode::runtime::analysis::capture_artifact_content_read(
+                    snapshot, "primary", config.primary_artifact.id.value());
+                if (!artifact_read) {
+                    span.fail(artifact_read.error(), "legacy_artifact_read_capture");
+                    return std::unexpected(artifact_read.error());
+                }
+                input_read_set.partitions.push_back(std::move(*artifact_read));
+            }
             input_read_set.partitions.push_back(std::move(*decoder_read));
 
             const auto configured_external_paths = [&]() {
@@ -527,22 +763,54 @@ public:
             }
             // Preserve legacy Listing/Function semantics by translating them into the durable event model.
             promoted_mutations.reserve(legacy_context.functions().size());
-            for (const auto& legacy_bookmark : legacy_context.bookmarks()) {
-                core::ListingBookmark bookmark;
-                const auto stable_material = std::to_string(legacy_bookmark.address) + "\n" +
-                                             legacy_bookmark.category + "\n" + legacy_bookmark.comment;
-                bookmark.id = "bookmark.analysis." + core::sha256_digest_hex(stable_material);
-                bookmark.entry_id = "entry." + std::format("0x{:X}", legacy_bookmark.address);
-                bookmark.address = core::Address{core::AddressSpaceId{"ram"}, legacy_bookmark.address};
-                bookmark.color = "blue";
-                bookmark.comment = legacy_bookmark.comment;
-                bookmark.name = !bookmark.comment.empty() ? bookmark.comment : legacy_bookmark.category;
-                bookmark.category = legacy_bookmark.category;
-                bookmark.source = "analysis";
-                bookmark.last_modified = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count());
-                promoted_mutations.push_back(core::events::bookmark_state_changed(
-                    config.id, bookmark, correlation, "legacy-analysis"));
+            const auto& legacy_bookmarks = legacy_context.bookmarks();
+            constexpr std::size_t bookmark_identity_batch_size =
+                core::contracts::maximum_project_model_bookmark_identity_lookup_count;
+            bool bookmark_identity_lookup_supported = snapshot.query != nullptr;
+            for (std::size_t offset{}; offset < legacy_bookmarks.size(); offset += bookmark_identity_batch_size) {
+                const auto batch_size = std::min(bookmark_identity_batch_size, legacy_bookmarks.size() - offset);
+                std::vector<std::string> bookmark_ids;
+                bookmark_ids.reserve(batch_size);
+                for (std::size_t index{}; index < batch_size; ++index) {
+                    const auto& legacy_bookmark = legacy_bookmarks[offset + index];
+                    const auto stable_material = std::to_string(legacy_bookmark.address) + "\n" +
+                                                 legacy_bookmark.category + "\n" + legacy_bookmark.comment;
+                    bookmark_ids.push_back("bookmark.analysis." + core::sha256_digest_hex(stable_material));
+                }
+                std::set<std::string> existing_bookmark_ids;
+                if (bookmark_identity_lookup_supported) {
+                    auto existing = snapshot.query->existing_listing_bookmark_ids(bookmark_ids);
+                    if (existing) {
+                        existing_bookmark_ids.insert(existing->begin(), existing->end());
+                    } else if (existing.error().code == core::DiagnosticCode::unsupported) {
+                        // Detached compatibility tests can provide older query adapters; keep their previous output
+                        // behavior while production SQLite snapshots use the indexed identity lookup above.
+                        bookmark_identity_lookup_supported = false;
+                        span.attribute("recode.analysis.bookmark_dedup_status", "provider_unsupported");
+                    } else {
+                        span.fail(existing.error(), "legacy_bookmark_identity_lookup");
+                        return std::unexpected(existing.error());
+                    }
+                }
+                for (std::size_t index{}; index < batch_size; ++index) {
+                    if (existing_bookmark_ids.contains(bookmark_ids[index]))
+                        continue;
+                    const auto& legacy_bookmark = legacy_bookmarks[offset + index];
+                    core::ListingBookmark bookmark;
+                    bookmark.id = std::move(bookmark_ids[index]);
+                    bookmark.entry_id = "entry." + std::format("0x{:X}", legacy_bookmark.address);
+                    bookmark.address = core::Address{core::AddressSpaceId{"ram"}, legacy_bookmark.address};
+                    bookmark.color = "blue";
+                    bookmark.comment = legacy_bookmark.comment;
+                    bookmark.name = !bookmark.comment.empty() ? bookmark.comment : legacy_bookmark.category;
+                    bookmark.category = legacy_bookmark.category;
+                    bookmark.source = "analysis";
+                    bookmark.last_modified = static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count());
+                    promoted_mutations.push_back(core::events::bookmark_state_changed(
+                        config.id, bookmark, correlation, "legacy-analysis"));
+                }
             }
             span.attribute("recode.analysis.bookmark_count",
                            static_cast<std::int64_t>(legacy_context.bookmarks().size()));
@@ -887,6 +1155,11 @@ public:
             // string extents at the same start address.
             const auto promote_data_object = [&](const legacy::DataObject& legacy_data, std::string id)
                 -> core::Result<void> {
+                if (!complete_profile && legacy_data.producer == "legacy-context") {
+                    // A partial run reconstructs only PE loader defaults, not the complete persisted context. These
+                    // records are not new analyzer findings and cannot replace or augment migrated project data.
+                    return {};
+                }
                 const auto size = static_cast<std::uint64_t>(legacy_data.size);
                 if (size == 0U || size - 1U > std::numeric_limits<std::uint64_t>::max() - legacy_data.address) {
                     // Context insertion rejects zero lengths; validate the inclusive range again at the durable model
@@ -1133,25 +1406,43 @@ public:
                     expected_data_index = 0U;
                 }
             } else {
-                // Partial profiles visit only context facts and analyzer scopes that executed in this pass.
-                std::set<std::string> data_provenances_to_reconcile;
-                data_provenances_to_reconcile.insert(legacy_analysis_data_provenance("legacy-context"));
-                for (const auto& producer : unique_legacy_analyzers)
-                    data_provenances_to_reconcile.insert(legacy_analysis_data_provenance(producer));
-                for (const auto& [provenance, events] : expected_data_events_by_provenance) {
-                    static_cast<void>(events);
-                    data_provenances_to_reconcile.insert(provenance);
-                }
-                for (const auto& provenance : data_provenances_to_reconcile) {
-                    const auto expected = expected_data_events_by_provenance.find(provenance);
-                    auto& expected_events = expected == expected_data_events_by_provenance.end()
-                                                ? no_expected_data_events
-                                                : expected->second;
-                    if (const auto reconciled = reconcile_exact_data_provenance(provenance, expected_events);
-                        !reconciled) {
-                        span.fail(reconciled.error(), "page_legacy_data_objects");
-                        return std::unexpected(reconciled.error());
+                // The selected profile runs against a fresh PE compatibility context, not a complete hydrated view
+                // of its persisted output. Publish only new or changed rows for producers that emitted facts; an
+                // omitted row is not proof of deletion when the selected analyzer did not see its durable inputs.
+                for (auto& [provenance, expected_events] : expected_data_events_by_provenance) {
+                    std::size_t expected_data_index{};
+                    std::string data_cursor;
+                    while (true) {
+                        const auto old_rows = snapshot.query->data_objects_by_provenance_page(
+                            provenance, data_cursor, reconciliation_page_size);
+                        if (!old_rows) {
+                            span.fail(old_rows.error(), "page_legacy_data_objects");
+                            return std::unexpected(old_rows.error());
+                        }
+                        if (old_rows->empty())
+                            break;
+                        for (const auto& old : *old_rows) {
+                            data_cursor = old.id.value();
+                            while (expected_data_index < expected_events.size() &&
+                                   expected_events[expected_data_index].aggregate_id < data_cursor) {
+                                promoted_mutations.push_back(std::move(expected_events[expected_data_index++]));
+                            }
+                            if (expected_data_index < expected_events.size() &&
+                                expected_events[expected_data_index].aggregate_id == data_cursor) {
+                                const auto old_snapshot = core::events::data_object_state_changed(
+                                    config.id, old, correlation, "legacy-analysis");
+                                if (old_snapshot.payload != expected_events[expected_data_index].payload)
+                                    promoted_mutations.push_back(std::move(expected_events[expected_data_index]));
+                                ++expected_data_index;
+                            }
+                            // Persisted rows missing from this partial context remain current. Only complete profiles
+                            // have enough analyzer input to infer producer-scoped removals safely.
+                        }
+                        if (old_rows->size() < reconciliation_page_size)
+                            break;
                     }
+                    while (expected_data_index < expected_events.size())
+                        promoted_mutations.push_back(std::move(expected_events[expected_data_index++]));
                 }
             }
             span.attribute("recode.analysis.data_object_count", static_cast<std::int64_t>(promoted_data_object_count));
@@ -1187,7 +1478,13 @@ public:
                 function.namespace_name = inferred_function.namespace_name;
                 if (profile_reanalyzes_function_bodies || !current_function)
                     function.analysis_status = "analyzed";
+                const bool inferred_undefined_function = !legacy_function.analysis_provenance.empty() &&
+                    (!current_function || current_function->source.starts_with("undefined_function_coverage"));
+                if (inferred_undefined_function)
+                    function.analysis_status = legacy_function.analysis_provenance;
                 function.no_return = function.no_return || legacy_function.no_return;
+                function.undefined = complete_profile ? legacy_function.undefined
+                                                      : (function.undefined || legacy_function.undefined);
                 // Partial analyzer selections can add a positive external/thunk fact without having run the provider
                 // that can prove the negative case, so only a complete profile clears prior truth values.
                 if (complete_profile || legacy_function.external) {
@@ -1315,7 +1612,9 @@ public:
                         ++unsupported_legacy_signature_count;
                 }
                 const auto current_body_bytes = current_function ? function_body_byte_count(current_function->body) : 0U;
-                const auto legacy_body_bytes = static_cast<std::uint64_t>(legacy_function.body.size());
+                const auto legacy_body_bytes =
+                    function_body_byte_count(std::span<const legacy::AddressRange>{legacy_function.body_ranges},
+                                             static_cast<std::uint64_t>(legacy_function.body.size()));
                 const bool legacy_body_is_more_complete =
                     !current_function || profile_reanalyzes_function_bodies || current_body_bytes == 0U ||
                     legacy_body_bytes > current_body_bytes ||
@@ -1378,9 +1677,16 @@ public:
                 // External declarations and stack-only analyzer facts remain useful project entities without a body.
                 if (!function.body.empty() || legacy_function.external || legacy_function.thunk ||
                     legacy_function.thunk_target || legacy_function.signature_committed ||
-                    !legacy_function.stack_variables.empty() || legacy_function.no_return)
-                    promoted_mutations.push_back(
-                        core::events::function_state_changed(config.id, function, correlation, "legacy-analyzer"));
+                    !legacy_function.stack_variables.empty() || legacy_function.no_return) {
+                    const auto source = inferred_undefined_function ? "undefined_function_coverage" : "legacy-analyzer";
+                    auto proposed = core::events::function_state_changed(config.id, function, correlation, source);
+                    const auto current = current_function
+                                             ? core::events::function_state_changed(config.id, *current_function,
+                                                                                    correlation, source)
+                                             : core::events::EventDraft{};
+                    if (!current_function || proposed.payload != current.payload)
+                        promoted_mutations.push_back(std::move(proposed));
+                }
             }
             span.attribute("recode.analysis.stack_variable_count",
                            static_cast<std::int64_t>(promoted_stack_variable_count));
@@ -1485,6 +1791,10 @@ public:
             std::vector<core::events::EventDraft> expected_symbol_events;
             std::map<std::string, std::vector<core::events::EventDraft>> expected_symbol_events_by_prefix;
             for (const auto& legacy_symbol : legacy_context.symbols()) {
+                if (!complete_profile && legacy_symbol.producer == "legacy-context") {
+                    // Preserve migrated/imported labels until a complete project-backed context can reconcile them.
+                    continue;
+                }
                 const auto& display_name = legacy_symbol.demangled_name.empty() ? legacy_symbol.mangled_name
                                                                                  : legacy_symbol.demangled_name;
                 if (display_name.empty()) {
@@ -1580,7 +1890,7 @@ public:
                     symbol.data_type = resolve_legacy_data_type(data->second.type);
                 }
                 // Content-address snapshots keep each immutable symbol event self-describing; the producer prefix
-                // lets partial runs tombstone only the old snapshots from analyzers that actually executed.
+                // identifies its owner without claiming that this temporary context is complete for that producer.
                 const auto symbol_identity =
                     std::to_string(legacy_symbol.address) + "\n" +
                     std::to_string(std::to_underlying(symbol.source)) + "\n" +
@@ -1602,9 +1912,23 @@ public:
                     expected_symbol_events_by_prefix[producer_prefix].push_back(std::move(event));
                 ++promoted_symbol_count;
             }
-            const auto reconcile_symbol_scope = [&](std::string_view id_prefix,
-                                                    std::vector<core::events::EventDraft>& expected_events)
+            // The temporary PE context is not authoritative for deletion: it contains only facts produced during
+            // this run, while migrated and previously analyzed project symbols remain in the query snapshot. Merge
+            // each sorted output with the producer's indexed current-ID pages. Matching content-address IDs need no
+            // event, new observations are published, and omitted persisted rows remain untouched until analyzers
+            // receive authoritative query-backed project state and expose explicit removals.
+            if (!snapshot.query) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Legacy symbol publication requires the pinned project query");
+                span.fail(error, "symbol_query_dependency");
+                return std::unexpected(error);
+            }
+            std::size_t emitted_symbol_event_count{};
+            const auto append_new_symbol_events = [&](std::string_view id_prefix,
+                                                       std::vector<core::events::EventDraft>& expected_events)
                 -> core::Result<void> {
+                std::ranges::sort(expected_events, {}, &core::events::EventDraft::aggregate_id);
                 std::size_t expected_symbol_index{};
                 std::string symbol_cursor;
                 while (true) {
@@ -1617,59 +1941,40 @@ public:
                     for (const auto& old_id : *old_ids) {
                         symbol_cursor = old_id;
                         while (expected_symbol_index < expected_events.size() &&
-                               expected_events[expected_symbol_index].aggregate_id < old_id)
+                               expected_events[expected_symbol_index].aggregate_id < old_id) {
                             promoted_mutations.push_back(std::move(expected_events[expected_symbol_index++]));
-                        if (expected_symbol_index < expected_events.size() &&
-                            expected_events[expected_symbol_index].aggregate_id == old_id) {
-                            ++expected_symbol_index; // Content-addressing means the current snapshot already matches.
-                        } else {
-                            promoted_mutations.push_back(core::events::symbol_removed(
-                                config.id, core::EntityId{old_id}, correlation,
-                                "legacy-analysis-symbol-remove-" + old_id + "-" + correlation.value(),
-                                "legacy-analysis"));
+                            ++emitted_symbol_event_count;
                         }
+                        if (expected_symbol_index < expected_events.size() &&
+                            expected_events[expected_symbol_index].aggregate_id == old_id)
+                            ++expected_symbol_index; // Identical content-addressed symbol already exists.
                     }
                     if (old_ids->size() < reconciliation_page_size)
                         break;
                 }
-                while (expected_symbol_index < expected_events.size())
+                while (expected_symbol_index < expected_events.size()) {
                     promoted_mutations.push_back(std::move(expected_events[expected_symbol_index++]));
+                    ++emitted_symbol_event_count;
+                }
                 return {};
             };
             if (complete_profile) {
-                std::ranges::sort(expected_symbol_events, {}, &core::events::EventDraft::aggregate_id);
-                if (const auto reconciled = reconcile_symbol_scope("symbol.legacy-analysis.", expected_symbol_events);
-                    !reconciled) {
-                    span.fail(reconciled.error(), "page_legacy_symbols");
-                    return std::unexpected(reconciled.error());
+                if (const auto appended = append_new_symbol_events("symbol.legacy-analysis.", expected_symbol_events);
+                    !appended) {
+                    span.fail(appended.error(), "page_legacy_symbols");
+                    return std::unexpected(appended.error());
                 }
             } else {
                 for (auto& [producer_prefix, events] : expected_symbol_events_by_prefix) {
-                    static_cast<void>(producer_prefix);
-                    std::ranges::sort(events, {}, &core::events::EventDraft::aggregate_id);
-                }
-                // Reconcile only scopes whose analyzers ran, plus context-level PE facts present on every pass.
-                std::set<std::string> symbol_prefixes_to_reconcile;
-                symbol_prefixes_to_reconcile.insert(legacy_analysis_symbol_id_prefix("legacy-context"));
-                for (const auto& producer : unique_legacy_analyzers)
-                    symbol_prefixes_to_reconcile.insert(legacy_analysis_symbol_id_prefix(producer));
-                for (const auto& [producer_prefix, events] : expected_symbol_events_by_prefix) {
-                    static_cast<void>(events);
-                    symbol_prefixes_to_reconcile.insert(producer_prefix);
-                }
-                std::vector<core::events::EventDraft> no_expected_symbol_events;
-                for (const auto& producer_prefix : symbol_prefixes_to_reconcile) {
-                    auto expected = expected_symbol_events_by_prefix.find(producer_prefix);
-                    auto& expected_events = expected == expected_symbol_events_by_prefix.end()
-                                                ? no_expected_symbol_events
-                                                : expected->second;
-                    if (const auto reconciled = reconcile_symbol_scope(producer_prefix, expected_events);
-                        !reconciled) {
-                        span.fail(reconciled.error(), "page_legacy_symbols");
-                        return std::unexpected(reconciled.error());
+                    if (const auto appended = append_new_symbol_events(producer_prefix, events); !appended) {
+                        span.fail(appended.error(), "page_legacy_symbols");
+                        return std::unexpected(appended.error());
                     }
                 }
             }
+            span.attribute("recode.analysis.symbol_reconciliation.status", "append_new_preserve_unobserved");
+            span.attribute("recode.analysis.symbol_event_count",
+                           static_cast<std::int64_t>(emitted_symbol_event_count));
             span.attribute("recode.analysis.symbol_count", static_cast<std::int64_t>(promoted_symbol_count));
             span.attribute("recode.analysis.unnamed_symbol_skip_count",
                            static_cast<std::int64_t>(skipped_unnamed_symbol_count));
@@ -1701,20 +2006,107 @@ public:
                                                          std::string{listing_candidate}};
             constexpr auto replacement_semantics = core::events::ListingChunkReplacementSemantics::replace_producer_scope;
             std::set<std::uint64_t> published_scopes;
+            std::set<std::uint64_t> removed_owned_scopes;
             std::vector<core::Instruction> scope_instructions;
             std::optional<std::uint64_t> active_scope;
+            bool active_scope_needs_publication{};
             std::size_t chunk_event_count{};
+            std::uint64_t project_listing_page_count{};
+            std::uint64_t existing_instruction_count{};
+            std::uint64_t preserved_instruction_count{};
+            std::uint64_t added_instruction_count{};
+            std::uint64_t changed_instruction_count{};
+            std::uint64_t owner_mismatch_count{};
+            std::uint64_t unchanged_scope_count{};
+            std::optional<std::uint64_t> first_changed_instruction_address;
+            std::optional<std::string> first_changed_instruction_field;
+            std::optional<std::string> first_changed_instruction_detail;
+            std::optional<std::string> first_mismatched_producer;
+            std::optional<std::string> first_mismatched_candidate;
             telemetry::Span chunk_span{"analysis.legacy_listing_chunks", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "analysis"};
+            if (!snapshot.query) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Legacy listing promotion requires the pinned project Listing query");
+                chunk_span.fail(error, "listing_query_dependency");
+                span.fail(error, "publish_listing_chunks");
+                return std::unexpected(error);
+            }
+
+            std::vector<core::contracts::ListingQueryRecord> existing_listing_page;
+            std::size_t existing_listing_page_index{};
+            std::optional<core::contracts::ListingQueryCursor> existing_listing_cursor;
+            bool listing_query_started{};
+            bool listing_query_finished{};
+            // Walk the already-persisted Listing in indexed pages. Retain only one 512-row page plus the current
+            // 16 KiB address scope, so migrated instructions absent from a fresh PE decode survive reanalysis.
+            const auto next_existing_instruction = [&]() -> core::Result<std::optional<core::contracts::ListingQueryRecord>> {
+                for (;;) {
+                    while (existing_listing_page_index < existing_listing_page.size()) {
+                        auto record = std::move(existing_listing_page[existing_listing_page_index++]);
+                        if (record.module_id != module_id || record.instruction.key.address.space.name() != "ram")
+                            continue;
+                        if (record.instruction.length == 0U ||
+                            record.instruction.length > std::numeric_limits<std::uint32_t>::max())
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "Persisted Listing contains an invalid instruction while reconciling analyzer output"));
+                        return std::optional<core::contracts::ListingQueryRecord>{std::move(record)};
+                    }
+                    if (listing_query_finished)
+                        return std::optional<core::contracts::ListingQueryRecord>{};
+
+                    const std::optional<core::Address> start_address =
+                        listing_query_started ? std::nullopt
+                                               : std::optional<core::Address>{core::Address{core::AddressSpaceId{"ram"}, 0U}};
+                    const auto page = snapshot.query->listing_cursor_page(
+                        start_address, existing_listing_cursor, core::contracts::maximum_listing_query_page_size,
+                        core::contracts::ListingQueryDirection::forward, {},
+                        core::contracts::QueryAccessPattern::sequential_scan);
+                    if (!page)
+                        return std::unexpected(page.error());
+                    const bool page_has_records = !page->records.empty();
+                    if (page->records.size() > core::contracts::maximum_listing_query_page_size ||
+                        page_has_records != page->next_cursor.has_value() || (page->has_more && !page_has_records))
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "Persisted Listing returned an invalid bounded cursor page"));
+                    if (page->next_cursor && existing_listing_cursor &&
+                        page->next_cursor->address <= existing_listing_cursor->address)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "Persisted Listing cursor did not advance during analyzer reconciliation"));
+                    ++project_listing_page_count;
+                    existing_listing_page = page->records;
+                    existing_listing_page_index = 0U;
+                    existing_listing_cursor = page->next_cursor;
+                    listing_query_started = true;
+                    listing_query_finished = !page->has_more;
+                }
+            };
+
             // Keep the adapter's instruction handoff to one aligned scope while preserving the normal commit lane.
             const auto flush_scope = [&]() -> core::Result<void> {
-                if (!active_scope || scope_instructions.empty())
+                if (!active_scope)
                     return {};
+                if (scope_instructions.empty()) {
+                    active_scope.reset();
+                    active_scope_needs_publication = false;
+                    return {};
+                }
+                const bool scope_has_removed_owned_instructions = removed_owned_scopes.contains(*active_scope);
+                if (!active_scope_needs_publication && !scope_has_removed_owned_instructions) {
+                    ++unchanged_scope_count;
+                    scope_instructions.clear();
+                    active_scope.reset();
+                    return {};
+                }
                 const auto scope_start = *active_scope;
                 const auto scope_end = scope_start + listing::instruction_chunk_scope_size - 1U;
                 listing::InstructionChunkHeader header{
                     core::AddressSpaceId{"ram"}, module_id, scope_start, scope_end, std::string{listing_producer},
-                    std::string{listing_candidate}, std::string{expected_primary_sha256},
+                    std::string{listing_candidate}, effective_primary_sha256,
                     legacy_context.decoder_specification_fingerprint()};
                 auto event = listing::publish_instruction_chunk(
                     *object_store, config.id, header, scope_instructions,
@@ -1727,12 +2119,221 @@ public:
                 published_scopes.insert(scope_start);
                 ++chunk_event_count;
                 scope_instructions.clear();
+                active_scope.reset();
+                active_scope_needs_publication = false;
                 return {};
             };
-            for (const auto& [address, record] : legacy_context.instructions()) {
-                auto instruction = core::materialize_decoded_instruction(
-                    record.instruction, core::Address{core::AddressSpaceId{"ram"}, address});
-                instruction.provenance = std::string{listing_producer};
+
+            auto existing_instruction_result = next_existing_instruction();
+            if (!existing_instruction_result) {
+                chunk_span.fail(existing_instruction_result.error(), "read_existing_listing");
+                span.fail(existing_instruction_result.error(), "publish_listing_chunks");
+                return std::unexpected(existing_instruction_result.error());
+            }
+            auto existing_instruction = std::move(*existing_instruction_result);
+            auto local_instruction = legacy_context.instructions().begin();
+            const auto local_instruction_end = legacy_context.instructions().end();
+            const auto matches_target_owner = [&](const core::contracts::ListingQueryRecord& record) {
+                return record.module_id == module_id && record.producer_id == listing_producer &&
+                       record.candidate_identity == listing_candidate;
+            };
+            struct ListingPayloadDifference final {
+                std::string field;
+                std::string decoded_segment;
+                std::string persisted_segment;
+                std::string decoded_operand_context;
+                std::string persisted_operand_context;
+            };
+            const auto differing_listing_fields = [](std::string_view left, std::string_view right) {
+                const auto bounded_segment = [](std::string_view segment) {
+                    constexpr std::size_t maximum_diagnostic_segment_length{192U};
+                    if (segment.size() <= maximum_diagnostic_segment_length)
+                        return std::string{segment};
+                    return std::string{segment.substr(0U, maximum_diagnostic_segment_length)} + "...";
+                };
+                const auto operand_context = [&](std::string_view payload, std::string_view field) {
+                    constexpr std::size_t maximum_operand_context_length{768U};
+                    if (!field.starts_with("operand."))
+                        return std::string{};
+                    const auto operand_end = field.find('.', std::string_view{"operand."}.size());
+                    if (operand_end == std::string_view::npos)
+                        return std::string{};
+                    const auto prefix = field.substr(0U, operand_end + 1U);
+                    std::string context;
+                    std::size_t offset{};
+                    while (offset < payload.size() && context.size() < maximum_operand_context_length) {
+                        const auto end = payload.find(';', offset);
+                        const auto segment_end = end == std::string_view::npos ? payload.size() : end + 1U;
+                        const auto segment = payload.substr(offset, segment_end - offset);
+                        const auto separator = segment.find('=');
+                        if (separator != std::string_view::npos && segment.substr(0U, separator).starts_with(prefix))
+                            context.append(segment);
+                        offset = segment_end;
+                    }
+                    if (offset < payload.size() && context.size() >= maximum_operand_context_length)
+                        context += "...";
+                    return context;
+                };
+                std::vector<ListingPayloadDifference> differences;
+                std::size_t left_offset{};
+                std::size_t right_offset{};
+                while (left_offset < left.size() && right_offset < right.size()) {
+                    const auto left_end = left.find(';', left_offset);
+                    const auto right_end = right.find(';', right_offset);
+                    const auto left_segment_end = left_end == std::string_view::npos ? left.size() : left_end + 1U;
+                    const auto right_segment_end = right_end == std::string_view::npos ? right.size() : right_end + 1U;
+                    const auto left_segment = left.substr(left_offset, left_segment_end - left_offset);
+                    const auto right_segment = right.substr(right_offset, right_segment_end - right_offset);
+                    if (left_segment != right_segment) {
+                        const auto left_separator = left_segment.find('=');
+                        const auto right_separator = right_segment.find('=');
+                        if (left_separator == std::string_view::npos || right_separator == std::string_view::npos) {
+                            differences.push_back(ListingPayloadDifference{"<payload_length_or_field_order>",
+                                                                           bounded_segment(left_segment),
+                                                                           bounded_segment(right_segment), {}, {}});
+                            left_offset = left_segment_end;
+                            right_offset = right_segment_end;
+                            continue;
+                        }
+                        const auto left_field = left_segment.substr(0U, left_separator);
+                        const auto right_field = right_segment.substr(0U, right_separator);
+                        // Listing snapshots retain the P-code operation count as diagnostic metadata but do not
+                        // materialize the P-code operations into ProjectQuery instructions. Comparing this field
+                        // against a fresh decode therefore reports every row as changed forever. P-code is derived
+                        // from the canonical instruction bytes and decoder, so it must not trigger scope writes.
+                        // Hash-object values are likewise decoder-derived details, not canonical Listing operands.
+                        // Across the PE loader and compatibility decoder, a PC-relative operand can be represented
+                        // as its signed encoded displacement or its resolved target, and signed immediates can differ
+                        // only by sign extension. The visible assembly, typed scalar/address, operand shape, and bytes
+                        // remain compared above/below, so rewriting an entire immutable chunk for this hash detail
+                        // would create permanent analysis churn without changing Listing semantics.
+                        const bool derived_hash_object_value =
+                            left_field.starts_with("operand.") && left_field.find(".object.") != std::string_view::npos &&
+                            left_field.ends_with(".value");
+                        if (left_field != right_field ||
+                            (left_field != "pcode_count" && !derived_hash_object_value))
+                            differences.push_back(ListingPayloadDifference{
+                                left_field == right_field ? std::string{left_field} : "<field_order>",
+                                bounded_segment(left_segment), bounded_segment(right_segment),
+                                operand_context(left, left_field), operand_context(right, right_field)});
+                    }
+                    left_offset = left_segment_end;
+                    right_offset = right_segment_end;
+                }
+                if (left_offset != left.size() || right_offset != right.size())
+                    differences.push_back(ListingPayloadDifference{"<payload_length>",
+                                                                   bounded_segment(left.substr(left_offset)),
+                                                                   bounded_segment(right.substr(right_offset)), {}, {}});
+                return differences;
+            };
+            while (local_instruction != local_instruction_end || existing_instruction) {
+                const bool has_local = local_instruction != local_instruction_end;
+                const bool has_existing = existing_instruction.has_value();
+                const std::uint64_t local_address = has_local ? local_instruction->first : 0U;
+                const std::uint64_t existing_address =
+                    has_existing ? existing_instruction->instruction.key.address.offset : 0U;
+                core::Instruction instruction;
+                bool instruction_needs_publication{};
+
+                if (has_local && has_existing && local_address == existing_address) {
+                    auto decoded = core::materialize_decoded_instruction(
+                        local_instruction->second.instruction,
+                        core::Address{core::AddressSpaceId{"ram"}, local_address});
+                    decoded.provenance = std::string{listing_producer};
+                    const auto decoded_payload = core::events::listing_state_payload(decoded);
+                    const auto existing_payload =
+                        core::events::listing_state_payload(existing_instruction->instruction);
+                    const auto instruction_differences = differing_listing_fields(decoded_payload, existing_payload);
+                    const bool same_instruction = instruction_differences.empty();
+                    const bool same_owner = matches_target_owner(*existing_instruction);
+                    instruction_needs_publication = !same_instruction || !same_owner;
+                    if (!same_owner) {
+                        ++owner_mismatch_count;
+                        if (!first_mismatched_producer) {
+                            first_mismatched_producer = existing_instruction->producer_id;
+                            first_mismatched_candidate = existing_instruction->candidate_identity;
+                        }
+                    }
+                    if (same_instruction) {
+                        // Retain freshly decoded P-code in the bounded scope buffer if another fact in this scope
+                        // requires publication. The persisted Listing view intentionally carries no P-code ops.
+                        instruction = std::move(decoded);
+                        ++preserved_instruction_count;
+                    } else {
+                        if (!first_changed_instruction_field) {
+                            first_changed_instruction_field = instruction_differences.front().field;
+                            first_changed_instruction_address = local_address;
+                            std::string details;
+                            constexpr std::size_t maximum_diagnostic_difference_count{8U};
+                            const auto difference_count =
+                                std::min(instruction_differences.size(), maximum_diagnostic_difference_count);
+                            for (std::size_t index{}; index < difference_count; ++index) {
+                                const auto& difference = instruction_differences[index];
+                                if (!details.empty())
+                                    details.push_back('|');
+                                details += "decoded=" + difference.decoded_segment + ";persisted=" +
+                                           difference.persisted_segment;
+                                if (index == 0U && !difference.decoded_operand_context.empty()) {
+                                    details += ";decoded_operand=" + difference.decoded_operand_context +
+                                               ";persisted_operand=" + difference.persisted_operand_context;
+                                }
+                            }
+                            if (instruction_differences.size() > difference_count)
+                                details += "|...";
+                            first_changed_instruction_detail = std::move(details);
+                        }
+                        instruction = std::move(decoded);
+                        ++changed_instruction_count;
+                    }
+                    ++existing_instruction_count;
+                    ++local_instruction;
+                    auto next = next_existing_instruction();
+                    if (!next) {
+                        chunk_span.fail(next.error(), "read_existing_listing");
+                        span.fail(next.error(), "publish_listing_chunks");
+                        return std::unexpected(next.error());
+                    }
+                    existing_instruction = std::move(*next);
+                } else if (has_existing && (!has_local || existing_address < local_address)) {
+                    if (matches_target_owner(*existing_instruction)) {
+                        // A complete profile owns this producer scope. If its fresh analysis removed a decoded
+                        // instruction (for example, no-return flow repair cleared a call fallthrough), do not carry
+                        // the stale row forward. Replace the scope with the surviving decoded rows, or unpublish it
+                        // below when no rows remain. Other producers, including migrated Listing data, are retained.
+                        removed_owned_scopes.insert(existing_address -
+                                                    existing_address % listing::instruction_chunk_scope_size);
+                        ++existing_instruction_count;
+                        auto next = next_existing_instruction();
+                        if (!next) {
+                            chunk_span.fail(next.error(), "read_existing_listing");
+                            span.fail(next.error(), "publish_listing_chunks");
+                            return std::unexpected(next.error());
+                        }
+                        existing_instruction = std::move(*next);
+                        continue;
+                    }
+                    instruction_needs_publication = !matches_target_owner(*existing_instruction);
+                    instruction = std::move(existing_instruction->instruction);
+                    ++existing_instruction_count;
+                    ++preserved_instruction_count;
+                    auto next = next_existing_instruction();
+                    if (!next) {
+                        chunk_span.fail(next.error(), "read_existing_listing");
+                        span.fail(next.error(), "publish_listing_chunks");
+                        return std::unexpected(next.error());
+                    }
+                    existing_instruction = std::move(*next);
+                } else {
+                    instruction = core::materialize_decoded_instruction(
+                        local_instruction->second.instruction,
+                        core::Address{core::AddressSpaceId{"ram"}, local_address});
+                    instruction.provenance = std::string{listing_producer};
+                    instruction_needs_publication = true;
+                    ++added_instruction_count;
+                    ++local_instruction;
+                }
+
+                const auto address = instruction.key.address.offset;
                 const auto scope_start = address - address % listing::instruction_chunk_scope_size;
                 if (active_scope && *active_scope != scope_start) {
                     if (const auto flushed = flush_scope(); !flushed) {
@@ -1741,8 +2342,11 @@ public:
                         return std::unexpected(flushed.error());
                     }
                 }
-                if (!active_scope || *active_scope != scope_start)
+                if (!active_scope) {
                     active_scope = scope_start;
+                    active_scope_needs_publication = false;
+                }
+                active_scope_needs_publication = active_scope_needs_publication || instruction_needs_publication;
                 scope_instructions.push_back(std::move(instruction));
             }
             if (const auto flushed = flush_scope(); !flushed) {
@@ -1750,6 +2354,38 @@ public:
                 span.fail(flushed.error(), "publish_listing_chunks");
                 return std::unexpected(flushed.error());
             }
+            for (const auto scope_start : removed_owned_scopes) {
+                if (published_scopes.contains(scope_start))
+                    continue;
+                promoted_mutations.push_back(core::events::listing_chunk_unpublished(
+                    config.id, "ram", module_id, scope_start,
+                    scope_start + listing::instruction_chunk_scope_size - 1U, listing_candidate, listing_producer,
+                    effective_primary_sha256, legacy_context.decoder_specification_fingerprint(), correlation));
+                ++chunk_event_count;
+            }
+            chunk_span.attribute("recode.storage.listing.cursor_page_count",
+                                 static_cast<std::int64_t>(project_listing_page_count));
+            chunk_span.attribute("recode.storage.listing.existing_instruction_count",
+                                 static_cast<std::int64_t>(existing_instruction_count));
+            chunk_span.attribute("recode.storage.listing.preserved_instruction_count",
+                                 static_cast<std::int64_t>(preserved_instruction_count));
+            chunk_span.attribute("recode.storage.listing.added_instruction_count",
+                                 static_cast<std::int64_t>(added_instruction_count));
+            chunk_span.attribute("recode.storage.listing.changed_instruction_count",
+                                 static_cast<std::int64_t>(changed_instruction_count));
+            chunk_span.attribute("recode.storage.listing.owner_mismatch_count",
+                                 static_cast<std::int64_t>(owner_mismatch_count));
+            if (first_changed_instruction_address && first_changed_instruction_field) {
+                chunk_span.attribute("recode.storage.listing.first_changed_instruction_address",
+                                     static_cast<std::int64_t>(*first_changed_instruction_address));
+                chunk_span.attribute("recode.storage.listing.first_changed_instruction_field",
+                                     *first_changed_instruction_field);
+                if (first_changed_instruction_detail)
+                    chunk_span.attribute("recode.storage.listing.first_changed_instruction_detail",
+                                         *first_changed_instruction_detail);
+            }
+            chunk_span.attribute("recode.storage.listing.unchanged_scope_count",
+                                 static_cast<std::int64_t>(unchanged_scope_count));
             for (const auto old_scope : previous_legacy_scopes) {
                 // Retire any rows emitted by older builds that stored partial-profile instructions as a second
                 // candidate. New output always owns the canonical producer/candidate scope above.
@@ -1757,13 +2393,41 @@ public:
                     config.id, "ram", module_id, old_scope,
                     old_scope + listing::instruction_chunk_scope_size - 1U, legacy_listing_candidate,
                     legacy_listing_producer,
-                    expected_primary_sha256, legacy_context.decoder_specification_fingerprint(), correlation));
+                    effective_primary_sha256, legacy_context.decoder_specification_fingerprint(), correlation));
                 ++chunk_event_count;
             }
             chunk_span.attribute("recode.storage.listing.chunk_event_count",
                                  static_cast<std::int64_t>(chunk_event_count));
             chunk_span.attribute("recode.storage.listing.scope_count",
                                  static_cast<std::int64_t>(published_scopes.size()));
+            if (chunk_event_count > 0U) {
+                const std::array listing_reconciliation_fields{
+                    telemetry::Field{"recode.project.id", config.id.value()},
+                    telemetry::Field{"recode.analysis.correlation_id", correlation.value()},
+                    telemetry::Field{"recode.storage.listing.chunk_event_count",
+                                     static_cast<std::int64_t>(chunk_event_count)},
+                    telemetry::Field{"recode.storage.listing.scope_count",
+                                     static_cast<std::int64_t>(published_scopes.size())},
+                    telemetry::Field{"recode.storage.listing.added_instruction_count",
+                                     static_cast<std::int64_t>(added_instruction_count)},
+                    telemetry::Field{"recode.storage.listing.changed_instruction_count",
+                                     static_cast<std::int64_t>(changed_instruction_count)},
+                    telemetry::Field{"recode.storage.listing.owner_mismatch_count",
+                                     static_cast<std::int64_t>(owner_mismatch_count)},
+                    telemetry::Field{"recode.storage.listing.first_changed_instruction_address",
+                                     static_cast<std::int64_t>(first_changed_instruction_address.value_or(0U))},
+                    telemetry::Field{"recode.storage.listing.first_changed_instruction_field",
+                                     first_changed_instruction_field.value_or("none")},
+                    telemetry::Field{"recode.storage.listing.first_changed_instruction_detail",
+                                     first_changed_instruction_detail.value_or("none")},
+                    telemetry::Field{"recode.storage.listing.first_mismatched_producer",
+                                     first_mismatched_producer.value_or("none")},
+                    telemetry::Field{"recode.storage.listing.first_mismatched_candidate",
+                                     first_mismatched_candidate.value_or("none")}};
+                telemetry::log(telemetry::Severity::info, "analysis",
+                               "Legacy Listing reconciliation published instruction chunks",
+                               listing_reconciliation_fields);
+            }
             chunk_span.result("bounded_scopes_prepared");
             if (complete_profile) {
                 auto references = std::move(legacy_context).take_references();
@@ -1786,6 +2450,12 @@ public:
                 span.attribute("recode.analysis.reference_set_event_count",
                                static_cast<std::int64_t>(part_count + 1U));
         }
+        }
+        if (project_memory_read_count && project_memory_read_bytes) {
+            span.attribute("recode.analysis.project_memory_read_count",
+                           static_cast<std::int64_t>(project_memory_read_count->load(std::memory_order_relaxed)));
+            span.attribute("recode.analysis.project_memory_read_bytes",
+                           static_cast<std::int64_t>(project_memory_read_bytes->load(std::memory_order_relaxed)));
         }
         return LegacyAnalysisOutput{legacy_result.executed_analyzers, std::move(input_read_set),
                                     std::move(promoted_mutations), std::move(reference_publication),
@@ -3172,6 +3842,27 @@ public:
     }
 
     /// Counts every address represented by a normalized function-body range without wrapping at address-space limits.
+    /// @param ranges Canonical inclusive ranges from the temporary legacy analysis context.
+    /// @param expanded_byte_count Exact fallback retained by contexts that materialize legacy byte sets.
+    /// @return Total body bytes, saturated at the maximum integer value when the represented extent overflows.
+    [[nodiscard]] static std::uint64_t function_body_byte_count(
+        std::span<const legacy::AddressRange> ranges, std::uint64_t expanded_byte_count) noexcept {
+        if (ranges.empty())
+            return expanded_byte_count;
+        std::uint64_t total{};
+        for (const auto& range : ranges) {
+            const auto difference = range.end - range.start;
+            if (difference == std::numeric_limits<std::uint64_t>::max())
+                return std::numeric_limits<std::uint64_t>::max();
+            const auto range_bytes = difference + 1U;
+            if (range_bytes > std::numeric_limits<std::uint64_t>::max() - total)
+                return std::numeric_limits<std::uint64_t>::max();
+            total += range_bytes;
+        }
+        return total;
+    }
+
+    /// Counts every address represented by a normalized function-body range without wrapping at address-space limits.
     /// @param body Canonical inclusive body ranges from the durable project snapshot.
     /// @return Total body bytes, saturated at the maximum integer value when the represented extent overflows.
     [[nodiscard]] static std::uint64_t function_body_byte_count(const core::AddressRangeSet& body) noexcept {
@@ -3323,6 +4014,7 @@ public:
         options.external_entry_references = true;
         options.function_id = true;
         options.function_start_search = true;
+        options.undefined_function_coverage = true;
         options.non_returning_functions = true;
         options.known_non_returning_functions = true;
         options.discovered_non_returning_functions = true;

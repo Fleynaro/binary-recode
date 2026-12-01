@@ -195,7 +195,7 @@ public:
             (filter != "types" || category_filter != "all" || !page_category.empty() || query.empty()))
             throw RpcError{-32602, "Type picker search requires a nonempty query with filter=types and no category paging"};
         const auto is_function_category = [](std::string_view value) {
-            return value == "export" || value == "import" || value == "internal";
+            return value == "export" || value == "import" || value == "internal" || value == "undefined";
         };
         const auto is_type_category = [](std::string_view value) {
             return value == "primitive" || value == "struct" || value == "enum" ||
@@ -422,7 +422,7 @@ public:
         if (query_view && (filter == "all" || filter == "functions")) {
             // The dedicated Functions filter is a view of FunctionSnapshots only. Query each snapshot category
             // separately so non-function symbol aliases can never become results or inflate category totals.
-            const std::array<std::string_view, 3> function_categories{"internal", "import", "export"};
+            const std::array<std::string_view, 4> function_categories{"internal", "import", "export", "undefined"};
             const auto categories_to_query = filter == "functions" ? function_categories.size() : 1U;
             for (std::size_t category_index{}; category_index < categories_to_query; ++category_index) {
                 const auto function_category = filter == "functions" ? function_categories[category_index]
@@ -468,13 +468,16 @@ public:
                                    {{"id", function.key.entity.value()},
                                     {"kind", "functions"},
                                     {"entityKind", "functions"},
-                                    {"category", filter == "functions" ? std::string{function_category}
-                                                                          : "internal"},
+                                    {"category", function.undefined ? "undefined"
+                                                                     : filter == "functions"
+                                                                           ? std::string{function_category}
+                                                                           : "internal"},
                                     {"name", name},
                                     {"detail", function_category == "import"
                                                     ? "imported function at " + address_text
                                                     : function_category == "export" ? "exported function at " + address_text
-                                                                                     : "native function at " + address_text},
+                                                    : function.undefined ? "undefined function at " + address_text
+                                                                         : "native function at " + address_text},
                                     {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
                                     {"navigation", object({{"kind", "listing"}, {"imageId", context_.image_id},
                                                            {"address", address_text}})}});

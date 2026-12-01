@@ -54,9 +54,13 @@ inline constexpr std::size_t maximum_function_identity_metadata_batch_size{500U}
 
 /// Maximum number of function entry addresses accepted by one prototype-metadata lookup.
 inline constexpr std::size_t maximum_function_prototype_lookup_batch_size{64U};
+/// Maximum number of exact entry addresses accepted by the compact function-presence query.
+inline constexpr std::size_t maximum_function_entry_flags_batch_size{512U};
 
 /// Maximum number of entity identities accepted by one batched last-modified lookup.
 inline constexpr std::size_t maximum_entity_last_modified_batch_size{500U};
+/// Maximum generated-bookmark identities checked in one pinned query batch.
+inline constexpr std::size_t maximum_project_model_bookmark_identity_lookup_count{512U};
 
 /// Maximum number of authoritative event payloads retained while resolving function metadata.
 inline constexpr std::size_t function_identity_metadata_read_batch_size{64U};
@@ -335,6 +339,10 @@ struct ProjectModelEnumeration final {
 // Large model hydration is paged through SQLite and immutable objects. A 512-row page cuts query and
 // event-hydration round trips by 8x versus 64 while keeping each transient batch strictly bounded.
 inline constexpr std::size_t maximum_project_model_enumeration_page_size{512U};
+/// Maximum memory-region rows retained by one explicit analysis/catalog enumeration.
+inline constexpr std::size_t maximum_project_memory_region_catalog_count{65'535U};
+/// Maximum accounted bytes for one retained memory-region catalog, excluding bounded allocator bookkeeping.
+inline constexpr std::size_t maximum_project_memory_region_catalog_payload_bytes{32U * 1024U * 1024U};
 
 /// Maximum distinct exact function names resolved for one generated source artifact.
 inline constexpr std::size_t maximum_function_name_lookup_batch_size{64U};
@@ -1184,7 +1192,7 @@ inline constexpr std::size_t maximum_generated_source_member_owner_batch_size{25
         (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()) ||
         (request.category_filter != "" && request.category_filter != "all" &&
          request.category_filter != "internal" && request.category_filter != "import" &&
-         request.category_filter != "export"))
+         request.category_filter != "export" && request.category_filter != "undefined"))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Project-model function text search is outside its supported bounds"));
     if (page.rows.size() > request.limit || page.rows.size() > page.total_count)
@@ -1296,6 +1304,11 @@ struct ListingQueryRecord final {
     /// Processor context layered on this instruction for subsequent decode operations.
     ProcessorContext processor_context;
 };
+
+/// Receives one bounded batch during a full sequential Listing scan.
+/// The span is valid only until the callback returns.
+using ListingInstructionBatchVisitor =
+    std::function<Result<void>(std::span<const ListingQueryRecord>)>;
 
 /// Identifies the semantic kind of one row in the complete virtualized Listing document.
 enum class ListingViewRowKind : std::uint8_t {
@@ -2133,9 +2146,37 @@ public:
         return timestamps;
     }
 
+    /// Returns the subset of analyzer-generated bookmark IDs that currently exist in this pinned project snapshot.
+    /// @param bookmark_ids Stable IDs selected from one bounded analyzer output batch.
+    /// @return Existing bookmark IDs only, or an unsupported/storage diagnostic.
+    [[nodiscard]] virtual Result<std::vector<std::string>>
+    existing_listing_bookmark_ids(std::span<const std::string> bookmark_ids) const {
+        if (bookmark_ids.size() > maximum_project_model_bookmark_identity_lookup_count)
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Bookmark identity lookup exceeds its bounded batch limit"));
+        static_cast<void>(bookmark_ids);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve current Listing bookmark identities"));
+    }
+
     /// Returns one instruction at an exact address.
     /// @param address Exact address of the instruction to retrieve.
     [[nodiscard]] virtual std::optional<Instruction> instruction_at(Address address) const = 0;
+
+    /// Checks exact Listing instruction starts for a bounded batch of addresses without hydrating instruction rows.
+    /// @param addresses Addresses to check; implementations should group by Listing scope and avoid one query per row.
+    /// @return One aligned byte flag per input address (`1` for an exact instruction boundary).
+    [[nodiscard]] virtual Result<std::vector<std::uint8_t>>
+    listing_instruction_flags_batch(std::span<const Address> addresses) const {
+        if (addresses.size() > maximum_project_model_enumeration_page_size)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Listing instruction flag batch exceeds 512 addresses"));
+        static_cast<void>(addresses);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported, "This project query provider cannot batch-check Listing instructions"));
+    }
 
     /// Returns one instruction only when the pinned project already owns reusable p-code for that address.
     /// Providers with compact listings can override this method to avoid decoding full snapshots when p-code is absent.
@@ -2296,6 +2337,23 @@ public:
             "This project query provider cannot page chunk-backed instructions by keyset cursor"));
     }
 
+    /// Streams every active Listing instruction in bounded batches, loading each immutable scope only once.
+    /// @param visitor Receives ordered batches of at most `maximum_listing_query_page_size` Listing rows.
+    /// @param cancellation Cooperative stop request checked between scopes, rows, and batches.
+    /// @return Success after one complete pass, or an unsupported, cancellation, storage, or callback diagnostic.
+    /// @remarks Implementations must not retain batches after the callback returns or materialize the whole Listing.
+    [[nodiscard]] virtual Result<void>
+    for_each_listing_instruction_batch(const ListingInstructionBatchVisitor& visitor,
+                                      std::stop_token cancellation = {}) const {
+        if (!visitor)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "A sequential Listing scan requires a batch visitor"));
+        static_cast<void>(cancellation);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot stream the Listing in bounded instruction batches"));
+    }
+
     /// Reads a bounded address-space-specific interval of unique instruction boundaries.
     /// @param range Inclusive address and page selection contract; `start_offset` must not exceed its end.
     /// @param cancellation Cooperative stop request checked before object reads and while copying rows.
@@ -2356,6 +2414,47 @@ public:
         return std::unexpected(
             Error::make(DiagnosticCode::unsupported,
             "This project query provider cannot resolve function ownership for a bounded address batch"));
+    }
+
+    /// Returns a compact owner-presence flag for each address in a bounded Listing page.
+    /// @param addresses Addresses whose current function-body ownership is queried.
+    /// @return One byte per input address (`1` if any current body owns it), or a bounded-query diagnostic.
+    /// @remarks Providers should answer this with an indexed existence query and avoid decoding full function rows.
+    [[nodiscard]] virtual Result<std::vector<std::uint8_t>>
+    function_owner_flags_batch(std::span<const Address> addresses) const {
+        if (addresses.size() > maximum_listing_query_page_size)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Function-owner flag lookup exceeds the 512-address limit"));
+        auto matches = function_candidates_containing_batch(addresses);
+        if (!matches)
+            return std::unexpected(matches.error());
+        std::vector<std::uint8_t> flags(addresses.size(), 0U);
+        for (const auto& match : *matches) {
+            if (match.address_index >= flags.size())
+                return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                                   "Function-owner batch returned an invalid address index"));
+            flags[match.address_index] = 1U;
+        }
+        return flags;
+    }
+
+    /// Returns one compact flag per exact function entry without hydrating function snapshots.
+    /// @param addresses Entry addresses to check; duplicates preserve their input positions.
+    /// @return One byte per address (`1` when at least one current function starts there), or a bounded-query error.
+    /// @remarks Persistent providers should use the indexed current-entry projection rather than the event log.
+    [[nodiscard]] virtual Result<std::vector<std::uint8_t>>
+    function_entry_flags_batch(std::span<const Address> addresses) const {
+        if (addresses.size() > maximum_function_entry_flags_batch_size)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Function-entry flag lookup exceeds the 512-address limit"));
+        std::vector<std::uint8_t> flags(addresses.size(), 0U);
+        for (std::size_t index{}; index < addresses.size(); ++index) {
+            auto candidates = function_candidates_at(addresses[index]);
+            if (!candidates)
+                return std::unexpected(candidates.error());
+            flags[index] = candidates->empty() ? 0U : 1U;
+        }
+        return flags;
     }
 
     /// Returns one deterministic function selection at an entry address; paged enumeration preserves distinct
@@ -3058,5 +3157,124 @@ public:
     }
 
 };
+
+/// Reads a complete but explicitly bounded memory-region catalog from a pinned project query.
+///
+/// This helper is for background analysis and other callers that genuinely need a complete region catalog. It pages
+/// SQLite in 512-row chunks and caps the catalog at 65,535 rows and 32 MiB of accounted row payload. The provider may
+/// retain one bounded copy and return another to its caller; callers should release the returned value promptly. It
+/// must not be used to build an interactive request response when a point/range query would suffice.
+/// Exact duplicate mappings from different import/load producers collapse to one region when they reference the same
+/// backing bytes and have the same address, permissions, and other mapping facts. Their header flags are merged. A
+/// partial overlap or a same-range mapping with different bytes remains visible so callers can reject the conflict.
+/// @param query Revision-pinned project model provider.
+/// @return The complete stable catalog, or a bounded resource/query diagnostic.
+[[nodiscard]] inline Result<std::vector<MemoryRegion>>
+read_project_memory_region_catalog(const IProjectQuery& query) {
+    constexpr auto page_size = maximum_project_model_enumeration_page_size;
+    const ProjectModelEnumeration enumeration{ProjectModelEnumerationKind::memory_regions};
+    auto first_page = query.project_model_enumeration_page(enumeration, 0U, page_size);
+    if (!first_page)
+        return std::unexpected(first_page.error());
+    if (const auto valid = validate_project_model_enumeration_page(
+            *first_page, ProjectModelEnumerationKind::memory_regions, 0U, page_size);
+        !valid)
+        return std::unexpected(valid.error());
+    if (first_page->total_count > maximum_project_memory_region_catalog_count)
+        return std::unexpected(Error::make(
+            DiagnosticCode::resource_unavailable,
+            "Project memory-region catalog exceeds the bounded analysis limit"));
+
+    std::vector<MemoryRegion> regions;
+    regions.reserve(first_page->total_count);
+    std::size_t accounted_payload_bytes{};
+    const auto append_page = [&](const ProjectModelEnumerationPage& page) -> Result<void> {
+        const auto* rows = std::get_if<std::vector<MemoryRegion>>(&page.rows);
+        if (rows == nullptr)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Memory-region enumeration returned a different row family"));
+        for (const auto& region : *rows) {
+            constexpr auto fixed_payload = sizeof(MemoryRegion);
+            const std::array<std::size_t, 6U> string_lengths{
+                region.id.value().size(), region.range.start.space.name().size(), region.name.size(),
+                region.provenance.size(), region.content_object_id.size(), region.content_object_namespace.size()};
+            std::size_t row_bytes = fixed_payload;
+            for (const auto length : string_lengths) {
+                if (length > maximum_project_memory_region_catalog_payload_bytes - row_bytes)
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::resource_unavailable,
+                        "One memory-region descriptor exceeds the bounded catalog payload"));
+                row_bytes += length;
+            }
+            if (row_bytes > maximum_project_memory_region_catalog_payload_bytes - accounted_payload_bytes)
+                return std::unexpected(Error::make(
+                    DiagnosticCode::resource_unavailable,
+                    "Project memory-region catalog exceeds the bounded analysis payload"));
+            accounted_payload_bytes += row_bytes;
+        }
+        regions.insert(regions.end(), rows->begin(), rows->end());
+        return {};
+    };
+    if (const auto appended = append_page(*first_page); !appended)
+        return std::unexpected(appended.error());
+
+    const auto* first_rows = std::get_if<std::vector<MemoryRegion>>(&first_page->rows);
+    if (first_rows == nullptr)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Memory-region enumeration returned a different row family"));
+    for (std::size_t offset = first_rows->size(); offset < first_page->total_count;) {
+        auto page = query.project_model_enumeration_page(enumeration, offset, page_size);
+        if (!page)
+            return std::unexpected(page.error());
+        if (const auto valid = validate_project_model_enumeration_page(
+                *page, ProjectModelEnumerationKind::memory_regions, offset, page_size, first_page->total_count);
+            !valid)
+            return std::unexpected(valid.error());
+        const auto* rows = std::get_if<std::vector<MemoryRegion>>(&page->rows);
+        if (rows == nullptr || rows->empty())
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Memory-region enumeration stopped before its stable total"));
+        if (const auto appended = append_page(*page); !appended)
+            return std::unexpected(appended.error());
+        offset += rows->size();
+    }
+    if (regions.size() != first_page->total_count)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Memory-region enumeration did not cover its reported total"));
+
+    const auto same_mapping = [](const MemoryRegion& left, const MemoryRegion& right) {
+        return left.range == right.range && left.name == right.name &&
+               left.permissions.readable == right.permissions.readable &&
+               left.permissions.writable == right.permissions.writable &&
+               left.permissions.executable == right.permissions.executable &&
+               left.initialized == right.initialized && left.file_backed == right.file_backed &&
+               left.artifact_range == right.artifact_range &&
+               left.artifact_range_state == right.artifact_range_state &&
+               left.content_object_id == right.content_object_id &&
+               left.content_object_namespace == right.content_object_namespace &&
+               left.content_object_schema_version == right.content_object_schema_version &&
+               left.content_object_byte_length == right.content_object_byte_length;
+    };
+    std::ranges::sort(regions, [](const MemoryRegion& left, const MemoryRegion& right) {
+        if (left.range.start != right.range.start)
+            return left.range.start < right.range.start;
+        if (left.range.end != right.range.end)
+            return left.range.end < right.range.end;
+        return left.id.value() < right.id.value();
+    });
+    std::vector<MemoryRegion> canonical_regions;
+    canonical_regions.reserve(regions.size());
+    for (auto& region : regions) {
+        if (!canonical_regions.empty() && same_mapping(canonical_regions.back(), region)) {
+            const bool headers = canonical_regions.back().headers || region.headers;
+            if (region.headers && !canonical_regions.back().headers)
+                canonical_regions.back() = std::move(region);
+            canonical_regions.back().headers = headers;
+            continue;
+        }
+        canonical_regions.push_back(std::move(region));
+    }
+    return canonical_regions;
+}
 
 } // namespace recode::core::contracts

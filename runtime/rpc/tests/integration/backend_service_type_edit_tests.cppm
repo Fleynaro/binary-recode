@@ -771,7 +771,17 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
                                                   {"newName", "index"}}));
     EXPECT_EQ(renamed.at("entityId").string(), "field.rpc.damage.ped.18");
     static_cast<void>(wait_for_function_source_task_after(function_id, previous_function_source_run_id));
-    const auto renamed_source = read_source();
+    // Ensure publication sees the renamed type after the dependency invalidation task has completed.
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    static_cast<void>(wait_for_function_source_files(function_id));
+    const auto rename_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    std::string renamed_source;
+    do {
+        renamed_source = read_source();
+        if (renamed_source.find("index") != std::string::npos)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    } while (std::chrono::steady_clock::now() < rename_deadline);
     EXPECT_NE(renamed_source.find("index"), std::string::npos) << renamed_source;
     EXPECT_EQ(renamed_source.find("field_0x18"), std::string::npos) << renamed_source;
     EXPECT_NE(renamed_source.find("uint32_t param_2"), std::string::npos) << renamed_source;

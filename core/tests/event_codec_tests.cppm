@@ -183,7 +183,9 @@ TEST(CoreEventTest, FunctionStateEventPreservesBasicBlockGraph) {
         events::function_state_changed(ProjectId{"codec-project"}, function, CorrelationId{"codec-correlation"});
     const auto fields = events::decode_fields(event.payload);
     EXPECT_EQ(event.schema_version, events::function_event_schema_version);
-    EXPECT_TRUE(events::has_supported_function_event_fields_v5(fields));
+    auto fields_v5 = fields;
+    fields_v5.erase("is_undefined");
+    EXPECT_TRUE(events::has_supported_function_event_fields_v5(fields_v5));
     EXPECT_EQ(fields.at("external"), "1");
     EXPECT_EQ(fields.at("thunk_target_id"), "function-cfg.target");
     EXPECT_EQ(fields.at("stack_frame_piece_count"), "2");
@@ -232,17 +234,24 @@ TEST(CoreEventTest, FunctionAndTypeNamesAreNormalizedWhileOriginalSpellingsStayI
     function.key = FunctionKey{EntityId{"function-template-like-name"}, Address{ram, 0x1400U}};
     function.name = "crt_seh_guarded_call<int>";
     function.namespace_id = NamespaceId{"namespace-functions"};
+    function.undefined = true;
     const auto function_event = events::function_state_changed(
         ProjectId{"codec-project"}, function, CorrelationId{"codec-correlation"});
     const auto function_fields = events::decode_fields(function_event.payload);
-    EXPECT_EQ(function_event.schema_version, 5U);
+    EXPECT_EQ(function_event.schema_version, 6U);
     EXPECT_EQ(function_fields.at("name"), "crt_seh_guarded_call_int");
     EXPECT_EQ(function_fields.at("source_name"), "crt_seh_guarded_call<int>");
     EXPECT_EQ(function_fields.at("namespace_id"), "namespace-functions");
-    EXPECT_TRUE(events::has_supported_function_event_fields_v5(function_fields));
+    EXPECT_EQ(function_fields.at("is_undefined"), "1");
+    EXPECT_TRUE(events::has_supported_function_event_fields_v6(function_fields));
+    auto invalid_undefined_import = function_fields;
+    invalid_undefined_import["external"] = "1";
+    invalid_undefined_import["external_state"] = std::to_string(std::to_underlying(FactState::present));
+    EXPECT_FALSE(events::has_supported_function_event_fields_v6(invalid_undefined_import));
     EXPECT_TRUE(events::has_supported_function_event_schema(function_event.schema_version, function_fields));
     auto legacy_function_v4_fields = function_fields;
     legacy_function_v4_fields.erase("namespace_id");
+    legacy_function_v4_fields.erase("is_undefined");
     EXPECT_TRUE(events::has_supported_function_event_schema(4U, legacy_function_v4_fields));
     auto legacy_function_fields = legacy_function_v4_fields;
     legacy_function_fields.erase("source_name");

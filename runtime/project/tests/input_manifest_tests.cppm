@@ -275,11 +275,63 @@ TEST(ProjectInputManifestTest, CopiedProjectBranchRestoresItsPinnedInputAtNewRoo
     ASSERT_FALSE(error) << error.message();
     std::filesystem::remove(source, error);
     ASSERT_FALSE(error) << error.message();
-    const auto branch = InputArtifactManifestStore::prepare(branch_directory, artifact);
+    const auto branch_cache = branch_directory / "inputs" / (captured.manifest.sha256 + ".bin");
+    std::filesystem::remove(branch_cache, error);
+    ASSERT_FALSE(error) << error.message();
+    const auto branch = InputArtifactManifestStore::prepare(
+        branch_directory, artifact, InputArtifactPreparationMode::pinned_project_copy);
     ASSERT_TRUE(branch) << (branch ? "" : branch.error().message);
     EXPECT_EQ(branch->manifest.sha256, captured.manifest.sha256);
     EXPECT_NE(branch->resolved_path, captured.resolved_path);
     EXPECT_TRUE(std::filesystem::is_regular_file(branch->resolved_path));
+}
+
+/// Captures a primary PE supplied inside a migrated project once, then proves repeat runs restore its immutable object.
+TEST(ProjectInputManifestTest, MigrationLocalPrimaryInputIsCapturedAndPinned) {
+    ScopedInputDirectory directory;
+    const auto runtime_directory = directory.path() / "project" / ".recode" / "runtime";
+    std::error_code error;
+    std::filesystem::create_directories(runtime_directory, error);
+    ASSERT_FALSE(error) << error.message();
+    const auto local_binary = copy_pe_fixture(runtime_directory);
+    ASSERT_FALSE(local_binary.empty());
+    const auto artifact = legacy_artifact(local_binary);
+
+    auto captured = InputArtifactManifestStore::prepare(
+        runtime_directory, artifact, InputArtifactPreparationMode::capture_project_local_copy);
+    ASSERT_TRUE(captured) << (captured ? "" : captured.error().message);
+    EXPECT_EQ(captured->manifest.format, "PE");
+    ASSERT_FALSE(captured->manifest.sha256.empty());
+    const auto pinned_digest = captured->manifest.sha256;
+    const auto cache_path = captured->resolved_path;
+    auto parsed = pe::PeLoader::load_file(cache_path);
+    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
+    const auto mapping = InputArtifactManifestStore::record_loaded_image(
+        *captured, core::contracts::LoadOptions{}, *parsed);
+    ASSERT_TRUE(mapping) << (mapping ? "" : mapping.error().message);
+
+    std::filesystem::remove(local_binary, error);
+    ASSERT_FALSE(error) << error.message();
+    std::filesystem::remove(cache_path, error);
+    ASSERT_FALSE(error) << error.message();
+    auto repeated = InputArtifactManifestStore::prepare(
+        runtime_directory, artifact, InputArtifactPreparationMode::capture_project_local_copy);
+    ASSERT_TRUE(repeated) << (repeated ? "" : repeated.error().message);
+    EXPECT_EQ(repeated->manifest.sha256, pinned_digest);
+    EXPECT_TRUE(std::filesystem::is_regular_file(repeated->resolved_path));
+}
+
+/// Prevents a Ghidra migration without embedded input bytes from capturing an arbitrary external path by accident.
+TEST(ProjectInputManifestTest, MigrationLocalCaptureRejectsExternalInputPath) {
+    ScopedInputDirectory directory;
+    const auto source = copy_pe_fixture(directory.path());
+    ASSERT_FALSE(source.empty());
+    const auto runtime_directory = directory.path() / "project" / ".recode" / "runtime";
+    auto rejected = InputArtifactManifestStore::prepare(
+        runtime_directory, legacy_artifact(source), InputArtifactPreparationMode::capture_project_local_copy);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, core::DiagnosticCode::resource_unavailable);
+    EXPECT_NE(rejected.error().message.find("outside the project"), std::string::npos);
 }
 
 } // namespace

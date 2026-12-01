@@ -24,7 +24,8 @@ inline constexpr std::uint32_t function_event_schema_version{event_schema_versio
 /// @param fields Decoded key-value payload from one FunctionStateChanged event.
 /// @return True only when all declared child fields and explicit knowledge states are consistent and no extras exist.
 [[nodiscard]] inline bool has_supported_function_event_fields_impl(
-    const std::map<std::string, std::string>& fields, bool require_source_name, bool require_namespace_id) {
+    const std::map<std::string, std::string>& fields, bool require_source_name, bool require_namespace_id,
+    bool require_undefined_flag) {
     const auto count_field = [&](std::string_view key) -> std::optional<std::uint64_t> {
         const auto iterator = fields.find(std::string{key});
         if (iterator == fields.end() || iterator->second.empty())
@@ -66,9 +67,13 @@ inline constexpr std::uint32_t function_event_schema_version{event_schema_versio
     const auto has_signature = fields.find("has_signature");
     const auto external = fields.find("external");
     const auto no_return = fields.find("no_return");
+    const auto undefined = fields.find("is_undefined");
     if (!body_range_count || !block_count || !stack_frame_piece_count || !variable_count || !external_state ||
         !thunk_target_state || !stack_frame_state || !signature_state || !variables_state ||
         has_signature == fields.end() || external == fields.end() || no_return == fields.end() ||
+        (require_undefined_flag && undefined == fields.end()) ||
+        (undefined != fields.end() && undefined->second != "0" && undefined->second != "1") ||
+        (undefined != fields.end() && undefined->second == "1" && external->second == "1") ||
         (has_signature->second != "0" && has_signature->second != "1") ||
         (external->second != "0" && external->second != "1") ||
         (no_return->second != "0" && no_return->second != "1") ||
@@ -89,6 +94,8 @@ inline constexpr std::uint32_t function_event_schema_version{event_schema_versio
         expected.emplace("source_name");
     if (require_namespace_id)
         expected.emplace("namespace_id");
+    if (require_undefined_flag)
+        expected.emplace("is_undefined");
     if (*thunk_target_state == std::to_underlying(FactState::present))
         for (const auto field : {"thunk_target_id", "thunk_target_space", "thunk_target_entry"})
             expected.emplace(field);
@@ -206,19 +213,25 @@ inline constexpr std::uint32_t function_event_schema_version{event_schema_versio
 /// Validates a historical function snapshot event that predates source-name provenance.
 [[nodiscard]] inline bool has_supported_function_event_fields_v3(
     const std::map<std::string, std::string>& fields) {
-    return has_supported_function_event_fields_impl(fields, false, false);
+    return has_supported_function_event_fields_impl(fields, false, false, false);
 }
 
 /// Validates the active function snapshot event including original-name provenance.
 [[nodiscard]] inline bool has_supported_function_event_fields_v4(
     const std::map<std::string, std::string>& fields) {
-    return has_supported_function_event_fields_impl(fields, true, false);
+    return has_supported_function_event_fields_impl(fields, true, false, false);
 }
 
 /// Validates the namespace-ID-bearing active function snapshot while retaining source-name provenance.
 [[nodiscard]] inline bool has_supported_function_event_fields_v5(
     const std::map<std::string, std::string>& fields) {
-    return has_supported_function_event_fields_impl(fields, true, true);
+    return has_supported_function_event_fields_impl(fields, true, true, false);
+}
+
+/// Validates the current namespace-ID-bearing snapshot with explicit undefined-function classification.
+[[nodiscard]] inline bool has_supported_function_event_fields_v6(
+    const std::map<std::string, std::string>& fields) {
+    return has_supported_function_event_fields_impl(fields, true, true, true);
 }
 
 /// Validates an event version and its exact payload fields, including supported historical function events.
@@ -226,7 +239,8 @@ inline constexpr std::uint32_t function_event_schema_version{event_schema_versio
     std::uint32_t version, const std::map<std::string, std::string>& fields) {
     return (version == 3U && has_supported_function_event_fields_v3(fields)) ||
            (version == 4U && has_supported_function_event_fields_v4(fields)) ||
-           (version == function_event_schema_version && has_supported_function_event_fields_v5(fields));
+           (version == 5U && has_supported_function_event_fields_v5(fields)) ||
+           (version == function_event_schema_version && has_supported_function_event_fields_v6(fields));
 }
 
 /// Computes a process-stable fingerprint for the CFG topology of one function snapshot.
@@ -337,6 +351,7 @@ inline constexpr std::uint32_t function_event_schema_version{event_schema_versio
     fields.emplace("status", function.analysis_status);
     fields.emplace("no_return", function.no_return ? "1" : "0");
     fields.emplace("external", function.external ? "1" : "0");
+    fields.emplace("is_undefined", function.undefined ? "1" : "0");
     fields.emplace("external_state", std::to_string(std::to_underlying(external_state)));
     fields.emplace("thunk_target_state", std::to_string(std::to_underlying(thunk_target_state)));
     fields.emplace("stack_frame_state", std::to_string(std::to_underlying(stack_frame_state)));

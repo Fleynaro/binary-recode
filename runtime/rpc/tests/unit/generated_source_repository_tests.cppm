@@ -383,6 +383,12 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
               "functions/engine/physics/FUN_ABCD/FUN_ABCD.cpp");
     EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp", 1001U).generic_string(),
               "functions/engine/physics/FUN_AB/FUN_ABCD/FUN_ABCD.cpp");
+
+    auto undefined_function = function;
+    undefined_function.undefined = true;
+    EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(undefined_function, ".cpp")
+                  .generic_string(),
+              "functions/undefined/engine/physics/FUN_ABCD/FUN_ABCD.cpp");
     EXPECT_TRUE(source::GeneratedSourceRepository::is_function_document_path(
         "C:\\project\\recode\\functions\\engine\\physics\\FUN_ABCD\\FUN_ABCD.cpp", function, ".cpp"));
     EXPECT_FALSE(source::GeneratedSourceRepository::is_function_document_path(

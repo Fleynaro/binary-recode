@@ -8,6 +8,7 @@ import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
 import recode.runtime.storage.sqlite_runtime_configuration;
 import recode.observability.telemetry;
+import recode.services.migrators.ghidra.gzf.dynamic_data_types;
 /// Binds the former runtime telemetry shorthand directly to the shared observability facade.
 namespace telemetry = recode::observability::telemetry;
 namespace storage = recode::runtime::storage;
@@ -87,7 +88,9 @@ int main(int argc, char** argv) {
 
     Transport::configure_binary_stdio();
     Transport transport{std::cin, std::cout, std::cerr};
-    BackendService service{DebuggerSessionHosting::managed_workers, sqlite_configuration};
+    // The executable composes format-owned dynamic datatype providers into the backend's generic Listing adapter.
+    BackendService service{DebuggerSessionHosting::managed_workers, sqlite_configuration, 512U,
+                           recode::services::migrators::ghidra::gzf::dynamic_data_type_registry()};
     Server* active_server = nullptr;
     Server server{transport,
                   [&](std::string_view method, const JsonValue& params) { return service.handle(method, params); }};

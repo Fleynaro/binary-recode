@@ -36,7 +36,7 @@
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 94248
+              "relativeAddress": 102440
             },
             "steps": []
           },
@@ -53,7 +53,7 @@
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 94256
+              "relativeAddress": 102448
             },
             "steps": []
           },

@@ -1,9 +1,9 @@
-# Type `__FrameHandler4`
+# Type `__FrameHandler4_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.bdfc50d183989224860b9f94c23ff3f085ddfa649466769d3a1f6687334799f8`
-- **Name:** `__FrameHandler4`
+- **Name:** `__FrameHandler4_`
 - **Namespace:** `Global`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -21,7 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __FrameHandler4;
+struct __FrameHandler4_;
 
 
 #include "types/builtins.h"
@@ -30,13 +30,13 @@ struct __FrameHandler4;
 #ifndef RECODE_TYPE_DECL_6bc72046fd2d4a61
 #define RECODE_TYPE_DECL_6bc72046fd2d4a61
 #pragma pack(push, 1)
-struct alignas(1) __FrameHandler4 {
+struct alignas(1) __FrameHandler4_ {
     ::std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__FrameHandler4) == 1, "ReCode type size mismatch: __FrameHandler4");
-static_assert(alignof(__FrameHandler4) == 1, "ReCode type alignment mismatch: __FrameHandler4");
+static_assert(sizeof(__FrameHandler4_) == 1, "ReCode type size mismatch: __FrameHandler4_");
+static_assert(alignof(__FrameHandler4_) == 1, "ReCode type alignment mismatch: __FrameHandler4_");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

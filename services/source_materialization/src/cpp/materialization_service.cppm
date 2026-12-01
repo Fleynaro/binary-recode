@@ -91,7 +91,7 @@ function_source_paths(const core::FunctionSnapshot& function, std::size_t functi
                                         : function.namespace_id.value();
     const auto namespace_components = core::generated_source_namespace_path(function.namespace_name);
     const auto implementation = core::generated_source_namespaced_relative_path(
-        "functions", namespace_components, suffix, namespace_identity);
+        function.undefined ? "functions/undefined" : "functions", namespace_components, suffix, namespace_identity);
     auto declaration = implementation;
     declaration.replace_extension(".h");
     return core::SourceMaterializationFunctionSourcePaths{implementation.generic_string(),

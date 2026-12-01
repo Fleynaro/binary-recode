@@ -201,6 +201,7 @@ void set_all_analyzers(AnalysisOptions& options, bool enabled) {
     options.function_start_pre_search = enabled;
     options.function_start_after_code = enabled;
     options.function_start_after_data = enabled;
+    options.undefined_function_coverage = enabled;
     options.non_returning_functions = enabled;
     options.known_non_returning_functions = enabled;
     options.discovered_non_returning_functions = enabled;
@@ -449,6 +450,7 @@ void assign_call_fixup_rules(const Json& object, std::vector<CallFixupRule>& tar
     X(non_returning_functions) \
     X(known_non_returning_functions) \
     X(discovered_non_returning_functions) \
+    X(undefined_function_require_entry_reference) \
     X(non_returning_repair_flow_damage) \
     X(create_analysis_bookmarks) \
     X(seed_provider_functions) \
@@ -642,6 +644,7 @@ void validate_pcode_retention_options(const AnalysisOptions& options) {
     else if (name == "function_start_pre_search") options.function_start_pre_search = enabled;
     else if (name == "function_start_after_code") options.function_start_after_code = enabled;
     else if (name == "function_start_after_data") options.function_start_after_data = enabled;
+    else if (name == "undefined_function_coverage") options.undefined_function_coverage = enabled;
     else if (name == "non_returning_functions_known") {
         options.known_non_returning_functions = enabled;
         if (enabled) {

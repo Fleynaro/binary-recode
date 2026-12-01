@@ -9,6 +9,9 @@ module;
 export module function_body_tests;
 
 import analyzer_test_support;
+import recode.core.contracts.project_query;
+import recode.core.instruction;
+import recode.core.reference;
 import std;
 
 namespace recode::analyzer::tests {
@@ -291,6 +294,25 @@ public:
     std::size_t function_added_callbacks{};
 };
 
+/// Cancels from a finalizer to verify the manager observes the live lifecycle token after the callback returns.
+class FinalizerCancellationProbeAnalyzer final : public Analyzer {
+public:
+    [[nodiscard]] AnalyzerDescriptor descriptor() const override {
+        return {"Finalizer Cancellation Probe", 899, {}, {}};
+    }
+
+    void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override {}
+
+    void analysis_ended(AnalysisContext&, bool cancelled, CancellationToken& cancellation) override {
+        invoked = true;
+        started_cancelled = cancelled;
+        cancellation.cancel();
+    }
+
+    bool invoked{};
+    bool started_cancelled{};
+};
+
 /// Expands seeded provider functions without running unrelated analyzers so the runtime-boundary regression stays local.
 class ProviderRangeFlowAnalyzer final : public Analyzer {
 public:
@@ -339,6 +361,24 @@ TEST(AnalyzerManagerEnablementTest, SkipsDisabledAnalyzerOutsidePhaseCache) {
     ASSERT_TRUE(result.completed);
     EXPECT_TRUE(result.errors.empty());
     EXPECT_EQ(callback_count, 0U);
+}
+
+/// Cancellation requested during finalization marks the analysis result cancelled instead of successful.
+TEST(AnalyzerManagerLifecycleTest, PropagatesCancellationRequestedByEndCallback) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    ScopedEnvironmentValue phase_cache{"RECODE_ANALYZER_PHASE_CACHE", std::string{"0"}};
+    auto probe = std::make_unique<FinalizerCancellationProbeAnalyzer>();
+    auto* probe_view = probe.get();
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::move(probe));
+
+    const AnalysisResult result = manager.analyze();
+
+    EXPECT_TRUE(probe_view->invoked);
+    EXPECT_FALSE(probe_view->started_cancelled);
+    EXPECT_TRUE(result.cancelled);
+    EXPECT_FALSE(result.completed);
 }
 
 /// Ghidra sorts each notification list by priority/name before insertion, even though its execution queue uses FIFO.
@@ -718,15 +758,21 @@ TEST(AnalysisContextProviderFunctionTest, FoldsChainedRuntimeRowsIntoTheirParent
                               "test_analyzers_integration.exe";
     auto image = pe::PeLoader::load_file(fixture_path);
     ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
-    const auto chained = std::find_if(image->exception_functions().begin(), image->exception_functions().end(),
-                                      [](const pe::RuntimeFunction& runtime) {
-                                          return runtime.begin_rva == 0x2292U;
-                                      });
-    ASSERT_NE(chained, image->exception_functions().end());
-    ASSERT_TRUE(chained->chained_function.has_value());
-    EXPECT_EQ(chained->chained_function->begin_rva, 0x2200U);
-
     AnalysisContext context{std::move(*image), "x86-64.sla"};
+    const auto qsort_entry = find_pdb_function_address(context, "qsort");
+    ASSERT_TRUE(qsort_entry.has_value());
+    const auto image_base = context.image().optional_header().image_base;
+    const auto qsort_rva = static_cast<std::uint32_t>(*qsort_entry - image_base);
+    const auto chained_rva = qsort_rva + 0x92U;
+    const auto chained = std::find_if(context.image().exception_functions().begin(),
+                                      context.image().exception_functions().end(),
+                                      [chained_rva](const pe::RuntimeFunction& runtime) {
+                                          return runtime.begin_rva == chained_rva;
+                                      });
+    ASSERT_NE(chained, context.image().exception_functions().end());
+    ASSERT_TRUE(chained->chained_function.has_value());
+    EXPECT_EQ(chained->chained_function->begin_rva, qsort_rva);
+
     auto pdb_path = fixture_path;
     pdb_path.replace_extension(".pdb");
     ASSERT_TRUE(std::filesystem::is_regular_file(pdb_path)) << pdb_path.string();
@@ -774,7 +820,8 @@ TEST(AnalysisContextProviderFunctionTest, FoldsChainedRuntimeRowsIntoTheirParent
     options.filler_minimum_length = 1U;
     options.maximum_disassembly_instructions = 200000U;
     options.maximum_events = 300000U;
-    const auto short_jump = context.decode(0x14000244AULL);
+    const auto at_qsort_offset = [qsort_entry](Address address) { return *qsort_entry + (address - 0x140002200ULL); };
+    const auto short_jump = context.decode(at_qsort_offset(0x14000244AULL));
     ASSERT_TRUE(short_jump.has_value()) << short_jump.error().message;
     EXPECT_EQ(short_jump->length, 2U);
 
@@ -783,22 +830,24 @@ TEST(AnalysisContextProviderFunctionTest, FoldsChainedRuntimeRowsIntoTheirParent
     const auto result = manager.analyze();
     ASSERT_TRUE(result.completed);
     EXPECT_TRUE(result.errors.empty());
-    ASSERT_TRUE(context.functions().contains(0x140002200ULL));
-    EXPECT_FALSE(context.functions().contains(0x140002292ULL));
-    EXPECT_FALSE(context.functions().contains(0x140002578ULL));
-    const auto& qsort = context.functions().at(0x140002200ULL);
+    ASSERT_TRUE(context.functions().contains(*qsort_entry));
+    EXPECT_FALSE(context.functions().contains(at_qsort_offset(0x140002292ULL)));
+    EXPECT_FALSE(context.functions().contains(at_qsort_offset(0x140002578ULL)));
+    const auto& qsort = context.functions().at(*qsort_entry);
     ASSERT_TRUE(qsort.provider_end.has_value());
-    EXPECT_EQ(*qsort.provider_end, 0x140002597ULL);
+    EXPECT_EQ(*qsort.provider_end, at_qsort_offset(0x140002597ULL));
     EXPECT_EQ(qsort.body_ranges,
-              (std::vector<AddressRange>{{0x140002200ULL, 0x14000244BULL}, {0x140002450ULL, 0x140002597ULL}}));
-    EXPECT_FALSE(qsort.body.contains(0x14000244CULL));
+              (std::vector<AddressRange>{{*qsort_entry, at_qsort_offset(0x14000244BULL)},
+                                         {at_qsort_offset(0x140002450ULL), at_qsort_offset(0x140002597ULL)}}));
+    EXPECT_FALSE(qsort.body.contains(at_qsort_offset(0x14000244CULL)));
 
     // The project adapter rebuilds placeholder provider bodies after manager execution; this must not reclaim
     // alignment padding that the branch-driven analysis correctly left outside the function body.
-    static_cast<void>(context.rebuild_function_body(0x140002200ULL));
-    EXPECT_EQ(context.functions().at(0x140002200ULL).body_ranges,
-              (std::vector<AddressRange>{{0x140002200ULL, 0x14000244BULL}, {0x140002450ULL, 0x140002597ULL}}));
-    EXPECT_FALSE(context.functions().at(0x140002200ULL).body.contains(0x14000244CULL));
+    static_cast<void>(context.rebuild_function_body(*qsort_entry));
+    EXPECT_EQ(context.functions().at(*qsort_entry).body_ranges,
+              (std::vector<AddressRange>{{*qsort_entry, at_qsort_offset(0x14000244BULL)},
+                                         {at_qsort_offset(0x140002450ULL), at_qsort_offset(0x140002597ULL)}}));
+    EXPECT_FALSE(context.functions().at(*qsort_entry).body.contains(at_qsort_offset(0x14000244CULL)));
 }
 
 /// Uses the PE export label as the primary function name when a caller creates that local entry.
@@ -2029,12 +2078,12 @@ TEST(AnalysisContextFunctionCreationTest, RecognizesImportedJumpStubsAsThunks) {
     ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
     AnalysisContext context{std::move(*image), "x86-64.sla"};
 
-    constexpr std::array<std::pair<Address, std::string_view>, 3> import_stubs{{
-        {0x140003C8CULL, "__acrt_FlsGetValue"},
-        {0x140003CA0ULL, "__acrt_FlsSetValue"},
-        {0x140003CA8ULL, "__acrt_InitializeCriticalSectionEx"},
-    }};
-    for (const auto& [entry, name] : import_stubs) {
+    constexpr std::array<std::string_view, 3> import_stubs{
+        "__acrt_FlsGetValue", "__acrt_FlsSetValue", "__acrt_InitializeCriticalSectionEx"};
+    for (const auto name : import_stubs) {
+        const auto entry_value = find_pdb_function_address(context, name);
+        ASSERT_TRUE(entry_value.has_value()) << name;
+        const Address entry = *entry_value;
         // The PE import table resolves each slot to an external API, so Ghidra treats the local jump as a thunk while
         // keeping the external slot out of local function creation.
         ASSERT_TRUE(std::any_of(context.external_symbols().begin(), context.external_symbols().end(),
@@ -2123,7 +2172,31 @@ TEST(AnalysisContextFunctionCreationTest, PublishesThunkNameChangeBetweenSymbolA
     ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
     AnalysisContext context{std::move(*image), "x86-64.sla"};
 
-    constexpr Address entry = 0x140003C8CULL;
+    const auto imported = std::ranges::find(context.external_symbols(), std::string_view{"FlsGetValue"},
+                                            &ExternalSymbol::name);
+    ASSERT_NE(imported, context.external_symbols().end());
+    std::optional<Address> thunk_entry;
+    for (const auto& region : context.image().memory_regions()) {
+        if (!region.executable)
+            continue;
+        const auto bytes = context.image().read_memory(region.start, region.size);
+        if (!bytes)
+            continue;
+        for (std::size_t offset = 0; offset < bytes->size(); ++offset) {
+            if ((*bytes)[offset] != 0xFFU)
+                continue;
+            const auto decoded = context.decode(region.start + offset);
+            if (decoded && decoded->flow.kind == sleigh_runtime::FlowKind::indirect_branch &&
+                decoded->flow.target && decoded->flow.target->offset == imported->iat_address) {
+                thunk_entry = region.start + offset;
+                break;
+            }
+        }
+        if (thunk_entry)
+            break;
+    }
+    ASSERT_TRUE(thunk_entry.has_value());
+    const Address entry = *thunk_entry;
     const auto* incoming = context.reference_indices_to(entry);
     ASSERT_TRUE(incoming == nullptr || incoming->empty());
     ASSERT_EQ(std::ranges::find(context.symbols(), entry, &SymbolRecord::address), context.symbols().end());
@@ -2156,7 +2229,9 @@ TEST(AnalysisContextFunctionCreationTest, PublishesThunkRenameEventForUnchangedE
     ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
     AnalysisContext context{std::move(*image), "x86-64.sla"};
 
-    constexpr Address entry = 0x1400015C0ULL;
+    const auto entry_value = find_pdb_function_address(context, "snapshot_kernel_api_tail");
+    ASSERT_TRUE(entry_value.has_value());
+    const Address entry = *entry_value;
     const std::size_t named_functions_before = context.artifact_statistics().named_functions;
     std::vector<std::pair<EventKind, bool>> function_symbol_events;
     context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
@@ -2244,8 +2319,14 @@ TEST(AnalysisContextFunctionCreationTest, RenamesDefaultThunkToImportedFunctionN
 
     // In the Ghidra 12.3 integration trace, EntryPointAnalyzer repairs this loader placeholder and resolves its IAT
     // jump to the imported `_guard_dispatch_icall` function. FunctionSymbol.doGetName() then exposes that target name.
-    constexpr Address wrapper_entry = 0x14000B3E0ULL;
-    constexpr Address imported_function_entry = 0x14000B400ULL;
+    const auto wrapper_address = find_pdb_function_address(context, "_guard_dispatch_icall");
+    ASSERT_TRUE(wrapper_address.has_value());
+    const Address wrapper_entry = *wrapper_address;
+    const auto imported_function = std::ranges::find_if(context.functions(), [](const auto& item) {
+        return item.second.name == "_guard_dispatch_icall";
+    });
+    ASSERT_NE(imported_function, context.functions().end());
+    const Address imported_function_entry = imported_function->first;
     const Function* imported = context.function_at(imported_function_entry);
     ASSERT_NE(imported, nullptr);
     EXPECT_EQ(imported->name, "_guard_dispatch_icall");
@@ -2274,20 +2355,27 @@ TEST(AnalysisContextDisassemblyTest, DoesNotExposeRepStringLoopsAsConditionalFlo
     AnalysisContext context{std::move(*image), "x86-64.sla"};
     context.options().seed_provider_functions = false;
 
-    constexpr std::array<Address, 4U> repeat_string_addresses{
-        0x140005C69ULL, // F3 AA: REP STOSB
-        0x1400047D8ULL, // 66 F3 AB: REP STOSW
-        0x140004133ULL, // 66 F3 AB: REP STOSW
-        0x140006A5BULL, // F3 A4: REP MOVSB
-    };
-    for (const Address address : repeat_string_addresses) {
-        static_cast<void>(context.disassemble_flow(address));
-        const auto instruction = context.instructions().find(address);
-        ASSERT_NE(instruction, context.instructions().end()) << std::format("{:#x}", address);
-        const auto& flow = instruction->second.instruction.flow;
-        EXPECT_EQ(flow.kind, sleigh_runtime::FlowKind::none) << std::format("{:#x}", address);
-        EXPECT_FALSE(flow.target.has_value()) << std::format("{:#x}", address);
+    for (const auto name : {"memset_repstos", "memcpy_repmovs"}) {
+        const auto entry = find_pdb_function_address(context, name);
+        ASSERT_TRUE(entry.has_value()) << name;
+        static_cast<void>(context.disassemble_flow(*entry));
     }
+    std::size_t repeat_instructions = 0U;
+    for (const auto& [address, decoded] : context.instructions()) {
+        const auto& instruction = decoded.instruction;
+        const auto& bytes = instruction.bytes;
+        if (bytes.empty() || (bytes.front() != 0xF3U && !(bytes.size() > 1U && bytes[0] == 0x66U && bytes[1] == 0xF3U)))
+            continue;
+        if (std::ranges::find(bytes, std::uint8_t{0xA4U}) == bytes.end() &&
+            std::ranges::find(bytes, std::uint8_t{0xA5U}) == bytes.end() &&
+            std::ranges::find(bytes, std::uint8_t{0xAAU}) == bytes.end() &&
+            std::ranges::find(bytes, std::uint8_t{0xABU}) == bytes.end())
+            continue;
+        ++repeat_instructions;
+        EXPECT_EQ(instruction.flow.kind, sleigh_runtime::FlowKind::none) << std::format("{:#x}", address);
+        EXPECT_FALSE(instruction.flow.target.has_value()) << std::format("{:#x}", address);
+    }
+    EXPECT_GE(repeat_instructions, 2U);
 }
 
 TEST(AnalysisContextDisassemblyTest, KeepsImportOperandReferencesWithoutDecodingImportSlots) {
@@ -4673,6 +4761,124 @@ TEST(AnalysisContextFunctionModifierEventTest, EmitsTypedChangesForNoReturnFixup
 
     EXPECT_EQ(std::ranges::count(events, EventKind::function_changed), 4U);
     EXPECT_EQ(std::ranges::count(events, EventKind::function_modifier_changed), 4U);
+}
+
+/// Persisted full instruction payloads remain query-backed while same-run decodes override duplicate starts.
+TEST(AnalysisContextProjectListingViewTest, MergesPinnedRowsWithLocalOverlayInAddressOrder) {
+    auto context = load_shared_fixture("function_body");
+    const auto executable = std::find_if(
+        context.image().memory_regions().begin(), context.image().memory_regions().end(),
+        [](const auto& region) { return region.executable && region.size > 4U; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    const Address overridden = executable->start + executable->size / 2U;
+    ASSERT_GT(overridden, executable->start);
+    ASSERT_LT(overridden, executable->start + executable->size - 1U);
+    const Address first = overridden - 1U;
+    const Address last = overridden + 1U;
+
+    sleigh_runtime::Instruction local;
+    local.address = overridden;
+    local.length = 2U;
+    local.mnemonic = "local-overlay";
+    ASSERT_TRUE(context.define_instruction(std::move(local)));
+
+    std::vector<recode::core::contracts::ListingQueryRecord> persisted_rows(3U);
+    const std::array<Address, 3> addresses{first, overridden, last};
+    for (std::size_t index = 0; index < addresses.size(); ++index) {
+        auto& instruction = persisted_rows[index].instruction;
+        instruction.key = recode::core::InstructionKey{
+            recode::core::EntityId{"persisted-instruction-" + std::to_string(index)},
+            recode::core::Address{recode::core::AddressSpaceId{"ram"}, addresses[index]}};
+        instruction.length = 1U;
+        instruction.mnemonic = "persisted";
+    }
+
+    auto source = std::make_shared<ProjectModelReadSource>();
+    source->visit_listing_record_batches =
+        [persisted_rows](const ProjectListingRecordBatchVisitor& visitor) -> std::expected<void, std::string> {
+        return visitor(persisted_rows);
+    };
+    source->references_from_pages =
+        [overridden, last](std::span<const recode::core::Address> sources, std::size_t offset,
+                           std::size_t limit) -> std::expected<std::vector<recode::core::ReferencePage>, std::string> {
+        if (limit != 16U)
+            return std::unexpected(std::string{"unexpected reference-page size"});
+        std::vector<recode::core::ReferencePage> pages(sources.size());
+        for (std::size_t index = 0; index < sources.size(); ++index) {
+            auto& page = pages[index];
+            page.offset = offset;
+            page.total_count = sources[index].offset == overridden ? 1U : 0U;
+            if (offset == 0U && page.total_count != 0U) {
+                recode::core::Reference reference;
+                reference.id = recode::core::EntityId{"persisted-reference"};
+                reference.source = sources[index];
+                reference.target = recode::core::Address{recode::core::AddressSpaceId{"ram"}, last};
+                reference.kind = recode::core::ReferenceKind::data;
+                page.references.push_back(std::move(reference));
+            }
+        }
+        return pages;
+    };
+    context.set_project_model_read_source(std::move(source));
+
+    struct ObservedInstruction final {
+        Address address{};
+        bool persisted{};
+        bool local{};
+        std::string mnemonic;
+    };
+    std::vector<ObservedInstruction> visited;
+    const auto result = context.visit_project_listing_instruction_view_batches(
+        [&](std::span<const ProjectListingInstructionView> batch) -> std::expected<void, std::string> {
+            if (batch.size() > 512U)
+                return std::unexpected(std::string{"view batch exceeded the shared bound"});
+            for (const auto& view : batch) {
+                visited.push_back(ObservedInstruction{
+                    view.address, view.persisted != nullptr, view.local != nullptr,
+                    view.local != nullptr ? view.local->instruction.mnemonic
+                                          : view.persisted != nullptr ? view.persisted->mnemonic : std::string{}});
+            }
+            return {};
+        });
+
+    ASSERT_TRUE(result.has_value()) << (result ? "" : result.error());
+    ASSERT_EQ(visited.size(), 3U);
+    EXPECT_EQ(visited[0].address, first);
+    EXPECT_TRUE(visited[0].persisted);
+    EXPECT_FALSE(visited[0].local);
+    EXPECT_EQ(visited[1].address, overridden);
+    EXPECT_FALSE(visited[1].persisted);
+    EXPECT_TRUE(visited[1].local);
+    EXPECT_EQ(visited[1].mnemonic, "local-overlay");
+    EXPECT_EQ(visited[2].address, last);
+    EXPECT_TRUE(visited[2].persisted);
+    EXPECT_FALSE(visited[2].local);
+
+    std::vector<std::size_t> reference_instruction_indexes;
+    std::vector<Address> reference_targets;
+    std::vector<std::size_t> reference_page_offsets;
+    std::vector<bool> reference_page_has_more;
+    const auto joined_scan = context.visit_project_listing_instruction_reference_batches(
+        [&](std::span<const ProjectListingInstructionView> instructions,
+            std::span<const ProjectInstructionReference> references, std::size_t page_offset,
+            bool has_more) -> std::expected<void, std::string> {
+            if (instructions.size() != 3U || references.size() > 3U)
+                return std::unexpected(std::string{"unexpected full Listing/reference batch shape"});
+            reference_page_offsets.push_back(page_offset);
+            reference_page_has_more.push_back(has_more);
+            for (const auto& reference : references) {
+                reference_instruction_indexes.push_back(reference.instruction_index);
+                reference_targets.push_back(reference.reference.target->offset);
+            }
+            return {};
+        });
+    ASSERT_TRUE(joined_scan.has_value()) << (joined_scan ? "" : joined_scan.error());
+    ASSERT_EQ(reference_instruction_indexes.size(), 1U);
+    EXPECT_EQ(reference_instruction_indexes.front(), 1U);
+    EXPECT_EQ(reference_targets.front(), last);
+    ASSERT_EQ(reference_page_offsets.size(), 1U);
+    EXPECT_EQ(reference_page_offsets.front(), 0U);
+    EXPECT_FALSE(reference_page_has_more.front());
 }
 
 } // namespace

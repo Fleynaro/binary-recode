@@ -1,0 +1,56 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "FUN_140001260",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "629e3be81812df35",
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows-x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "unchecked_shared"
+  },
+  "arguments": [
+    {
+      "id": "target.arg.0",
+      "typeId": "type.int4",
+      "value": {
+        "kind": "bytes",
+        "hex": "03000000"
+      }
+    }
+  ],
+  "layout": {
+    "objects": [],
+    "aliases": [],
+    "cells": [],
+    "targetCells": []
+  },
+  "base": [],
+  "calls": [],
+  "postCalls": [],
+  "finalDelta": {
+    "byteChanges": [],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "target.result",
+        "typeId": "type.int4",
+        "value": {
+          "kind": "bytes",
+          "hex": "00000000"
+        }
+      }
+    ],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return",
+  "schemaPath": "schemas/native_report_sparse_mode.schema.json"
+}

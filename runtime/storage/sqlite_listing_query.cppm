@@ -107,6 +107,14 @@ struct ListingCandidateScopeRank final {
     std::uint64_t prefix_rows{};
 };
 
+/// One visible Listing address scope selected for a sequential scan without requiring rank backfill completion.
+struct ListingStreamScope final {
+    /// Address-space identity ordered before the numeric scope key.
+    std::string address_space;
+    /// Aligned inclusive scope start.
+    std::uint64_t scope_start{};
+};
+
 /// Address-space and aligned key used to batch-resolve compact Listing rank prefixes.
 struct ListingScopeAddress final {
     std::string address_space;
@@ -140,6 +148,55 @@ public:
         : connection_(std::move(connection)), object_store_(std::move(object_store)), project_(std::move(project)),
           revision_(revision),
           cache_budget_(cache_budget ? std::move(cache_budget) : shared_runtime_cache_budget()) {}
+
+    /// Resolves a bounded set of bookmark identities through the composite project/ID primary-key index.
+    /// @param bookmark_ids Candidate stable IDs whose current existence is being checked.
+    /// @return Only IDs present in this pinned SQLite snapshot.
+    [[nodiscard]] core::Result<std::vector<std::string>>
+    existing_bookmark_ids(std::span<const std::string> bookmark_ids) const {
+        constexpr std::size_t maximum_ids =
+            contracts::maximum_project_model_bookmark_identity_lookup_count;
+        if (bookmark_ids.size() > maximum_ids)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Listing bookmark identity batch must not exceed 512 IDs"));
+        if (bookmark_ids.empty())
+            return std::vector<std::string>{};
+        std::set<std::string> unique_ids;
+        std::vector<std::string> values;
+        values.reserve(bookmark_ids.size() + 1U);
+        values.push_back(project_.value());
+        for (const auto& id : bookmark_ids) {
+            if (id.empty() || id.size() > 4096U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Listing bookmark identity is empty or exceeds the supported length"));
+            if (unique_ids.insert(id).second)
+                values.push_back(id);
+        }
+        if (unique_ids.empty())
+            return std::vector<std::string>{};
+        std::string query = "SELECT bookmark_id FROM listing_bookmarks WHERE project_id=? AND bookmark_id IN (";
+        for (std::size_t index{}; index < unique_ids.size(); ++index) {
+            if (index != 0U)
+                query += ',';
+            query += '?';
+        }
+        query += ");";
+        const auto rows = connection_->query_text_rows(query, values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        std::vector<std::string> existing;
+        existing.reserve(std::min(rows->size(), unique_ids.size()));
+        for (const auto& row : *rows) {
+            if (row.size() != 1U || !unique_ids.contains(row.front()))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "SQLite bookmark identity lookup returned an invalid row"));
+            existing.push_back(row.front());
+        }
+        return existing;
+    }
 
     /// Returns the exact Listing document length from the maintained totals row.
     /// @param expand_unknown_bytes Select expanded per-byte rows or compact unknown runs.
@@ -902,6 +959,8 @@ public:
     /// @param cancellation Cooperative stop request checked before scopes and individual instructions are processed.
     /// @return Success after every active instruction is visited, or the first storage, validation, callback, or
     /// cancellation diagnostic. No scope group survives the call through this scan path.
+    /// @remarks Iterates the persistent active-scope address index directly and remains available while the positional
+    ///          Listing rank index is being backfilled; page/rank queries still require that index to be ready.
     [[nodiscard]] core::Result<void> for_each_instruction(
         const std::function<core::Result<void>(contracts::ListingQueryRecord&&)>& visitor,
         std::stop_token cancellation = {}) const {
@@ -911,24 +970,8 @@ public:
                                                      "A full Listing scan requires an instruction visitor"));
         if (cancellation.stop_requested())
             return std::unexpected(sqlite_listing_query_detail::cancelled_error());
-        if (const auto ready = require_rank_index_ready(); !ready)
-            return std::unexpected(ready.error());
-        const auto total_rows = connection_->query_text_rows(
-            "SELECT CAST(candidate_rows AS TEXT) FROM listing_rank_totals WHERE project_id=?;",
-            std::array<std::string, 1>{project_.value()});
-        if (!total_rows || total_rows->size() != 1U || total_rows->front().size() != 1U)
-            return std::unexpected(total_rows ? core::Error::make(
-                core::DiagnosticCode::projection_failure, "SQLite candidate rank total has an invalid result shape")
-                                              : total_rows.error());
-        const auto parsed_total = sqlite_listing_query_detail::parse_unsigned(total_rows->front().front(),
-                                                                                "candidate total");
-        if (!parsed_total || *parsed_total > std::numeric_limits<std::size_t>::max())
-            return std::unexpected(parsed_total ? core::Error::make(
-                core::DiagnosticCode::resource_unavailable, "Listing candidate total exceeds the addressable index")
-                                                : parsed_total.error());
-        const auto expected_total = static_cast<std::size_t>(*parsed_total);
         std::size_t visited_count{};
-        auto scope = next_candidate_scope(std::nullopt, 0U, contracts::ListingQueryDirection::forward, true);
+        auto scope = next_stream_scope(std::nullopt, 0U);
         if (!scope)
             return std::unexpected(scope.error());
         while (*scope) {
@@ -939,17 +982,13 @@ public:
                 return std::unexpected(manifest.error());
             if (manifest->empty())
                 return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "Candidate rank references a scope with no active publications"));
+                    core::DiagnosticCode::event_corrupt, "Active Listing scope has no visible publications"));
             // A complete snapshot needs one active group at a time; page-by-page scans otherwise reload a dense group
             // for every 512 rows because sequential reads intentionally bypass the interactive LRU.
             auto group = load_group(*manifest, 0U, manifest->size() - 1U, cancellation,
                                     contracts::QueryAccessPattern::sequential_scan);
             if (!group)
                 return std::unexpected(group.error());
-            if ((*group)->records.size() != (*scope)->candidate_rows)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "Listing chunk counts disagree with the active manifest"));
-
             for (const auto& record : (*group)->records) {
                 if (cancellation.stop_requested())
                     return std::unexpected(sqlite_listing_query_detail::cancelled_error());
@@ -964,14 +1003,10 @@ public:
                                                              "Listing candidate count exceeds the supported index"));
                 ++visited_count;
             }
-            scope = next_candidate_scope((*scope)->address_space, (*scope)->scope_start,
-                                         contracts::ListingQueryDirection::forward, false);
+            scope = next_stream_scope((*scope)->address_space, (*scope)->scope_start);
             if (!scope)
                 return std::unexpected(scope.error());
         }
-        if (visited_count != expected_total)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "Listing full scan did not visit its advertised candidate count"));
         return {};
     }
 
@@ -1430,6 +1465,39 @@ private:
             return std::unexpected(!start ? start.error() : count.error());
         return std::optional<ListingCandidateScopeRank>{
             ListingCandidateScopeRank{rows->front()[0], *start, *count, 0U}};
+    }
+
+    /// Selects the next active Listing scope by its persistent address index, independent of positional rank state.
+    /// @param after_space Last visited address space, or no value to start at the first visible scope.
+    /// @param after_scope Last visited scope start; ignored when `after_space` is empty.
+    /// @return The next visible scope in stable address order, or no value after the final scope.
+    [[nodiscard]] core::Result<std::optional<ListingStreamScope>>
+    next_stream_scope(std::optional<std::string_view> after_space, std::uint64_t after_scope) const {
+        std::vector<std::string> values{project_.value()};
+        std::string sql{
+            "SELECT a.space,a.scope_start FROM listing_active_publications AS a INDEXED BY listing_active_scope "
+            "JOIN listing_scopes AS s ON s.project_id=a.project_id AND s.space=a.space AND "
+            "s.module_id=a.module_id AND s.producer_id=a.producer_id AND s.scope_start=a.scope_start "
+            "WHERE a.project_id=? AND s.visible=1"};
+        if (after_space) {
+            sql += " AND (a.space COLLATE BINARY>? OR (a.space=? AND a.scope_start_key>?))";
+            values.emplace_back(*after_space);
+            values.emplace_back(*after_space);
+            values.push_back(sqlite_listing_query_detail::address_sort_key(after_scope));
+        }
+        sql += " ORDER BY a.space COLLATE BINARY,a.scope_start_key COLLATE BINARY LIMIT 1;";
+        const auto rows = connection_->query_text_rows(sql, values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<ListingStreamScope>{};
+        if (rows->size() != 1U || rows->front().size() != 2U || rows->front()[0].empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "SQLite Listing stream scope has an invalid result shape"));
+        const auto start = sqlite_listing_query_detail::parse_unsigned(rows->front()[1], "stream scope start");
+        if (!start)
+            return std::unexpected(start.error());
+        return std::optional<ListingStreamScope>{ListingStreamScope{rows->front()[0], *start}};
     }
 
     /// Address-space and scope key shared by base chunks and their sparse instruction overlays.

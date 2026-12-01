@@ -1,0 +1,278 @@
+{
+  "format": "recode.snapshot_recording_schema",
+  "version": 1,
+  "target": {
+    "key": "FUN_140001720",
+    "identity": {
+      "module": "test_analyzers_integration.exe",
+      "relativeAddress": 5920
+    },
+    "enterSchemaId": "target.enter",
+    "leaveSchemaId": "target.leave"
+  },
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows-x64",
+    "stackPointerRegister": "rsp"
+  },
+  "limits": {
+    "defaultArrayElements": 20,
+    "maximumMemoryBytes": 1048576,
+    "maximumObjects": 256,
+    "maximumCalls": 4096,
+    "maximumPathSteps": 64
+  },
+  "schemas": [
+    {
+      "id": "callee.5840.enter",
+      "fingerprint": "high-pcode-callee-enter-v1",
+      "phase": "before_call",
+      "objects": [],
+      "bindings": [
+        {
+          "id": "callee.5840.arg.0",
+          "role": "argument",
+          "typeId": "type.uint4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rcx",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 0
+        },
+        {
+          "id": "callee.5840.arg.1",
+          "role": "argument",
+          "typeId": "type.uint4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rdx",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 1
+        }
+      ],
+      "cells": []
+    },
+    {
+      "id": "callee.5840.leave",
+      "fingerprint": "high-pcode-callee-leave-v1",
+      "phase": "after_call",
+      "objects": [],
+      "bindings": [
+        {
+          "id": "callee.5840.result",
+          "role": "result",
+          "typeId": "type.uint4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rax",
+            "registerByteOffset": 0
+          }
+        }
+      ],
+      "cells": []
+    },
+    {
+      "id": "target.enter",
+      "fingerprint": "high-pcode-enter-v1",
+      "phase": "target_enter",
+      "objects": [
+        {
+          "id": "target.memory.0",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 88832
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 160
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
+      "bindings": [
+        {
+          "id": "target.arg.0",
+          "role": "argument",
+          "typeId": "type.uint4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rcx",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 0
+        }
+      ],
+      "cells": [
+        {
+          "id": "target.memory.0.cell.0",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        }
+      ]
+    },
+    {
+      "id": "target.leave",
+      "fingerprint": "high-pcode-leave-v1",
+      "phase": "target_leave",
+      "objects": [
+        {
+          "id": "target.memory.0",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "target.enter",
+              "objectId": "target.memory.0"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 160
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
+      "bindings": [
+        {
+          "id": "target.result",
+          "role": "result",
+          "typeId": "type.uint4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rax",
+            "registerByteOffset": 0
+          }
+        }
+      ],
+      "cells": [
+        {
+          "id": "target.memory.0.cell.0",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        }
+      ]
+    }
+  ],
+  "callSites": [
+    {
+      "id": "call.68",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 5988
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 5993
+      },
+      "calleeKey": "callee.5840",
+      "mode": "mock"
+    },
+    {
+      "id": "call.117",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 6037
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 6042
+      },
+      "calleeKey": "callee.5840",
+      "mode": "mock"
+    },
+    {
+      "id": "call.137",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 6057
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 6059
+      },
+      "calleeKey": "",
+      "mode": "passthrough"
+    },
+    {
+      "id": "call.176",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 6096
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 6101
+      },
+      "calleeKey": "callee.5840",
+      "mode": "mock"
+    },
+    {
+      "id": "call.190",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 6110
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 6115
+      },
+      "calleeKey": "callee.5840",
+      "mode": "mock"
+    }
+  ],
+  "callees": [
+    {
+      "key": "callee.5840",
+      "identity": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 5840
+      },
+      "enterSchemaId": "callee.5840.enter",
+      "leaveSchemaId": "callee.5840.leave"
+    }
+  ],
+  "returnSites": [
+    {
+      "module": "test_analyzers_integration.exe",
+      "relativeAddress": 6187
+    }
+  ]
+}

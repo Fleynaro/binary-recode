@@ -26,7 +26,7 @@
   },
   "schemas": [
     {
-      "id": "callee.49160.enter",
+      "id": "callee.57352.enter",
       "fingerprint": "high-pcode-callee-enter-v1",
       "phase": "before_call",
       "objects": [],
@@ -34,13 +34,13 @@
       "cells": []
     },
     {
-      "id": "callee.49160.leave",
+      "id": "callee.57352.leave",
       "fingerprint": "high-pcode-callee-leave-v1",
       "phase": "after_call",
       "objects": [],
       "bindings": [
         {
-          "id": "callee.49160.result",
+          "id": "callee.57352.result",
           "role": "result",
           "typeId": "undefined4",
           "width": 4,
@@ -65,7 +65,7 @@
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 49160
+              "relativeAddress": 57352
             },
             "steps": []
           },
@@ -175,19 +175,19 @@
         "module": "test_analyzers_integration.exe",
         "relativeAddress": 5310
       },
-      "calleeKey": "callee.49160",
+      "calleeKey": "callee.57352",
       "mode": "mock"
     }
   ],
   "callees": [
     {
-      "key": "callee.49160",
+      "key": "callee.57352",
       "identity": {
         "module": "KERNEL32.dll",
         "symbol": "KERNEL32.dll!GetTickCount"
       },
-      "enterSchemaId": "callee.49160.enter",
-      "leaveSchemaId": "callee.49160.leave"
+      "enterSchemaId": "callee.57352.enter",
+      "leaveSchemaId": "callee.57352.leave"
     }
   ],
   "returnSites": [

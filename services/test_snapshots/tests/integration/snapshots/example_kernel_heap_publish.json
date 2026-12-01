@@ -3,7 +3,7 @@
   "version": 1,
   "targetKey": "FUN_140001500",
   "schemaId": "target.enter",
-  "schemaFingerprint": "d143f43740ac98ff",
+  "schemaFingerprint": "e90b44fc2fd9e057",
   "abi": {
     "architecture": "x86:LE:64:default",
     "pointerBytes": 8,
@@ -127,18 +127,18 @@
     },
     {
       "cellId": "target.memory.0.cell.0",
-      "hex": "306cc33efd7f0000"
+      "hex": "0000000000000000"
     },
     {
       "cellId": "target.memory.1.cell.0",
-      "hex": "0000000000000000"
+      "hex": "407c3305fa7f0000"
     }
   ],
   "calls": [
     {
       "ordinal": 0,
       "siteKey": "call.12",
-      "calleeKey": "callee.49176",
+      "calleeKey": "callee.57368",
       "callerDelta": {
         "byteChanges": [],
         "referenceChanges": []
@@ -146,7 +146,7 @@
       "calleeEnter": {
         "bindings": [
           {
-            "id": "callee.49176.arg.0",
+            "id": "callee.57368.arg.0",
             "typeId": "undefined4",
             "value": {
               "kind": "bytes",
@@ -154,7 +154,7 @@
             }
           },
           {
-            "id": "callee.49176.arg.1",
+            "id": "callee.57368.arg.1",
             "typeId": "undefined8",
             "value": {
               "kind": "bytes",
@@ -168,7 +168,7 @@
       "calleeLeave": {
         "bindings": [
           {
-            "id": "callee.49176.result",
+            "id": "callee.57368.result",
             "typeId": "undefined8",
             "value": {
               "kind": "object_reference",
@@ -224,9 +224,9 @@
         "hex": "89070000"
       },
       {
-        "cellId": "target.memory.1.cell.0",
+        "cellId": "target.memory.0.cell.0",
         "offset": 0,
-        "hex": "30544e85db010000"
+        "hex": "403ba4de6d020000"
       }
     ],
     "referenceChanges": []
@@ -245,11 +245,11 @@
     "values": [
       {
         "cellId": "target.memory.0.cell.0",
-        "hex": "306cc33efd7f0000"
+        "hex": "403ba4de6d020000"
       },
       {
         "cellId": "target.memory.1.cell.0",
-        "hex": "30544e85db010000"
+        "hex": "407c3305fa7f0000"
       }
     ],
     "writeCells": [
@@ -258,5 +258,5 @@
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-29455d1e37b46fc5.schema.json"
+  "schemaPath": "schemas/example_kernel_heap_publish.schema.json"
 }

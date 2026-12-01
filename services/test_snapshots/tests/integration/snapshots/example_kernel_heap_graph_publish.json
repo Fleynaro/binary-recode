@@ -3,7 +3,7 @@
   "version": 1,
   "targetKey": "FUN_140001550",
   "schemaId": "target.enter",
-  "schemaFingerprint": "211df75c14a92d01",
+  "schemaFingerprint": "fb20082aa7d6ee51",
   "abi": {
     "architecture": "x86:LE:64:default",
     "pointerBytes": 8,
@@ -170,18 +170,18 @@
     },
     {
       "cellId": "target.memory.0.cell.0",
-      "hex": "306cc33efd7f0000"
+      "hex": "0000000000000000"
     },
     {
       "cellId": "target.memory.1.cell.0",
-      "hex": "0000000000000000"
+      "hex": "407c3305fa7f0000"
     }
   ],
   "calls": [
     {
       "ordinal": 0,
       "siteKey": "call.14",
-      "calleeKey": "callee.49176",
+      "calleeKey": "callee.57368",
       "callerDelta": {
         "byteChanges": [],
         "referenceChanges": []
@@ -189,7 +189,7 @@
       "calleeEnter": {
         "bindings": [
           {
-            "id": "callee.49176.arg.0",
+            "id": "callee.57368.arg.0",
             "typeId": "undefined4",
             "value": {
               "kind": "bytes",
@@ -197,7 +197,7 @@
             }
           },
           {
-            "id": "callee.49176.arg.1",
+            "id": "callee.57368.arg.1",
             "typeId": "undefined8",
             "value": {
               "kind": "bytes",
@@ -211,7 +211,7 @@
       "calleeLeave": {
         "bindings": [
           {
-            "id": "callee.49176.result",
+            "id": "callee.57368.result",
             "typeId": "undefined8",
             "value": {
               "kind": "object_reference",
@@ -231,7 +231,7 @@
     {
       "ordinal": 1,
       "siteKey": "call.31",
-      "calleeKey": "callee.49176",
+      "calleeKey": "callee.57368",
       "callerDelta": {
         "byteChanges": [],
         "referenceChanges": []
@@ -239,7 +239,7 @@
       "calleeEnter": {
         "bindings": [
           {
-            "id": "callee.49176.arg.0",
+            "id": "callee.57368.arg.0",
             "typeId": "undefined4",
             "value": {
               "kind": "bytes",
@@ -247,7 +247,7 @@
             }
           },
           {
-            "id": "callee.49176.arg.1",
+            "id": "callee.57368.arg.1",
             "typeId": "undefined8",
             "value": {
               "kind": "bytes",
@@ -261,7 +261,7 @@
       "calleeLeave": {
         "bindings": [
           {
-            "id": "callee.49176.result",
+            "id": "callee.57368.result",
             "typeId": "undefined8",
             "value": {
               "kind": "object_reference",
@@ -337,7 +337,7 @@
       {
         "cellId": "target.call.14.memory.0.cell.1.instance.0",
         "offset": 0,
-        "hex": "10654e85db010000"
+        "hex": "5042a4de6d020000"
       },
       {
         "cellId": "target.call.14.memory.0.cell.2.instance.0",
@@ -350,9 +350,9 @@
         "hex": "46020000"
       },
       {
-        "cellId": "target.memory.1.cell.0",
+        "cellId": "target.memory.0.cell.0",
         "offset": 0,
-        "hex": "f0674e85db010000"
+        "hex": "1043a4de6d020000"
       }
     ],
     "referenceChanges": []
@@ -371,11 +371,11 @@
     "values": [
       {
         "cellId": "target.memory.0.cell.0",
-        "hex": "306cc33efd7f0000"
+        "hex": "1043a4de6d020000"
       },
       {
         "cellId": "target.memory.1.cell.0",
-        "hex": "f0674e85db010000"
+        "hex": "407c3305fa7f0000"
       }
     ],
     "writeCells": [
@@ -384,5 +384,5 @@
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-d4721ec82c4be60c.schema.json"
+  "schemaPath": "schemas/example_kernel_heap_graph_publish.schema.json"
 }

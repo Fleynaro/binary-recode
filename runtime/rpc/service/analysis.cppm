@@ -149,6 +149,18 @@ public:
         }
     }
 
+    /// Validates a queued run request and returns its immutable effective option snapshot.
+    [[nodiscard]] static legacy::AnalysisOptions validate_and_select_options(const JsonValue& params) {
+        return selected_analysis_options(params);
+    }
+
+    /// Builds a standard progress notification for a durable task callback.
+    [[nodiscard]] static JsonValue task_progress_notification(const legacy::AnalysisProgressSnapshot& progress,
+                                                              std::string operation_id, std::int64_t sequence,
+                                                              std::int64_t elapsed_microseconds) {
+        return make_progress_notification(progress, std::move(operation_id), sequence, elapsed_microseconds);
+    }
+
 private:
     /// Maps the native analyzer lifecycle phase to its versioned JSON notification value.
     /// @param phase Native phase from the project and analyzer lifecycle.
@@ -158,6 +170,7 @@ private:
             case legacy::AnalysisProgressPhase::preparing: return "preparing";
             case legacy::AnalysisProgressPhase::running: return "running";
             case legacy::AnalysisProgressPhase::finalizing: return "finalizing";
+            case legacy::AnalysisProgressPhase::completed: return "completed";
             case legacy::AnalysisProgressPhase::failed: return "failed";
         }
         return "finalizing";
@@ -512,6 +525,12 @@ private:
             analyzer_definition("subroutine-references", "Subroutine References",
                                 "Follows control-flow calls and creates discovered function bodies.",
                                 "Seeds reachable callees during automatic analysis.", true),
+            analyzer_definition("undefined-function-coverage", "Undefined Function Coverage",
+                                "Creates low-confidence entries for indirect targets and decoded executable code without an owner.",
+                                "Runs late; residual entries guarantee ownership only for already-decoded instructions.", true,
+                                {analyzer_setting("requireEntryReference", "Require a reference at the entry",
+                                                  "Create an inferred undefined function only when a reference targets the entry selected by its block model.",
+                                                  "checkbox", true)}),
             analyzer_definition("variadic-function-signature-override", "Variadic Function Signature Override",
                                 "Infers variadic call signatures from format strings.",
                                 "Applies overrides only when a supported format string is validated.", false),
@@ -556,10 +575,13 @@ private:
         options.external_entry_references = false;
         options.function_id = false;
         options.function_start_search = false;
+        options.function_start_pre_search = false;
         options.function_start_after_code = false;
         options.function_start_after_data = false;
+        options.undefined_function_coverage = false;
         options.known_non_returning_functions = false;
         options.discovered_non_returning_functions = false;
+        options.pdb_universal = false;
         options.reference = false;
         options.scalar_operand_references = false;
         options.shared_return_calls = false;
@@ -766,7 +788,10 @@ private:
                 options.create_stack_parameters = boolean("createParameters", false);
             } else if (id == "subroutine-references")
                 options.subroutine_references = true;
-            else if (id == "variadic-function-signature-override")
+            else if (id == "undefined-function-coverage") {
+                options.undefined_function_coverage = true;
+                options.undefined_function_require_entry_reference = boolean("requireEntryReference", true);
+            } else if (id == "variadic-function-signature-override")
                 options.variadic_function_signature_override = true;
             else if (id == "windows-pe-x86-propagate-external-parameters")
                 options.windows_pe_x86_propagate_external_parameters = true;

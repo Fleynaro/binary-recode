@@ -767,6 +767,66 @@ TEST(PeLoaderFixture, ReadsMappedMemory) {
     EXPECT_FALSE(invalid.has_value());
 }
 
+/// Verifies mapped reads are served by an injected project source after the parser buffer is released.
+TEST(PeLoaderFixture, ReadsMappedMemoryFromExternalProvider) {
+    auto image = load_fixture();
+    std::size_t provider_reads{};
+    image.set_memory_read_handler(
+        [&](pe::Va address, std::uint64_t size) -> std::expected<std::vector<pe::Byte>, pe::MemoryError> {
+            ++provider_reads;
+            if (address != 0x140001000ULL || size == 0U)
+                return std::unexpected(pe::MemoryError{pe::MemoryErrorCode::unmapped, address, size,
+                                                       "Unexpected test memory read"});
+            return std::vector<pe::Byte>(static_cast<std::size_t>(size), pe::Byte{0xa5});
+        },
+        true);
+
+    const auto window = image.read_memory_window(0x140001000ULL, 8U, true);
+    ASSERT_TRUE(window.has_value());
+    ASSERT_EQ(window->size(), 8U);
+    EXPECT_EQ((*window)[0], 0xa5);
+    const auto bytes = image.read_memory(0x140001000ULL, 4U);
+    ASSERT_TRUE(bytes.has_value());
+    EXPECT_EQ((*bytes)[3], 0xa5);
+    EXPECT_EQ(provider_reads, 2U);
+    EXPECT_EQ(image.file_bytes()[0], 0x4d);
+}
+
+/// Verifies a project memory catalog can authorize mapped reads outside the PE's SizeOfImage.
+TEST(PeLoaderFixture, UsesProjectMemoryRegionCatalogForMappedReads) {
+    auto image = load_fixture();
+    image.set_memory_read_handler(
+        [](pe::Va, std::uint64_t size) -> std::expected<std::vector<pe::Byte>, pe::MemoryError> {
+            return std::vector<pe::Byte>(static_cast<std::size_t>(size), pe::Byte{0x5a});
+        },
+        true);
+    const pe::Va project_region_start{0x180000000ULL};
+    const auto catalog_status = image.set_memory_region_catalog(std::vector<pe::MemoryRegion>{pe::MemoryRegion{
+        .name = "project-exec",
+        .start = project_region_start,
+        .size = 4U,
+        .readable = true,
+        .writable = false,
+        .executable = true,
+        .initialized = true,
+        .headers = false,
+        .section_index = std::nullopt,
+    }});
+    ASSERT_TRUE(catalog_status.has_value());
+
+    EXPECT_TRUE(image.is_mapped(project_region_start));
+    EXPECT_TRUE(image.is_executable(project_region_start, 4U));
+    EXPECT_FALSE(image.is_executable(project_region_start + 4U));
+    const auto window = image.read_memory_window(project_region_start, 8U, true);
+    ASSERT_TRUE(window.has_value());
+    ASSERT_EQ(window->size(), 4U);
+    EXPECT_EQ((*window)[0], 0x5a);
+    const auto bytes = image.read_memory(project_region_start, 4U);
+    ASSERT_TRUE(bytes.has_value());
+    EXPECT_EQ((*bytes)[3], 0x5a);
+    EXPECT_FALSE(image.read_memory(project_region_start, 5U).has_value());
+}
+
 /// Verifies the loaded-region names, sizes, and section permissions used by a future Sleigh memory view.
 TEST(PeLoaderFixture, MatchesLoadedMemoryRegions) {
     const auto image = load_fixture();

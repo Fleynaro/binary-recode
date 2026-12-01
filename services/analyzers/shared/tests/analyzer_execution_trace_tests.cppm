@@ -759,10 +759,14 @@ TEST(AnalyzerExecutionTraceTest, CountsUniquePointAndRangeAddressesWithoutExpand
     input.addresses = {0x1000U, 0x1005U, 0x2000U, 0x1005U};
     input.memory_ranges = {{0x1000U, 0x1009U}};
     input.external_memory_ranges = {{0x0U, 0xFFU}};
+    AnalysisEvent overlapping_input;
+    overlapping_input.kind = EventKind::memory_added;
+    overlapping_input.addresses = {0x1005U};
+    overlapping_input.memory_ranges = {{0x1005U, 0x1010U}};
     const std::array<EventKind, 1> triggers{EventKind::memory_added};
     const std::array<std::string_view, 1> callbacks{"analyze"};
     const std::array<AnalyzerTraceArtifactCount, 0> artifacts{};
-    const std::array<AnalysisEvent, 1> events{std::move(input)};
+    const std::array<AnalysisEvent, 2> events{std::move(input), std::move(overlapping_input)};
     const auto invocation_id = trace.begin_invocation("Address Count Probe", 101, triggers, callbacks, events,
                                                       artifacts, false);
     ASSERT_NE(invocation_id, 0U);
@@ -770,7 +774,54 @@ TEST(AnalyzerExecutionTraceTest, CountsUniquePointAndRangeAddressesWithoutExpand
 
     const auto rows = read_lines(trace.run_directory() / "analyzer-invocations.jsonl");
     ASSERT_EQ(rows.size(), 2U);
-    EXPECT_NE(rows.front().find("\"input_address_count\":267"), std::string::npos);
+    EXPECT_NE(rows.front().find("\"input_address_count\":274"), std::string::npos);
+}
+
+/// Splits high-cardinality callback inputs into bounded JSONL rows while preserving every exact range.
+TEST(AnalyzerExecutionTraceTest, BatchesLargeInvocationInputsIntoCompleteJsonlRows) {
+    const auto token = std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    const auto trace_root = std::filesystem::temp_directory_path() /
+                            std::format("recode-analyzer-jsonl-input-batch-test-{}", token);
+    [[maybe_unused]] const ScopedDirectoryCleanup trace_cleanup{trace_root};
+    AnalyzerJsonlTrace trace{trace_root};
+
+    constexpr std::size_t input_range_count{126032U};
+    AnalysisEvent input;
+    input.kind = EventKind::memory_added;
+    input.addresses.reserve(input_range_count);
+    for (std::size_t index{}; index < input_range_count; ++index)
+        input.addresses.push_back(0x1000U + static_cast<Address>(index * 4U));
+    const std::array<EventKind, 1> triggers{EventKind::memory_added};
+    const std::array<std::string_view, 1> callbacks{"analyze"};
+    const std::array<AnalyzerTraceArtifactCount, 0> artifacts{};
+    const std::array<AnalysisEvent, 1> events{std::move(input)};
+    const auto invocation_id = trace.begin_invocation("Large Input Probe", 101, triggers, callbacks, events,
+                                                      artifacts, false);
+    ASSERT_NE(invocation_id, 0U);
+    trace.finish_invocation({}, artifacts, 0U, "completed");
+
+    const auto rows = read_lines(trace.run_directory() / "analyzer-invocations.jsonl");
+    const std::size_t expected_batch_count = input_range_count / 256U +
+                                             (input_range_count % 256U != 0U ? 1U : 0U);
+    ASSERT_EQ(rows.size(), expected_batch_count + 2U);
+    const auto started = nlohmann::json::parse(rows.front());
+    EXPECT_EQ(started.value("input_address_count", 0U), input_range_count);
+    EXPECT_TRUE(started.at("input_events").empty());
+    EXPECT_EQ(started.value("input_range_batch_count", 0U), expected_batch_count);
+
+    std::size_t preserved_ranges{};
+    for (std::size_t index = 1U; index + 1U < rows.size(); ++index) {
+        EXPECT_LT(rows[index].size(), 32U * 1024U);
+        const auto batch = nlohmann::json::parse(rows[index]);
+        ASSERT_EQ(batch.value("record_type", std::string{}), "analyzer_invocation_input_range_batch");
+        ASSERT_EQ(batch.value("event_index", std::size_t{}), 0U);
+        preserved_ranges += batch.at("memory_ranges").size();
+    }
+    EXPECT_EQ(preserved_ranges, input_range_count);
+    EXPECT_EQ(nlohmann::json::parse(rows.back()).value("record_type", std::string{}),
+              "analyzer_invocation_finished");
 }
 
 /// A flow-override callback is scheduled as code-defined work in Ghidra, but its AddressSet is the changed point only.

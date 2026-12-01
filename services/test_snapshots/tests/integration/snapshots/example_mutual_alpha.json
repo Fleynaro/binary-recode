@@ -94,5 +94,5 @@
     "writeCells": []
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-0c617795e46c3699.schema.json"
+  "schemaPath": "schemas/example_mutual_alpha.schema.json"
 }

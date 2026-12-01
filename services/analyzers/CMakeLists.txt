@@ -49,6 +49,7 @@ set(ANALYZER_NAMES
     shared_return_calls
     stack
     subroutine_references
+    undefined_function
     variadic_function_signature_override
     windows_pe_x86_propagate_external_parameters
     windows_resource_reference

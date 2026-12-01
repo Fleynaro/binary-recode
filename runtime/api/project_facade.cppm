@@ -121,6 +121,24 @@ public:
         return session_->analyze(std::move(options), std::move(progress_handler));
     }
 
+    /// Installs the RPC-owned request and progress callbacks used by recovered durable analyzer tasks.
+    void set_analysis_task_callbacks(project::AnalysisTaskOptionsDecoder options_decoder,
+                                     project::AnalysisTaskProgressPublisher progress_publisher,
+                                     project::AnalysisTaskCompletionHandler completion_handler) {
+        session_->set_analysis_task_callbacks(std::move(options_decoder), std::move(progress_publisher),
+                                              std::move(completion_handler));
+    }
+
+    /// Enqueues one user-requested analyzer profile on the per-project serial analysis lane.
+    [[nodiscard]] core::Result<task_queue::TaskRecord> enqueue_analysis_run(std::string request_json) {
+        return session_->enqueue_analysis_run(std::move(request_json));
+    }
+
+    /// Enables recovered analyzer tasks after RPC callbacks are installed.
+    [[nodiscard]] core::Result<void> enable_analysis_processing() const {
+        return session_->enable_analysis_processing();
+    }
+
     /// Returns a current lifecycle snapshot.
     [[nodiscard]] project::ProjectState state() const {
         return session_->state();
@@ -782,8 +800,10 @@ public:
                       std::optional<std::string_view> status = std::nullopt,
                       std::optional<std::string_view> function_identity = std::nullopt,
                       std::optional<std::string_view> search_text = std::nullopt,
-                      std::optional<std::string_view> task_kind = std::nullopt) const {
-        return session_->runtime_task_page(after_task_id, limit, status, function_identity, search_text, task_kind);
+                      std::optional<std::string_view> task_kind = std::nullopt,
+                      std::string_view queue_name = "decompilation") const {
+        return session_->runtime_task_page(after_task_id, limit, status, function_identity, search_text, task_kind,
+                                           queue_name);
     }
 
     /// Reads a revision-matching durable decompilation artifact for one function identity.

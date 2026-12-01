@@ -44,7 +44,8 @@ class AnalysisStartResult(WireModel):
     """Typed DTO for the `analysis_start_result` wire shape."""
     analysis_id: str = Field(alias='analysisId', description='Wire value `analysisId`.')
     events: list[AnalysisStartResultEventsItem] = Field(alias='events', description='Wire value `events`.')
-    status: str = Field(alias='status', description='Wire value `status`.')
+    status: Literal['queued', 'running'] = Field(alias='status', description='Wire value `status`.')
+    task_id: int = Field(alias='taskId', description='Wire value `taskId`.')
 
 class AnalysisStartResultEventsItem(WireModel):
     """Typed DTO for the `analysis_start_result_events_item` wire shape."""
@@ -1219,7 +1220,6 @@ class ListingRangeResultEntriesItemVariant1Function(WireModel):
     """Typed DTO for the `listing_range_result_entries_item_variant_1_function` wire shape."""
     calling_convention: str = Field(alias='callingConvention', description='Wire value `callingConvention`.')
     function_id: str = Field(alias='functionId', description='Wire value `functionId`.')
-    is_import: Literal[False, True] = Field(alias='isImport', description='True when this semantic function header represents an imported external function.')
     locals: list[ListingRangeResultEntriesItemVariant1FunctionLocalsItem] = Field(alias='locals', description='Wire value `locals`.')
     name: str = Field(alias='name', description='Wire value `name`.')
     parameters: list[ListingRangeResultEntriesItemVariant1FunctionParametersItem] = Field(alias='parameters', description='Wire value `parameters`.')
@@ -1228,6 +1228,8 @@ class ListingRangeResultEntriesItemVariant1Function(WireModel):
     xref_count: int | None = Field(default=None, alias='xrefCount', description='Exact count, or a bounded lower bound when xrefCountIsLowerBound is true.')
     xref_count_is_lower_bound: Literal[False, True] | None = Field(default=None, alias='xrefCountIsLowerBound', description='True when the Listing preview intentionally avoids counting a high-fan-in entry address.')
     xrefs: list[ListingRangeResultEntriesItemVariant1FunctionXrefsItem] = Field(alias='xrefs', description='Wire value `xrefs`.')
+    is_import: Literal[False, True] = Field(alias='isImport', description='True when this semantic function header represents an imported external function.')
+    is_undefined: Literal[False, True] = Field(alias='isUndefined', description='True when this function was inferred by the undefined-function coverage analyzer.')
 
 class ListingRangeResultEntriesItemVariant1FunctionLocalsItem(WireModel):
     """Typed DTO for the `listing_range_result_entries_item_variant_1_function_locals_item` wire shape."""
@@ -1360,18 +1362,6 @@ class ListingRangeResultEntriesItemVariant4ChildrenItem(WireModel):
     type_id: str = Field(alias='typeId', description='Canonical data type assigned to the field.')
     type_name: str = Field(alias='typeName', description='Human-readable data type spelling used by the listing.')
     value: str = Field(alias='value', description='Static or last materialized field value.')
-
-class ListingRangeResultEntriesItemVariant4ChildrenItemDataReferenceTarget(WireModel):
-    """Typed DTO for the `listing_range_result_entries_item_variant_4_children_item_data_reference_target` wire shape."""
-    address: str = Field(alias='address', description='Wire value `address`.')
-    kind: Literal['function', 'global', 'reference'] = Field(alias='kind', description='Wire value `kind`.')
-    name: str = Field(alias='name', description='Wire value `name`.')
-
-class ListingRangeResultEntriesItemVariant4DataReferenceTarget(WireModel):
-    """Typed DTO for the `listing_range_result_entries_item_variant_4_data_reference_target` wire shape."""
-    address: str = Field(alias='address', description='Wire value `address`.')
-    kind: Literal['function', 'global', 'reference'] = Field(alias='kind', description='Wire value `kind`.')
-    name: str = Field(alias='name', description='Wire value `name`.')
 
 class ListingRangeResultEntriesItemVariant5(WireModel):
     """Typed DTO for the `listing_range_result_entries_item_variant_5` wire shape."""
@@ -1539,11 +1529,11 @@ class NotificationsNextResultEventsItemVariant4Params(WireModel):
     active_analyzer_id: str | None = Field(default=None, alias='activeAnalyzerId', description='Stable native analyzer identity for the currently executing row, when one is active.')
     analyzers: list[NotificationsNextResultEventsItemVariant4ParamsAnalyzersItem] = Field(alias='analyzers', description='Complete, bounded ledger of registered native analyzers and their latest states.')
     completed_analyzer_count: int = Field(alias='completedAnalyzerCount', description='Number of enabled unique analyzers that completed at least one invocation.')
-    elapsed_microseconds: int = Field(alias='elapsedMicroseconds', description='Total steady-clock time since analysis/start entered the native RPC service, in microseconds.')
+    elapsed_microseconds: int = Field(alias='elapsedMicroseconds', description='Total steady-clock time since the durable analyzer task began, in microseconds.')
     last_completed_analyzer_id: str | None = Field(default=None, alias='lastCompletedAnalyzerId', description='Stable native analyzer identity whose latest invocation just completed successfully.')
     message: str = Field(alias='message', description='Short user-facing description of the current backend work.')
     operation_id: str = Field(alias='operationId', description='Correlates this snapshot with the analysis/start request and extension operation trace.')
-    phase: Literal['completed', 'failed', 'running', 'preparing', 'finalizing'] = Field(alias='phase', description='Coarse backend lifecycle phase; completion is set only after analysis/start succeeds.')
+    phase: Literal['completed', 'failed', 'running', 'preparing', 'finalizing'] = Field(alias='phase', description='Coarse backend lifecycle phase; completion is set only after the durable analysis task commits.')
     sequence: int = Field(alias='sequence', description='Monotonic update number scoped to one analysis request.')
     stage: str = Field(alias='stage', description='Stable machine-readable identifier for the backend substage.')
     total_analyzer_count: int = Field(alias='totalAnalyzerCount', description='Number of unique analyzers enabled by the effective profile.')
@@ -1559,7 +1549,7 @@ class NotificationsNextResultEventsItemVariant4ParamsAnalyzersItem(WireModel):
     input_event_count: int = Field(alias='inputEventCount', description='Number of coalesced event records consumed across every invocation.')
     invocation_count: int = Field(alias='invocationCount', description='Number of event batches dispatched to this analyzer during the current run.')
     name: str = Field(alias='name', description='Human-readable native analyzer name shown in the progress monitor.')
-    state: Literal['completed', 'skipped', 'disabled', 'failed', 'pending', 'running'] = Field(alias='state', description='Latest real scheduler outcome; running work has no determinate fraction unless supplied by a future backend.')
+    state: Literal['completed', 'skipped', 'disabled', 'failed', 'running', 'pending'] = Field(alias='state', description='Latest real scheduler outcome; running work has no determinate fraction unless supplied by a future backend.')
 
 class NotificationsNextResultEventsItemVariant4ParamsAnalyzersItemEntityDelta(WireModel):
     """Typed DTO for the `notifications_next_result_events_item_variant_4_params_analyzers_item_entity_delta` wire shape."""
@@ -1711,11 +1701,11 @@ class SearchDeleteResult(WireModel):
 
 class SearchGlobalParams(WireModel):
     """Typed DTO for the `search_global_params` wire shape."""
-    category_filter: Literal['all', 'functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces', 'export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='categoryFilter', description='Restricts the first page to a selected function/type subtype.')
+    category_filter: Literal['undefined', 'all', 'functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces', 'export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='categoryFilter', description='Restricts the first page to a selected function/type subtype.')
     cursor: SearchGlobalParamsCursor | None = Field(default=None, alias='cursor', description='Keyset cursor copied from the last result returned for this group.')
     filter: Literal['all', 'functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces'] = Field(alias='filter', description='Wire value `filter`.')
     limit: int | None = Field(default=None, alias='limit', description='Rows requested for each group; the backend applies a hard maximum.')
-    page_category: Literal['functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces', 'export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='pageCategory', description='Requests a subsequent page for one visual result group.')
+    page_category: Literal['undefined', 'functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces', 'export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='pageCategory', description='Requests a subsequent page for one visual result group.')
     query: str = Field(alias='query', description='Wire value `query`.')
     request_id: str = Field(alias='requestId', description='Wire value `requestId`.')
     type_picker: Literal[False, True] | None = Field(default=None, alias='typePicker', description="Returns one bounded type-only page for native or inline type pickers. Requires filter='types'.")
@@ -1735,7 +1725,7 @@ class SearchGlobalResult(WireModel):
 
 class SearchGlobalResultResultsItem(WireModel):
     """Typed DTO for the `search_global_result_results_item` wire shape."""
-    category: Literal['export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='category', description='Optional subtype used to filter and group functions or types.')
+    category: Literal['undefined', 'export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='category', description='Optional subtype used to filter and group functions or types.')
     comment: str | None = Field(default=None, alias='comment', description='Wire value `comment`.')
     dependency_entity_id: str | None = Field(default=None, alias='dependencyEntityId', description='Stable reverse-index identity when it differs from the search/navigation identity, such as an address-backed global.')
     detail: str = Field(alias='detail', description='Wire value `detail`.')
@@ -1890,18 +1880,6 @@ class SourceMapParams(WireModel):
     include_high_pcode_source_nodes: Literal[False, True] | None = Field(default=None, alias='includeHighPcodeSourceNodes', description='Includes native C markup to High P-Code links for editor selection navigation.')
     mapping_lines: list[int] | None = Field(default=None, alias='mappingLines', description='Returns instruction, coverage and optional High-Pcode ranges intersecting these zero-based source lines.')
 
-class SourceMapParamsEntryEntityFilterItem(WireModel):
-    """Typed DTO for the `source_map_params_entry_entity_filter_item` wire shape."""
-    entity_id: str = Field(alias='entityId', description='Wire value `entityId`.')
-    entity_type: Literal['function', 'field', 'type', 'namespace', 'global', 'parameter', 'local', 'type-parameter', 'enum-value'] = Field(alias='entityType', description='Wire value `entityType`.')
-
-class SourceMapParamsHighPcodeSelectionRange(WireModel):
-    """Typed DTO for the `source_map_params_high_pcode_selection_range` wire shape."""
-    end_character: int = Field(alias='endCharacter', description='Wire value `endCharacter`.')
-    end_line: int = Field(alias='endLine', description='Wire value `endLine`.')
-    start_character: int = Field(alias='startCharacter', description='Wire value `startCharacter`.')
-    start_line: int = Field(alias='startLine', description='Wire value `startLine`.')
-
 class SourceMapResult(WireModel):
     """Typed DTO for the `source_map_result` wire shape."""
     document_path: str = Field(alias='documentPath', description='Wire value `documentPath`.')
@@ -1934,19 +1912,6 @@ class SourceMapResultEntriesItem(WireModel):
     type_kind: str | None = Field(default=None, alias='typeKind', description='Canonical type category used by type declaration CodeLens actions.')
     value: str | None = Field(default=None, alias='value', description='Current signed decimal enum literal for a mapped editable numeric value token.')
 
-class SourceMapResultFunctionEntryAddressesItem(WireModel):
-    """Typed DTO for the `source_map_result_function_entry_addresses_item` wire shape."""
-    address: str = Field(alias='address', description='Wire value `address`.')
-    function_id: str = Field(alias='functionId', description='Wire value `functionId`.')
-
-class SourceMapResultFunctionMapPage(WireModel):
-    """Typed DTO for the `source_map_result_function_map_page` wire shape."""
-    input_fingerprint: str = Field(alias='inputFingerprint', description='Wire value `inputFingerprint`.')
-    map_kind: Literal['instruction', 'coverage', 'highPcode'] = Field(alias='mapKind', description='Wire value `mapKind`.')
-    next_cursor: str | None = Field(default=None, alias='nextCursor', description='Last returned ordinal; pass it as functionMapAfterOrdinal to continue.')
-    source_task_run_id: str = Field(alias='sourceTaskRunId', description='Wire value `sourceTaskRunId`.')
-    total_entries: str = Field(alias='totalEntries', description='Wire value `totalEntries`.')
-
 class SourceMapResultHighPcodeSourceNodesItem(WireModel):
     """Typed DTO for the `source_map_result_high_pcode_source_nodes_item` wire shape."""
     element: str = Field(alias='element', description='Wire value `element`.')
@@ -1969,13 +1934,6 @@ class SourceMapResultInstructionMappingsItem(WireModel):
     addresses: list[str] = Field(alias='addresses', description='Wire value `addresses`.')
     function_id: str = Field(alias='functionId', description='Wire value `functionId`.')
     range: SourceMapParamsHighPcodeSelectionRange = Field(alias='range', description='Wire value `range`.')
-
-class SourceMapResultMapPage(WireModel):
-    """Typed DTO for the `source_map_result_map_page` wire shape."""
-    content_digest: str = Field(alias='contentDigest', description='Wire value `contentDigest`.')
-    file_generation: str = Field(alias='fileGeneration', description='Wire value `fileGeneration`.')
-    next_cursor: str | None = Field(default=None, alias='nextCursor', description='Last returned ordinal; pass it as entryAfterOrdinal to continue.')
-    project_revision: str = Field(alias='projectRevision', description='Wire value `projectRevision`.')
 
 class SourceRefreshEntityParams(WireModel):
     """Typed DTO for the `source_refresh_entity_params` wire shape."""
@@ -2126,8 +2084,9 @@ class TaskQueueListParams(WireModel):
     function_id_prefix: str | None = Field(default=None, alias='functionIdPrefix', description='Wire value `functionIdPrefix`.')
     limit: int | None = Field(default=None, alias='limit', description='Wire value `limit`.')
     query: str | None = Field(default=None, alias='query', description='Literal substring searched against persisted task names and metadata through SQLite.')
-    status: Literal['cancelled', 'all', 'completed', 'failed', 'pending', 'running', 'retry_wait', 'superseded'] | None = Field(default=None, alias='status', description='Wire value `status`.')
-    task_kind: Literal['decompile_function', 'source_refresh', 'regenerate_source_file'] | None = Field(default=None, alias='taskKind', description='Exact durable task handler kind: function artifacts, source refresh coordination, or one-file regeneration.')
+    queue: Literal['analysis', 'decompilation', 'masm_generation'] | None = Field(default=None, alias='queue', description='Durable task lane; defaults to the project decompilation queue.')
+    status: Literal['cancelled', 'all', 'completed', 'failed', 'running', 'pending', 'retry_wait', 'superseded'] | None = Field(default=None, alias='status', description='Wire value `status`.')
+    task_kind: Literal['analysis_run', 'decompile_function', 'source_refresh', 'regenerate_source_file'] | None = Field(default=None, alias='taskKind', description='Exact durable task handler kind: function artifacts, source refresh coordination, or one-file regeneration.')
 
 class TaskQueueListResult(WireModel):
     """Typed DTO for the `task_queue_list_result` wire shape."""
@@ -2777,6 +2736,50 @@ class WorkspaceLoadResultProject(WireModel):
     project: WorkspaceInitializeParamsProject | None = Field(default=None, alias='project', description='Wire value `project`.')
     state: Literal['closed', 'open'] = Field(alias='state', description='Wire value `state`.')
 
+class ListingRangeResultEntriesItemVariant4ChildrenItemDataReferenceTarget(WireModel):
+    """Typed DTO for the `listing_range_result_entries_item_variant_4_children_item_data_reference_target` wire shape."""
+    address: str = Field(alias='address', description='Wire value `address`.')
+    kind: Literal['function', 'global', 'reference'] = Field(alias='kind', description='Wire value `kind`.')
+    name: str = Field(alias='name', description='Wire value `name`.')
+
+class ListingRangeResultEntriesItemVariant4DataReferenceTarget(WireModel):
+    """Typed DTO for the `listing_range_result_entries_item_variant_4_data_reference_target` wire shape."""
+    address: str = Field(alias='address', description='Wire value `address`.')
+    kind: Literal['function', 'global', 'reference'] = Field(alias='kind', description='Wire value `kind`.')
+    name: str = Field(alias='name', description='Wire value `name`.')
+
+class SourceMapParamsEntryEntityFilterItem(WireModel):
+    """Typed DTO for the `source_map_params_entry_entity_filter_item` wire shape."""
+    entity_id: str = Field(alias='entityId', description='Wire value `entityId`.')
+    entity_type: Literal['function', 'field', 'type', 'namespace', 'global', 'parameter', 'local', 'type-parameter', 'enum-value'] = Field(alias='entityType', description='Wire value `entityType`.')
+
+class SourceMapParamsHighPcodeSelectionRange(WireModel):
+    """Typed DTO for the `source_map_params_high_pcode_selection_range` wire shape."""
+    end_character: int = Field(alias='endCharacter', description='Wire value `endCharacter`.')
+    end_line: int = Field(alias='endLine', description='Wire value `endLine`.')
+    start_character: int = Field(alias='startCharacter', description='Wire value `startCharacter`.')
+    start_line: int = Field(alias='startLine', description='Wire value `startLine`.')
+
+class SourceMapResultFunctionEntryAddressesItem(WireModel):
+    """Typed DTO for the `source_map_result_function_entry_addresses_item` wire shape."""
+    address: str = Field(alias='address', description='Wire value `address`.')
+    function_id: str = Field(alias='functionId', description='Wire value `functionId`.')
+
+class SourceMapResultFunctionMapPage(WireModel):
+    """Typed DTO for the `source_map_result_function_map_page` wire shape."""
+    input_fingerprint: str = Field(alias='inputFingerprint', description='Wire value `inputFingerprint`.')
+    map_kind: Literal['instruction', 'coverage', 'highPcode'] = Field(alias='mapKind', description='Wire value `mapKind`.')
+    next_cursor: str | None = Field(default=None, alias='nextCursor', description='Last returned ordinal; pass it as functionMapAfterOrdinal to continue.')
+    source_task_run_id: str = Field(alias='sourceTaskRunId', description='Wire value `sourceTaskRunId`.')
+    total_entries: str = Field(alias='totalEntries', description='Wire value `totalEntries`.')
+
+class SourceMapResultMapPage(WireModel):
+    """Typed DTO for the `source_map_result_map_page` wire shape."""
+    content_digest: str = Field(alias='contentDigest', description='Wire value `contentDigest`.')
+    file_generation: str = Field(alias='fileGeneration', description='Wire value `fileGeneration`.')
+    next_cursor: str | None = Field(default=None, alias='nextCursor', description='Last returned ordinal; pass it as entryAfterOrdinal to continue.')
+    project_revision: str = Field(alias='projectRevision', description='Wire value `projectRevision`.')
+
 __all__ = [
     'AnalysisCatalogResultItem',
     'AnalysisCatalogResultItemSettingsItem',
@@ -2946,8 +2949,6 @@ __all__ = [
     'ListingRangeResultEntriesItemVariant3',
     'ListingRangeResultEntriesItemVariant4',
     'ListingRangeResultEntriesItemVariant4ChildrenItem',
-    'ListingRangeResultEntriesItemVariant4ChildrenItemDataReferenceTarget',
-    'ListingRangeResultEntriesItemVariant4DataReferenceTarget',
     'ListingRangeResultEntriesItemVariant5',
     'ListingResolvePositionParams',
     'ListingResolvePositionResult',
@@ -3014,16 +3015,11 @@ __all__ = [
     'SourceFileSearchResult',
     'SourceFileSearchResultFilesItem',
     'SourceMapParams',
-    'SourceMapParamsEntryEntityFilterItem',
-    'SourceMapParamsHighPcodeSelectionRange',
     'SourceMapResult',
     'SourceMapResultEntriesItem',
-    'SourceMapResultFunctionEntryAddressesItem',
-    'SourceMapResultFunctionMapPage',
     'SourceMapResultHighPcodeSourceNodesItem',
     'SourceMapResultInstructionCoverageMappingsItem',
     'SourceMapResultInstructionMappingsItem',
-    'SourceMapResultMapPage',
     'SourceRefreshEntityParams',
     'SourceRenameNamespaceParams',
     'SourceRenameSymbolParams',
@@ -3114,4 +3110,11 @@ __all__ = [
     'WorkspaceLoadResultFunctionsItem',
     'WorkspaceLoadResultImage',
     'WorkspaceLoadResultProject',
+    'ListingRangeResultEntriesItemVariant4ChildrenItemDataReferenceTarget',
+    'ListingRangeResultEntriesItemVariant4DataReferenceTarget',
+    'SourceMapParamsEntryEntityFilterItem',
+    'SourceMapParamsHighPcodeSelectionRange',
+    'SourceMapResultFunctionEntryAddressesItem',
+    'SourceMapResultFunctionMapPage',
+    'SourceMapResultMapPage',
 ]

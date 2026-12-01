@@ -121,5 +121,5 @@
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-68362a902629ccdf.schema.json"
+  "schemaPath": "schemas/example_abort_path_two.schema.json"
 }

@@ -926,25 +926,35 @@ TEST(CreateAddressTablesIntegrationTest, RejectsRunSplitByRelocatedInteriorRefer
     ASSERT_TRUE(image.has_value()) << image.error().message;
     auto context = AnalysisContext(std::move(*image), "x86-64.sla");
 
-    constexpr Address load_config_field = 0x140013958ULL;
-    constexpr Address interior_table_cell = 0x14000C1F0ULL;
-    constexpr Address false_table_start = 0x14000C1E8ULL;
-    const bool source_relocated = std::ranges::any_of(context.image().relocations(), [&](const auto& block) {
-        return std::ranges::any_of(block.entries, [](const auto& relocation) {
-            return relocation.type == 10U && relocation.target_va == load_config_field;
-        });
-    });
-    ASSERT_TRUE(source_relocated) << "the load-config table pointer must have a DIR64 relocation";
-    const auto pointer_bytes = context.image().read_memory(load_config_field, 8U);
-    ASSERT_TRUE(pointer_bytes.has_value()) << pointer_bytes.error().message;
-    std::uint64_t pointer_target{};
-    for (std::size_t index = 0; index < pointer_bytes->size(); ++index) {
-        pointer_target |= static_cast<std::uint64_t>((*pointer_bytes)[index]) << (index * 8U);
+    std::vector<Address> executable_pointer_cells;
+    for (const auto& block : context.image().relocations()) {
+        for (const auto& relocation : block.entries) {
+            if (relocation.type != 10U)
+                continue;
+            const auto bytes = context.image().read_memory(relocation.target_va, sizeof(Address));
+            if (!bytes)
+                continue;
+            Address pointer_value{};
+            for (std::size_t index = 0; index < bytes->size(); ++index)
+                pointer_value |= static_cast<Address>((*bytes)[index]) << (index * 8U);
+            if (context.image().is_executable(pointer_value))
+                executable_pointer_cells.push_back(relocation.target_va);
+        }
     }
-    ASSERT_EQ(pointer_target, interior_table_cell);
+    std::ranges::sort(executable_pointer_cells);
+    const auto run_start = std::ranges::adjacent_find(executable_pointer_cells, [](Address left, Address right) {
+        return right == left + sizeof(Address);
+    });
+    ASSERT_NE(run_start, executable_pointer_cells.end()) << "the PE must contain an adjacent relocated code-pointer run";
+    const Address false_table_start = *run_start;
+    const Address interior_table_cell = false_table_start + sizeof(Address);
+    const auto executable = std::ranges::find_if(context.image().memory_regions(), &pe::MemoryRegion::executable);
+    ASSERT_NE(executable, context.image().memory_regions().end());
     EXPECT_FALSE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
-        return reference.source == load_config_field && reference.target == interior_table_cell;
-    })) << "the native PE import has not materialized this loader-owned reference yet";
+        return reference.target == interior_table_cell;
+    })) << "the selected relocated table cell has no preexisting reference";
+    ASSERT_TRUE(context.add_reference(Reference{executable->start, interior_table_cell, ReferenceKind::data,
+                                                std::nullopt, std::nullopt, FlowOverride::none, false}));
 
     context.options().create_address_tables = true;
     context.options().address_table_minimum_entries = 2U;
@@ -999,21 +1009,25 @@ TEST(CreateAddressTablesIntegrationTest, KeepsRelocatedUnicodeTargetInAddressTab
     manager.register_analyzer(std::make_unique<CreateAddressTablesAnalyzer>());
     ASSERT_TRUE(manager.analyze().completed);
 
-    const auto relocation_exists = std::any_of(context.image().relocations().begin(), context.image().relocations().end(),
-                                               [](const pe::RelocationBlock& block) {
-                                                   return std::any_of(block.entries.begin(), block.entries.end(),
-                                                                      [](const auto& relocation) {
-                                                                          return relocation.target_va ==
-                                                                                 0x14000CCC8ULL;
-                                                                      });
-                                               });
-    ASSERT_TRUE(relocation_exists) << "the boundary cell has the relocation accepted by Ghidra's loader";
-    const auto table = std::ranges::find(context.address_tables(), 0x14000CC90ULL, &AddressTableRecord::address);
+    const auto table = std::ranges::find_if(context.address_tables(), [](const AddressTableRecord& candidate) {
+        return candidate.targets.size() == 23U;
+    });
     ASSERT_NE(table, context.address_tables().end());
+    const Address relocated_unicode_cell = table->address + 7U * sizeof(Address);
+    const auto relocation_exists = std::any_of(
+        context.image().relocations().begin(), context.image().relocations().end(),
+        [relocated_unicode_cell](const pe::RelocationBlock& block) {
+            return std::any_of(block.entries.begin(), block.entries.end(),
+                               [relocated_unicode_cell](const auto& relocation) {
+                                   return relocation.type == 10U && relocation.target_va == relocated_unicode_cell;
+                               });
+        });
+    ASSERT_TRUE(relocation_exists) << "the boundary cell has the relocation accepted by Ghidra's loader";
     EXPECT_EQ(table->targets.size(), 23U)
         << "the target at 0x14000CF30 is a valid Unicode-data start, not an invalid table entry";
     ASSERT_GT(table->targets.size(), 7U);
-    EXPECT_EQ(table->targets[7], 0x14000CF30ULL);
+    EXPECT_FALSE(context.image().is_executable(table->targets[7]));
+    EXPECT_TRUE(context.image().find_memory_region(table->targets[7], 2U));
 }
 } // namespace
 } // namespace recode::analyzer::tests

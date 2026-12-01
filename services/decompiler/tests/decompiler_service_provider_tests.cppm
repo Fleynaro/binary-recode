@@ -3333,8 +3333,7 @@ TEST(DecompilerServiceSymbolProvider, ResolvesTypedImportedLabelAsGlobalDataSymb
     EXPECT_TRUE(descriptions.front().type_is_authoritative);
 }
 
-/// Keeps a referenced table's name when P-code only stores its address, but leaves a separately selected string
-/// outside the native table mapping even if the imported type declares one additional element.
+/// Keeps a referenced table's name and exposes a directly referenced selected string even without a symbol row.
 TEST(DecompilerServiceSymbolProvider, ResolvesReferencedGlobalWhenPointerIsOnlyStored) {
     struct TemporaryDirectory final {
         std::filesystem::path path;
@@ -3364,6 +3363,7 @@ TEST(DecompilerServiceSymbolProvider, ResolvesReferencedGlobalWhenPointerIsOnlyS
 
     const core::AddressSpaceId ram{"ram"};
     const core::Address instruction_address{ram, 0x140001ee5U};
+    const core::Address string_instruction_address{ram, instruction_address.offset + 7U};
     const core::Address global_address{ram, 0x14000c348U};
     core::FunctionSnapshot root;
     root.key = core::FunctionKey{core::EntityId{"reference-global-root"},
@@ -3372,7 +3372,7 @@ TEST(DecompilerServiceSymbolProvider, ResolvesReferencedGlobalWhenPointerIsOnlyS
     root.source = "test";
     root.analysis_status = "ready";
     root.body.add(core::AddressRange{root.key.entry, core::Address{ram, 0x140001ef0U}});
-    root.instruction_starts = {instruction_address.offset};
+    root.instruction_starts = {instruction_address.offset, string_instruction_address.offset};
 
     core::Instruction instruction;
     instruction.key = core::InstructionKey{core::EntityId{"reference-global-lea"}, instruction_address};
@@ -3381,6 +3381,11 @@ TEST(DecompilerServiceSymbolProvider, ResolvesReferencedGlobalWhenPointerIsOnlyS
     instruction.mnemonic = "LEA";
     instruction.assembly = "LEA RAX,[vftable]";
     instruction.architecture = "x86-64";
+
+    core::Instruction string_instruction = instruction;
+    string_instruction.key = core::InstructionKey{core::EntityId{"reference-global-string-lea"},
+                                                   string_instruction_address};
+    string_instruction.assembly = "LEA RAX,[exception_message]";
 
     core::Symbol vtable;
     vtable.id = core::EntityId{"Symbols:2896"};
@@ -3416,14 +3421,23 @@ TEST(DecompilerServiceSymbolProvider, ResolvesReferencedGlobalWhenPointerIsOnlyS
     reference.provenance = core::events::analyzer_reference_provenance("reference-global-root", "test-reference");
     reference.id = core::events::analyzer_reference_row_id("reference-global-root", "test-reference", reference);
 
+    core::Reference string_reference = reference;
+    string_reference.id = core::EntityId{"reference:exception-message"};
+    string_reference.source = string_instruction_address;
+    string_reference.target = string_address;
+    string_reference.provenance = core::events::analyzer_reference_provenance("reference-global-root", "test-reference");
+    string_reference.id = core::events::analyzer_reference_row_id(
+        "reference-global-root", "test-reference", string_reference);
+
     const core::CorrelationId correlation{"reference-global-publication"};
-    const std::array references{reference};
+    const std::array references{reference, string_reference};
     const auto reference_event = core::events::analyzer_reference_set_state_changed(
         project_id, "reference-global-root", "test-reference", "1", "fixture", references, correlation);
     ASSERT_TRUE(reference_event) << (reference_event ? "" : reference_event.error().message);
     std::vector<core::events::EventDraft> drafts{
         core::events::function_state_changed(project_id, root, correlation),
         core::events::listing_state_changed(project_id, instruction, correlation),
+        core::events::listing_state_changed(project_id, string_instruction, correlation),
         core::events::symbol_state_changed(project_id, vtable, correlation),
         core::events::data_object_state_changed(project_id, string_object, correlation),
         *reference_event,
@@ -3450,22 +3464,38 @@ TEST(DecompilerServiceSymbolProvider, ResolvesReferencedGlobalWhenPointerIsOnlyS
 
     const auto resolved_symbols = provider.symbols_for_data_accesses(unrelated_memory_access);
 
-    ASSERT_EQ(resolved_symbols.size(), 1U);
+    ASSERT_EQ(resolved_symbols.size(), 2U);
     EXPECT_EQ(resolved_symbols.front().address, global_address.offset);
     EXPECT_EQ(resolved_symbols.front().name, "__7Ped_engine_6B");
     EXPECT_EQ(resolved_symbols.front().kind, recode::decompiler::SymbolKind::data);
     EXPECT_TRUE(resolved_symbols.front().referenced_data_target);
-    EXPECT_EQ(resolved_symbols.front().array_extent_limit, 0U);
+    EXPECT_EQ(resolved_symbols.front().array_extent_limit, 16U);
+    const auto referenced_string = std::ranges::find_if(resolved_symbols, [&](const auto& symbol) {
+        return symbol.address == string_address.offset;
+    });
+    ASSERT_NE(referenced_string, resolved_symbols.end());
+    EXPECT_EQ(referenced_string->kind, recode::decompiler::SymbolKind::data);
+    EXPECT_EQ(referenced_string->size, 14U);
+    EXPECT_TRUE(referenced_string->string_data);
+    EXPECT_TRUE(referenced_string->referenced_data_target);
 
-    // LEA need not produce a persisted reference: the observed constant can name the selected untyped string.
+    // A selected string at an observed address remains mapped even without an independent project symbol row.
     const std::array observed_string_address{
         recode::decompiler::DataAccessDescription{"", string_address.offset, string_address.offset, true}};
     const auto bounded_symbols = provider.symbols_for_data_accesses(observed_string_address);
-    ASSERT_EQ(bounded_symbols.size(), 1U);
-    EXPECT_EQ(bounded_symbols.front().name, resolved_symbols.front().name);
-    EXPECT_TRUE(bounded_symbols.front().referenced_data_target);
-    EXPECT_EQ(bounded_symbols.front().size, 24U);
-    EXPECT_EQ(bounded_symbols.front().array_extent_limit, 16U);
+    ASSERT_EQ(bounded_symbols.size(), 2U);
+    const auto bounded_vtable = std::ranges::find_if(bounded_symbols, [&](const auto& symbol) {
+        return symbol.address == global_address.offset;
+    });
+    ASSERT_NE(bounded_vtable, bounded_symbols.end());
+    EXPECT_TRUE(bounded_vtable->referenced_data_target);
+    EXPECT_EQ(bounded_vtable->size, 24U);
+    EXPECT_EQ(bounded_vtable->array_extent_limit, 16U);
+    const auto observed_string = std::ranges::find_if(bounded_symbols, [&](const auto& symbol) {
+        return symbol.address == string_address.offset;
+    });
+    ASSERT_NE(observed_string, bounded_symbols.end());
+    EXPECT_TRUE(observed_string->string_data);
 }
 
 /// Uses the full imported array extent when a typed global symbol describes only its first pointer element.

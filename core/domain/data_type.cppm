@@ -132,6 +132,9 @@ struct DataTypeDescriptor {
     std::optional<DataTypeFunctionSignature> function_signature;
     /// Optional archive identity from which this data type was imported.
     std::optional<std::string> source_archive;
+    /// Stable registered dynamic datatype identity used to resolve address-specific components.
+    /// Empty for fixed-layout descriptors that can be represented by the ordinary datatype graph.
+    std::string dynamic_type_id;
     /// Source-language declaration associated with this data type.
     std::string declaration;
     /// Human-authored comment attached to the function or parameter.

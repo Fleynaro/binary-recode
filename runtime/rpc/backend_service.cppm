@@ -21,6 +21,7 @@ import recode.runtime.storage.cache_budget;
 import recode.runtime.storage.sqlite_runtime_configuration;
 import recode.runtime.rpc.service.listing_row;
 import recode.runtime.rpc.service.listing;
+import recode.runtime.rpc.service.dynamic_data_type_listing;
 import recode.runtime.rpc.service.functions;
 import recode.runtime.rpc.service.analysis;
 import recode.runtime.rpc.service.backend_state;
@@ -36,6 +37,7 @@ import recode.runtime.rpc.service.trace_recording_rpc;
 import recode.runtime.rpc.service.trace_analysis_rpc;
 import recode.runtime.rpc.service.trace_test_snapshot_rpc;
 import recode.runtime.rpc.service.pcode_snapshot_rpc;
+import recode.runtime.task_queue.sqlite_store;
 import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.service.source.tree;
 import recode.runtime.rpc.service.source.type_rendering;
@@ -65,6 +67,7 @@ namespace pe = ::pe;
 namespace source = recode::runtime::rpc::service::source;
 namespace rpc_protocol = recode::runtime::rpc::protocol;
 namespace ghidra_gzf = recode::services::migrators::ghidra::gzf;
+namespace task_queue = recode::runtime::task_queue;
 using recode::runtime::rpc::TraceRecordingCoordinator;
 using recode::runtime::rpc::service::TraceAnalysisRpcContext;
 using recode::runtime::rpc::service::TraceAnalysisRpcService;
@@ -79,6 +82,8 @@ using recode::runtime::rpc::service::ListingRow;
 using recode::runtime::rpc::service::ListingUnknownSpan;
 using recode::runtime::rpc::service::ListingRpcContext;
 using recode::runtime::rpc::service::ListingRpcService;
+using recode::runtime::rpc::service::DynamicDataTypeListing;
+using recode::runtime::rpc::service::DynamicDataTypeListingService;
 using recode::runtime::rpc::service::ListingReferenceDestination;
 using recode::runtime::rpc::service::ProjectRpcContext;
 using recode::runtime::rpc::service::ProjectRpcService;
@@ -453,14 +458,18 @@ public:
     /// Starts one process-wide runtime core and selects debugger and SQLite policies.
     /// @param debugger_hosting Worker-hosting mode used to create debugger sessions.
     /// @param sqlite_configuration Validated SQLite startup settings loaded from the backend environment.
+    /// @param function_working_set_page_size Maximum function page retained by the legacy analysis adapter.
+    /// @param dynamic_data_types Immutable datatype-provider catalog supplied by the application composition root.
     explicit BackendService(
         DebuggerSessionHosting debugger_hosting = DebuggerSessionHosting::managed_workers,
         storage::SqliteRuntimeConfiguration sqlite_configuration = {},
-        std::size_t function_working_set_page_size = 512U)
+        std::size_t function_working_set_page_size = 512U,
+        std::shared_ptr<const core::DynamicDataTypeRegistry> dynamic_data_types = {})
         : runtime_(std::make_shared<project::RuntimeCore>(
               project::RuntimeConfig{.sqlite = std::move(sqlite_configuration)})),
           function_working_set_page_size_(std::clamp(function_working_set_page_size, std::size_t{1U},
                                                      core::contracts::maximum_project_model_enumeration_page_size)),
+          dynamic_data_types_(std::move(dynamic_data_types)),
           debug_sessions_(debugger_hosting),
           trace_recording_(create_trace_recorder()),
           source_rpc_(service::BackendSourceRpcContext{
@@ -2050,6 +2059,7 @@ private:
                              "rpc"};
         auto result = function_summary(function).object();
         result.insert_or_assign("isImport", function.external);
+        result.insert_or_assign("isUndefined", function.undefined);
         auto signature = function.signature;
         bool recovery_failed = false;
         if (!signature) {
@@ -2540,6 +2550,7 @@ private:
             {"callingConvention", function.signature ? function.signature->calling_convention.name : "unknown"},
             {"returnType", std::move(return_type)},
             {"isImport", function.external},
+            {"isUndefined", function.undefined},
             {"xrefs", JsonValue::Array{}},
             {"parameters", JsonValue::Array{}},
             {"locals", JsonValue::Array{}},
@@ -2961,6 +2972,7 @@ private:
         config.id = core::ProjectId{project_state_.descriptor.id};
         config.directory = std::filesystem::path(project_state_.descriptor.rootPath) / ".recode" / "runtime";
         config.primary_artifact = std::move(artifact);
+        config.has_pe_input_artifact = !migrated_project || migration_has_primary_binary;
         config.compiler_spec_hint = project_state_.descriptor.compiler;
         // Migrated projects never run the native loader, so their imported instruction chunks are the only Listing
         // publications. Ordinary PE projects preserve persisted scopes across the loader's bounded seed pass.
@@ -3108,19 +3120,62 @@ private:
         project_state_.facade->set_generated_project_header_queue_callbacks(
             [this](std::stop_token stop) { return source_rpc_.prepare_project_header_layouts_for_queue(stop); },
             [this](std::uint64_t revision) { return source_rpc_.finalize_queued_project_headers(revision); });
+        const auto opened_project_id = project_state_.descriptor.id;
+        project_state_.facade->set_analysis_task_callbacks(
+            [](std::string_view payload) -> core::Result<legacy::AnalysisOptions> {
+                try {
+                    return AnalysisRpcService::validate_and_select_options(JsonValue::parse(payload));
+                } catch (const RpcError& error) {
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "Invalid analyzer task request", error.what()));
+                } catch (const std::exception& error) {
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "Invalid analyzer task JSON", error.what()));
+                }
+            },
+            [this](const task_queue::TaskRecord& task, const legacy::AnalysisProgressSnapshot& progress,
+                   std::int64_t sequence, std::int64_t elapsed_microseconds) {
+                if (!analysis_progress_publisher_)
+                    return;
+                analysis_progress_publisher_(AnalysisRpcService::task_progress_notification(
+                    progress, task.operation_id, sequence, elapsed_microseconds));
+            },
+            [this, opened_project_id](const task_queue::TaskRecord& task) {
+                std::unique_lock state_lock{mutex_};
+                if (!project_state_.facade || project_state_.descriptor.id != opened_project_id ||
+                    task.operation_id.empty())
+                    return;
+                project_state_.analyzed = true;
+                project_state_.descriptor.analysisComplete = true;
+                refresh_model();
+                write_descriptor();
+                // The task worker owns this potentially broad refresh; the analysis/start RPC only admits the run.
+                static_cast<void>(source_rpc_.source_tree(true));
+            });
         write_descriptor();
         // A persisted analysisComplete flag restores project readiness; it is not a request to re-run every analyzer
         // over the entire event history on each open. The PE load events above are delivered through the bounded
         // automatic-analysis delta queue when enabled, and users can request a new full profile through analysis/start.
         if (!project_state_.descriptor.fixtureProfile.empty()) {
             // Fixture commits were intentionally deferred; now analyze the complete initialized project once.
+            telemetry::Span automatic_analysis_span{"project.analysis.fixture_automatic_enable",
+                                                    telemetry::current_operation_id(),
+                                                    telemetry::SpanKind::internal, "analysis"};
+            automatic_analysis_span.attribute("recode.project.id", project_state_.descriptor.id);
+            automatic_analysis_span.attribute("recode.project.fixture_profile",
+                                              project_state_.descriptor.fixtureProfile);
+            automatic_analysis_span.attribute("recode.project.migrated", migrated_project);
+            automatic_analysis_span.attribute("recode.analysis.automatic_enabled", true);
             project_state_.facade->enable_automatic_analysis();
+            automatic_analysis_span.result("enabled_after_project_initialization");
         }
         // Migration opens defer queue activation until the imported event and native context are both committed.
         // Otherwise dependency backfill can observe an empty model and permanently mark its first scan complete.
         if (!defer_model_refresh) {
             if (const auto enabled = project_state_.facade->enable_decompilation_processing(); !enabled)
                 throw RpcError{-32001, "Unable to start project decompilation: " + enabled.error().message};
+            if (const auto enabled = project_state_.facade->enable_analysis_processing(); !enabled)
+                throw RpcError{-32001, "Unable to start project analyzer tasks: " + enabled.error().message};
         }
     }
 
@@ -3975,6 +4030,13 @@ private:
                     throw RpcError{-32001, "Unable to start migrated project task processing: " +
                                                enabled.error().message};
                 }
+                if (const auto enabled = project_state_.facade->enable_analysis_processing(); !enabled) {
+                    outcome.failure_category = "analysis_queue_start_failed";
+                    publish_failure(enabled.error().message);
+                    span.fail(enabled.error(), "start_analysis_queue");
+                    throw RpcError{-32001, "Unable to start migrated project analyzer tasks: " +
+                                               enabled.error().message};
+                }
                 outcome.stage = "materialize_generated_source_tree";
                 const auto generated_tree = source_rpc_.source_tree(true, true);
                 span.attribute("recode.migration.generated_source_file_count",
@@ -4148,28 +4210,27 @@ private:
         write_descriptor();
     }
 
-    /// Executes selected native analyzers, then schedules function-source publication for the accepted result.
+    /// Validates and admits one selected analyzer profile to the project's durable serial analysis lane.
     /// @param params JSON-RPC parameter object supplied by the caller.
-    /// @return Completed analysis lifecycle events after function-source publication has been queued.
-    /// @throws RpcError when analyzer selection, native analysis, or initial source publication fails.
+    /// @return An accepted task identity and its current queued/running status.
+    /// @throws RpcError when project state, analyzer selection, or durable queue admission fails.
     [[nodiscard]] JsonValue analysis_start(const JsonValue& params) {
-        return AnalysisRpcService::start(
-            params, static_cast<bool>(project_state_.facade), listing_state_.listing_version,
-            [this](legacy::AnalysisOptions options, legacy::AnalysisProgressHandler progress_handler) {
-                run_native_analysis(std::move(options), progress_handler);
-                if (progress_handler)
-                    progress_handler(legacy::AnalysisProgressSnapshot{
-                        .phase = legacy::AnalysisProgressPhase::finalizing,
-                        .stage = "publishing_generated_source",
-                        .message = "Scheduling generated function source for the completed analysis",
-                    });
-                // Analysis acceptance unlocks lifted function files; opening a project alone must leave them deferred.
-                static_cast<void>(source_rpc_.source_tree(true));
-            },
-            [this](JsonValue progress) {
-                if (analysis_progress_publisher_)
-                    analysis_progress_publisher_(std::move(progress));
-            });
+        if (!project_state_.facade)
+            throw RpcError{-32001, "No project is open"};
+        static_cast<void>(AnalysisRpcService::validate_and_select_options(params));
+        const auto task = project_state_.facade->enqueue_analysis_run(params.stringify());
+        if (!task)
+            throw RpcError{-32001, "Unable to enqueue analyzer run: " + task.error().message};
+        const std::string status = task->status == "running" ? "running" : "queued";
+        telemetry::log(telemetry::Severity::info, "analysis", "Analyzer run accepted by durable task queue",
+                       std::array{telemetry::Field{"recode.program.id", project_state_.descriptor.id},
+                                  telemetry::Field{"recode.task.id", task->task_id},
+                                  telemetry::Field{"recode.task.status", status},
+                                  telemetry::Field{"recode.task.operation_id", task->operation_id}});
+        return object({{"analysisId", task->operation_id},
+                       {"taskId", task->task_id},
+                       {"status", status},
+                       {"events", JsonValue::Array{}}});
     }
     /// Finds a function by its stable projected ID.
     /// @param id Stable identity of the item to look up or change.
@@ -5378,7 +5439,7 @@ private:
                 const bool aggregate_container =
                     data_type_kind != nullptr && data_type_kind->is_string() &&
                     (data_type_kind->string() == "struct" || data_type_kind->string() == "union" ||
-                     data_type_kind->string() == "array");
+                     data_type_kind->string() == "array" || data_type_kind->string() == "dynamic");
                 auto* existing_target = entry.find("dataReferenceTarget");
                 auto* children = entry.find("children");
                 if (aggregate_container && existing_target != nullptr && existing_target->is_object() &&
@@ -5683,6 +5744,7 @@ private:
         std::size_t remaining_field_nodes = 512U;
         constexpr std::size_t maximum_single_data_read = 64U * 1024U;
         constexpr std::size_t maximum_displayed_bytes = 16U;
+        DynamicDataTypeListingService dynamic_type_listing{dynamic_data_types_};
         // One bounded request-local cache is shared by root rows and their visible child rows.
         std::unordered_map<std::string, std::string> displayed_type_names;
         for (auto& entry : entries) {
@@ -5883,6 +5945,10 @@ private:
             // Keep unresolved string rows renderable and let selected DataObjects use the common bounded decoder.
             if (!type && data_object == nullptr && !string_type_hint)
                 continue;
+            const bool dynamic_type = type && !type->dynamic_type_id.empty();
+            const auto dynamic_read_limit = dynamic_type
+                                                ? dynamic_type_listing.maximum_read_size(type->dynamic_type_id)
+                                                : std::optional<std::size_t>{};
 
             const auto inclusive_data_object_size = [](const core::DataObject& object)
                 -> std::optional<std::size_t> {
@@ -5921,7 +5987,7 @@ private:
                 }
                 // Dynamic string descriptors such as TerminatedCString have no fixed type size; the selected
                 // DataObject's persisted range still provides the exact listing extent.
-                if (effective_data_size == 0U && data_object != nullptr)
+                if (effective_data_size == 0U && data_object != nullptr && !dynamic_type)
                     if (const auto object_size = inclusive_data_object_size(*data_object))
                         effective_data_size = *object_size;
                 // A string symbol without a selected DataObject can still carry its bounded Listing row extent.
@@ -5935,6 +6001,8 @@ private:
                 data_type_kind = data_object != nullptr && data_object->string_value
                                      ? "string"
                                      : listing_data_type_kind(type->kind);
+                if (dynamic_type)
+                    data_type_kind = "dynamic";
             } else {
                 if (data_object != nullptr) {
                     // Address-backed objects without a usable type remain semantic rows instead of `??` rows.
@@ -6015,7 +6083,7 @@ private:
                 fields["childrenTruncated"] = JsonValue{false};
             if (fields.find("expandable") == fields.end())
                 fields["expandable"] = JsonValue{false};
-            if (effective_data_size == 0U) {
+            if (effective_data_size == 0U && !dynamic_read_limit) {
                 // Imported pointers and arrays can keep size zero when the archive omits a fixed storage extent.
                 // Preserve their semantic label even though no bounded memory object can be decoded.
                 continue;
@@ -6030,17 +6098,16 @@ private:
                 continue;
 
             const auto bytes_after_address = region->range.end.offset - address.offset;
-            if (!string_data && effective_data_size - 1U > bytes_after_address)
+            if (!string_data && effective_data_size > 0U && effective_data_size - 1U > bytes_after_address)
                 continue;
             const auto available_region_bytes =
                 bytes_after_address >= static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())
                     ? std::numeric_limits<std::size_t>::max()
                     : static_cast<std::size_t>(bytes_after_address + 1U);
-            // Imported TerminatedCString layouts can have a one-byte type extent; read a short lookahead without
-            // changing byteLength or the addresses considered covered by this row.
-            const auto requested_read_size = string_data
-                                                 ? std::max(effective_data_size, maximum_displayed_bytes)
-                                                 : effective_data_size;
+            // DynamicDataType providers declare their own bounded maximum sample; fixed-width values use their
+            // ordinary extent, and strings retain their existing bounded terminator lookahead.
+            const auto requested_read_size = dynamic_read_limit.value_or(
+                string_data ? std::max(effective_data_size, maximum_displayed_bytes) : effective_data_size);
             const auto read_size = std::min<std::size_t>({requested_read_size, maximum_single_data_read,
                                                           remaining_image_read_bytes, available_region_bytes});
             core::Bytes image_bytes;
@@ -6051,21 +6118,45 @@ private:
                     image_bytes = *raw;
             }
             const auto bytes = std::span<const std::uint8_t>{image_bytes.values()};
-            auto displayed_size = std::min<std::size_t>(bytes.size(), maximum_displayed_bytes);
+            const auto dynamic_component_budget =
+                std::max<std::size_t>(1U, std::min<std::size_t>(remaining_field_nodes, 128U));
+            std::optional<DynamicDataTypeListing> dynamic_layout;
+            if (dynamic_read_limit && !bytes.empty()) {
+                const core::DynamicDataTypeContext context{
+                    .data_type_id = type->id,
+                    .address_offset = address.offset,
+                    .architecture = project_state_.descriptor.architecture,
+                    .big_endian = project_state_.descriptor.architecture.find(":BE:") != std::string::npos,
+                    .maximum_component_nodes = dynamic_component_budget,
+                };
+                auto resolved = dynamic_type_listing.resolve(type->dynamic_type_id, context, bytes);
+                if (resolved) {
+                    dynamic_layout = std::move(*resolved);
+                    effective_data_size = dynamic_layout->layout.byte_length;
+                    data_type_name = dynamic_layout->layout.display_name;
+                    data_type_kind = "dynamic";
+                    fields["dataTypeName"] = data_type_name;
+                    fields["dataTypeKind"] = data_type_kind;
+                    fields["byteLength"] = static_cast<std::int64_t>(effective_data_size);
+                    fields["value"] = "";
+                }
+            }
+            const auto data_bytes = dynamic_layout ? bytes.first(effective_data_size) : bytes;
+            auto displayed_size = std::min<std::size_t>(data_bytes.size(), maximum_displayed_bytes);
             bool string_terminator_is_displayed{};
             if (null_terminated_string) {
                 // Stop at the encoding-width terminator so lookahead cannot include adjacent Listing rows.
                 std::optional<std::size_t> terminator_offset;
                 const auto terminator_width = unicode_string ? 2U : 1U;
                 if (unicode_string) {
-                    for (std::size_t offset{}; offset + 1U < bytes.size(); offset += 2U)
-                        if (bytes[offset] == 0U && bytes[offset + 1U] == 0U) {
+                    for (std::size_t offset{}; offset + 1U < data_bytes.size(); offset += 2U)
+                        if (data_bytes[offset] == 0U && data_bytes[offset + 1U] == 0U) {
                             terminator_offset = offset;
                             break;
                         }
-                } else if (const auto terminator = std::ranges::find(bytes, std::uint8_t{});
-                           terminator != bytes.end()) {
-                    terminator_offset = static_cast<std::size_t>(std::distance(bytes.begin(), terminator));
+                } else if (const auto terminator = std::ranges::find(data_bytes, std::uint8_t{});
+                           terminator != data_bytes.end()) {
+                    terminator_offset = static_cast<std::size_t>(std::distance(data_bytes.begin(), terminator));
                 }
                 if (terminator_offset && *terminator_offset < displayed_size &&
                     terminator_width <= displayed_size - *terminator_offset) {
@@ -6076,16 +6167,19 @@ private:
             const bool preview_truncated =
                 null_terminated_string
                     ? (!string_terminator_is_displayed &&
-                       (bytes.size() >= maximum_displayed_bytes || bytes.size() < requested_read_size))
-                    : (displayed_size < bytes.size() || bytes.size() < effective_data_size ||
+                       (data_bytes.size() >= maximum_displayed_bytes || data_bytes.size() < requested_read_size))
+                    : (displayed_size < data_bytes.size() || data_bytes.size() < effective_data_size ||
                        (string_data && requested_read_size > effective_data_size &&
-                        bytes.size() >= requested_read_size));
+                        data_bytes.size() >= requested_read_size));
             // Preserve the base Listing preview when this bounded read yielded no replacement bytes.
-            if (!bytes.empty())
-                fields["bytes"] = bytes_string(bytes.first(displayed_size)) + (preview_truncated ? " ..." : "");
-            auto rendered_value = listing_data_value(type_id, {}, bytes, string_data, type_query, unicode_string);
+            if (!data_bytes.empty())
+                fields["bytes"] = bytes_string(data_bytes.first(displayed_size)) + (preview_truncated ? " ..." : "");
+            auto rendered_value = dynamic_type
+                                      ? std::string{}
+                                      : listing_data_value(type_id, {}, data_bytes, string_data, type_query,
+                                                           unicode_string);
             const bool preserve_untyped_display = data_object != nullptr && !type && !string_data;
-            if ((rendered_value.empty() || preserve_untyped_display) && data_object != nullptr) {
+            if (!dynamic_type && (rendered_value.empty() || preserve_untyped_display) && data_object != nullptr) {
                 // Preserve analyzer display hints on opaque objects and fall back to stored values when bytes are
                 // unavailable. Cap text returned by one Listing page in either case.
                 const auto stored_value = data_object->display.empty()
@@ -6111,19 +6205,36 @@ private:
                 fields["value"] = std::move(rendered_value);
             JsonValue::Array children;
             bool children_truncated{};
-            if (type) {
+            if (dynamic_type) {
+                if (dynamic_layout) {
+                    const auto component_count = core::dynamic_data_type_component_count(
+                        dynamic_layout->layout.components, dynamic_component_budget);
+                    children_truncated = dynamic_layout->layout.components_truncated || !component_count;
+                    if (remaining_field_nodes != 0U) {
+                        children = std::move(dynamic_layout->children);
+                        const auto emitted_count = component_count.value_or(0U);
+                        remaining_field_nodes -= std::min(remaining_field_nodes, emitted_count);
+                    } else {
+                        children_truncated = true;
+                    }
+                } else {
+                    // Keep the dynamic identity visible when its bounded sample is unavailable or malformed.
+                    children_truncated = true;
+                }
+            } else if (type) {
                 const auto initial_field_budget = std::min<std::size_t>(remaining_field_nodes, 128U);
                 std::size_t field_budget = initial_field_budget;
                 children = listing_data_fields(type_id, 0U, field_budget, type_query, displayed_type_names);
                 remaining_field_nodes -= initial_field_budget - field_budget;
                 children_truncated = listing_data_children_truncated(type_id, children.size(), 0U, type_query);
-                update_listing_data_fields(children, bytes, type_query);
+                update_listing_data_fields(children, data_bytes, type_query);
             }
             fields["expandable"] = !children.empty();
             fields["childrenTruncated"] = children_truncated;
             fields["children"] = JsonValue{std::move(children)};
-            data_object_ranges.push_back(
-                DataObjectRange{address, core::Address{address.space, address.offset + effective_data_size - 1U}});
+            if (effective_data_size > 0U)
+                data_object_ranges.push_back(
+                    DataObjectRange{address, core::Address{address.space, address.offset + effective_data_size - 1U}});
         }
 
         decorate_listing_reference_fields(entries, type_query);
@@ -6832,6 +6943,8 @@ private:
     std::shared_ptr<project::RuntimeCore> runtime_;
     /// Maximum resident function page; defaults to 512 and is reducible for small-scale integration coverage.
     std::size_t function_working_set_page_size_{512U};
+    /// Immutable dynamic datatype catalog supplied by the executable or test composition root.
+    std::shared_ptr<const core::DynamicDataTypeRegistry> dynamic_data_types_;
     /// Debugger session registry owned by this backend service.
     DebugSessionRegistry debug_sessions_;
     /// Coordinator that owns the active or most recent trace-recording session.

@@ -240,37 +240,33 @@ validate_lazy_traversal(std::shared_ptr<event_store::AppendOnlyLog> log,
     if (const auto rebuilt = coordinator.rebuild(project); !rebuilt)
         return std::unexpected(rebuilt.error());
     const auto query = projection->pinned_snapshot();
-    std::size_t offset{};
     std::size_t maximum_page_rows{};
     std::uint64_t checked_records{};
     constexpr std::uint64_t base_address{0x140000000ULL};
-    constexpr auto page_limit = core::contracts::maximum_listing_query_page_size;
-    while (true) {
-        const auto page = query->listing_page(offset, page_limit, core::contracts::ListingQueryDirection::forward);
-        if (!page)
-            return std::unexpected(page.error());
-        if (page->total_count != instruction_count || page->offset != offset || page->records.empty() ||
-            page->records.size() > page_limit)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt,
-                "Lazy listing traversal returned an inconsistent total or a non-bounded page"));
-        maximum_page_rows = std::max(maximum_page_rows, page->records.size());
-        for (const auto& record : page->records) {
-            const auto expected_address = base_address + checked_records;
-            if (record.instruction.key.address.space.name() != "ram" ||
-                record.instruction.key.address.offset != expected_address || record.instruction.length != 1U)
+    const auto traversed = query->for_each_listing_instruction_batch(
+        [&](std::span<const core::contracts::ListingQueryRecord> records) -> core::Result<void> {
+            constexpr auto page_limit = core::contracts::maximum_listing_query_page_size;
+            if (records.empty() || records.size() > page_limit)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt,
-                    "Lazy listing traversal lost sorted 64-bit address order or changed a boundary"));
-            ++checked_records;
-        }
-        offset += page->records.size();
-        if (!page->has_more)
-            break;
-    }
+                    "Sequential Listing traversal returned an empty or non-bounded batch"));
+            maximum_page_rows = std::max(maximum_page_rows, records.size());
+            for (const auto& record : records) {
+                const auto expected_address = base_address + checked_records;
+                if (record.instruction.key.address.space.name() != "ram" ||
+                    record.instruction.key.address.offset != expected_address || record.instruction.length != 1U)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Sequential Listing traversal lost sorted 64-bit address order or changed a boundary"));
+                ++checked_records;
+            }
+            return {};
+        });
+    if (!traversed)
+        return std::unexpected(traversed.error());
     if (checked_records != instruction_count)
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                 "Lazy listing traversal did not visit every active boundary"));
+                                                 "Sequential Listing traversal did not visit every active boundary"));
     // A committed point edit must add one sparse row while leaving every immutable publication untouched.
     auto database = storage::SqliteConnection::open_readonly(database_path);
     if (!database)
@@ -393,7 +389,7 @@ validate_lazy_traversal(std::shared_ptr<event_store::AppendOnlyLog> log,
            << "  \"listing_events_per_instruction\": "
            << static_cast<double>(event_count) / static_cast<double>(instruction_count) << ",\n"
            << "  \"object_canonical_bytes\": " << object_bytes << ",\n"
-           << "  \"verified_exact_queries\": " << instruction_count << ",\n"
+           << "  \"verified_exact_listing_snapshots\": " << instruction_count << ",\n"
            << "  \"lazy_traversal_records\": " << instruction_count << ",\n"
            << "  \"maximum_lazy_page_rows\": " << edit_result.maximum_page_rows << ",\n"
            << "  \"single_edit_milliseconds\": " << edit_result.single_edit_milliseconds << ",\n"
@@ -405,7 +401,7 @@ validate_lazy_traversal(std::shared_ptr<event_store::AppendOnlyLog> log,
            << "  \"event_history_storage_bytes_dbstat\": " << edit_result.event_history_storage_bytes << ",\n"
            << "  \"history_detail_lookup_milliseconds\": " << edit_result.history_detail_lookup_milliseconds << ",\n"
            << "  \"elapsed_milliseconds\": " << elapsed_milliseconds << ",\n"
-           << "  \"query_oracle\": \"pinned SQLite chunk-candidate traversal plus canonical instruction snapshot\"\n}\n";
+           << "  \"query_oracle\": \"pinned SQLite sequential Listing batch traversal plus canonical instruction snapshot\"\n}\n";
     report.flush();
     return report.good();
 }

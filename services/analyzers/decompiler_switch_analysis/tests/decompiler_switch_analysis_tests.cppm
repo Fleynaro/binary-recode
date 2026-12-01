@@ -363,15 +363,20 @@ TEST(DecompilerSwitchAnalysis, RecoversEveryMemsetCaseTableFromNativeJumpTables)
     ASSERT_TRUE(image.has_value()) << image.error().message;
     recode::analyzer::AnalysisContext context(std::move(*image), "x86-64.sla");
     context.options().decompiler_switch_analysis = true;
-    constexpr recode::analyzer::Address entry = 0x140005C80ULL;
-    ASSERT_GT(context.disassemble_flow(entry), 0U);
-    if (context.function_at(entry) == nullptr)
-        ASSERT_TRUE(context.create_function(entry, "memset"));
+    const auto entry = recode::analyzer::tests::find_pdb_function_address(context, "memset");
+    ASSERT_TRUE(entry.has_value());
+    ASSERT_GT(context.disassemble_flow(*entry), 0U);
+    if (context.function_at(*entry) == nullptr)
+        ASSERT_TRUE(context.create_function(*entry, "memset"));
 
-    const auto* function_before_recovery = context.function_at(entry);
+    const auto* function_before_recovery = context.function_at(*entry);
     ASSERT_NE(function_before_recovery, nullptr);
-    constexpr recode::analyzer::Address first_branch = 0x140005CBEULL;
-    constexpr recode::analyzer::Address second_branch = 0x140005ED4ULL;
+    constexpr recode::analyzer::Address old_memset_entry = 0x140005C80ULL;
+    const auto relocate = [&](recode::analyzer::Address address) {
+        return *entry + (address - old_memset_entry);
+    };
+    const auto first_branch = relocate(0x140005CBEULL);
+    const auto second_branch = relocate(0x140005ED4ULL);
     ASSERT_TRUE(function_before_recovery->body.contains(first_branch));
     ASSERT_TRUE(function_before_recovery->body.contains(second_branch));
     const auto branch_range =
@@ -387,7 +392,7 @@ TEST(DecompilerSwitchAnalysis, RecoversEveryMemsetCaseTableFromNativeJumpTables)
     // Match the analyzer's full body bound so table destinations outside the dispatch fragment remain admissible.
     recode::decompiler::FunctionDescription description;
     description.name = function_before_recovery->name;
-    description.entry = entry;
+    description.entry = *entry;
     description.end = function_before_recovery->body_ranges.back().end + 1U;
     recode::decompiler::Decompiler frontend(recode::decompiler::make_x86_64_architecture(),
                                              std::make_shared<AnalysisContextPcode>(context),
@@ -402,7 +407,7 @@ TEST(DecompilerSwitchAnalysis, RecoversEveryMemsetCaseTableFromNativeJumpTables)
     // Match the analyzer's interval bound because a whole-function probe can merge the unrelated tables first.
     recode::decompiler::FunctionDescription second_description;
     second_description.name = function_before_recovery->name;
-    second_description.entry = entry;
+    second_description.entry = *entry;
     second_description.end = second_branch_range->end + 1U;
     // Each exploratory pass receives a fresh frontend so its transient flow state cannot leak from the first table.
     recode::decompiler::Decompiler second_frontend(recode::decompiler::make_x86_64_architecture(),
@@ -417,10 +422,10 @@ TEST(DecompilerSwitchAnalysis, RecoversEveryMemsetCaseTableFromNativeJumpTables)
 
     recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
-    const auto code_added = code_event_for_indirect_branches(context, entry);
+    const auto code_added = code_event_for_indirect_branches(context, *entry);
     analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&code_added, 1U}, cancellation);
 
-    const auto* function = context.function_at(entry);
+    const auto* function = context.function_at(*entry);
     ASSERT_NE(function, nullptr);
     std::string range_summary;
     for (const auto& range : function->body_ranges) {
@@ -432,15 +437,15 @@ TEST(DecompilerSwitchAnalysis, RecoversEveryMemsetCaseTableFromNativeJumpTables)
                  (function->provider_end ? std::to_string(*function->provider_end) : "none") + ", ranges=" +
                  range_summary);
     EXPECT_TRUE(function->switch_recovered);
-    const std::set<recode::analyzer::Address> expected{0x140005CD2ULL, 0x140005CCEULL, 0x140005CDBULL,
-                                                       0x140005CC9ULL, 0x140005D04ULL, 0x140005CF4ULL,
-                                                       0x140005CD7ULL, 0x140005D2AULL, 0x140005D17ULL,
-                                                       0x140005D20ULL, 0x140005D09ULL, 0x140005D00ULL,
-                                                       0x140005CF0ULL, 0x140005CD3ULL};
+    const std::set<recode::analyzer::Address> expected{relocate(0x140005CD2ULL), relocate(0x140005CCEULL), relocate(0x140005CDBULL),
+                                                       relocate(0x140005CC9ULL), relocate(0x140005D04ULL), relocate(0x140005CF4ULL),
+                                                       relocate(0x140005CD7ULL), relocate(0x140005D2AULL), relocate(0x140005D17ULL),
+                                                       relocate(0x140005D20ULL), relocate(0x140005D09ULL), relocate(0x140005D00ULL),
+                                                       relocate(0x140005CF0ULL), relocate(0x140005CD3ULL)};
     // The second table dispatches nine bulk-fill blocks that are inside the Ghidra body but in a native gap.
     const std::set<recode::analyzer::Address> expected_second_table{
-        0x140005F1BULL, 0x140005F14ULL, 0x140005F0DULL, 0x140005F06ULL, 0x140005EFFULL,
-        0x140005EF5ULL, 0x140005EEBULL, 0x140005EE1ULL, 0x140005ED7ULL};
+        relocate(0x140005F1BULL), relocate(0x140005F14ULL), relocate(0x140005F0DULL), relocate(0x140005F06ULL), relocate(0x140005EFFULL),
+        relocate(0x140005EF5ULL), relocate(0x140005EEBULL), relocate(0x140005EE1ULL), relocate(0x140005ED7ULL)};
     for (const auto target : expected_second_table)
         EXPECT_NE(std::ranges::find(second_table->target_addresses, target), second_table->target_addresses.end())
             << std::hex << target;
@@ -466,21 +471,31 @@ TEST(DecompilerSwitchAnalysis, PreservesOracleBodyAndAdoptsVerifiedNativeJumpTab
     context.options().decompiler_switch_analysis = true;
     // The real manager seeds PE exception-table entries before analyzers run; this neighboring entry must fence
     // memcpy's switch-body walk from the preceding memcpy_repmovs function in the focused context.
-    ASSERT_TRUE(context.create_function(0x140006A50ULL, "memcpy_repmovs"));
+    const auto memcpy_repmovs_entry =
+        recode::analyzer::tests::find_pdb_function_address(context, "memcpy_repmovs");
+    const auto memcpy_entry = recode::analyzer::tests::find_pdb_function_address(context, "memcpy");
+    const auto switch_mode_entry = recode::analyzer::tests::find_pdb_function_address(context, "switch_mode");
+    ASSERT_TRUE(memcpy_repmovs_entry.has_value());
+    ASSERT_TRUE(memcpy_entry.has_value());
+    ASSERT_TRUE(switch_mode_entry.has_value());
+    const auto relocate_memcpy = [&](recode::analyzer::Address address) {
+        return *memcpy_entry + (address - 0x140006A70ULL);
+    };
+    ASSERT_TRUE(context.create_function(*memcpy_repmovs_entry, "memcpy_repmovs"));
 
     const std::vector<std::pair<recode::analyzer::Address, std::vector<recode::analyzer::AddressRange>>>
         expected_functions{
-            {0x1400011E0ULL, {{0x1400011E0ULL, 0x140001230ULL}}},
-            {0x140006A70ULL,
-             {{0x140006A70ULL, 0x140006A9EULL},
-              {0x140006AA0ULL, 0x140006ADEULL},
-              {0x140006AE0ULL, 0x140006B1EULL},
-              {0x140006B20ULL, 0x140006B8EULL},
-              {0x140006B90ULL, 0x140006CE4ULL},
-              {0x140006D70ULL, 0x140006EA0ULL},
-              {0x140006EB0ULL, 0x140006F88ULL},
-              {0x140007000ULL, 0x140007042ULL},
-              {0x140007050ULL, 0x1400070E4ULL}}}};
+            {*switch_mode_entry, {{*switch_mode_entry, *switch_mode_entry + 0x50U}}},
+            {*memcpy_entry,
+             {{*memcpy_entry, *memcpy_entry + (0x140006A9EULL - 0x140006A70ULL)},
+              {*memcpy_entry + (0x140006AA0ULL - 0x140006A70ULL), *memcpy_entry + (0x140006ADEULL - 0x140006A70ULL)},
+              {*memcpy_entry + (0x140006AE0ULL - 0x140006A70ULL), *memcpy_entry + (0x140006B1EULL - 0x140006A70ULL)},
+              {*memcpy_entry + (0x140006B20ULL - 0x140006A70ULL), *memcpy_entry + (0x140006B8EULL - 0x140006A70ULL)},
+              {*memcpy_entry + (0x140006B90ULL - 0x140006A70ULL), *memcpy_entry + (0x140006CE4ULL - 0x140006A70ULL)},
+              {*memcpy_entry + (0x140006D70ULL - 0x140006A70ULL), *memcpy_entry + (0x140006EA0ULL - 0x140006A70ULL)},
+              {*memcpy_entry + (0x140006EB0ULL - 0x140006A70ULL), *memcpy_entry + (0x140006F88ULL - 0x140006A70ULL)},
+              {*memcpy_entry + (0x140007000ULL - 0x140006A70ULL), *memcpy_entry + (0x140007042ULL - 0x140006A70ULL)},
+              {*memcpy_entry + (0x140007050ULL - 0x140006A70ULL), *memcpy_entry + (0x1400070E4ULL - 0x140006A70ULL)}}}};
 
     recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
@@ -527,19 +542,25 @@ TEST(DecompilerSwitchAnalysis, PreservesOracleBodyAndAdoptsVerifiedNativeJumpTab
                 return actual.start <= expected.start && actual.end >= expected.end;
             })) << "The native result must retain Ghidra's established interval " << index;
         }
-        if (entry == 0x140006A70ULL) {
+        if (entry == *memcpy_entry) {
             // These tables are stored as nine 32-bit RVAs at image RVAs 0x1B0F0 and 0x1B114. Ghidra's
             // decompiler declines both with "Too many branches"; the native result is accepted only when every
             // emitted edge matches the executable case starts encoded by those PE tables.
             const std::array<std::pair<recode::analyzer::Address,
                                        std::array<recode::analyzer::Address, 9>>,
                               2> verified_tables{{
-                {0x140006CE2ULL,
-                 {0x140006CE5ULL, 0x140006CF9ULL, 0x140006D0DULL, 0x140006D21ULL, 0x140006D35ULL,
-                  0x140006D43ULL, 0x140006D51ULL, 0x140006D5FULL, 0x140006D66ULL}},
-                {0x140006E12ULL,
-                 {0x140006E15ULL, 0x140006E29ULL, 0x140006E3DULL, 0x140006E51ULL, 0x140006E65ULL,
-                  0x140006E73ULL, 0x140006E81ULL, 0x140006E8FULL, 0x140006E96ULL}},
+                {relocate_memcpy(0x140006CE2ULL),
+                 {relocate_memcpy(0x140006CE5ULL), relocate_memcpy(0x140006CF9ULL),
+                  relocate_memcpy(0x140006D0DULL), relocate_memcpy(0x140006D21ULL),
+                  relocate_memcpy(0x140006D35ULL), relocate_memcpy(0x140006D43ULL),
+                  relocate_memcpy(0x140006D51ULL), relocate_memcpy(0x140006D5FULL),
+                  relocate_memcpy(0x140006D66ULL)}},
+                {relocate_memcpy(0x140006E12ULL),
+                 {relocate_memcpy(0x140006E15ULL), relocate_memcpy(0x140006E29ULL),
+                  relocate_memcpy(0x140006E3DULL), relocate_memcpy(0x140006E51ULL),
+                  relocate_memcpy(0x140006E65ULL), relocate_memcpy(0x140006E73ULL),
+                  relocate_memcpy(0x140006E81ULL), relocate_memcpy(0x140006E8FULL),
+                  relocate_memcpy(0x140006E96ULL)}},
             }};
             for (const auto& [branch, expected_targets] : verified_tables) {
                 std::set<recode::analyzer::Address> actual_targets;
@@ -567,19 +588,22 @@ TEST(DecompilerSwitchAnalysis, DoesNotClaimExternalTailCallAsSwitchCase) {
     ASSERT_TRUE(image.has_value()) << image.error().message;
     recode::analyzer::AnalysisContext context(std::move(*image), "x86-64.sla");
     context.options().decompiler_switch_analysis = true;
-    constexpr recode::analyzer::Address entry = 0x140008A1CULL;
+    const auto entry = recode::analyzer::tests::find_pdb_function_address(context, "__vcrt_FlsGetValue");
+    ASSERT_TRUE(entry.has_value());
     constexpr recode::analyzer::Address branch = 0x140008A4FULL;
-    constexpr recode::analyzer::Address external_tail_target = 0x14000B400ULL;
-    ASSERT_GT(context.disassemble_flow(entry), 0U);
-    if (context.function_at(entry) == nullptr)
-        ASSERT_TRUE(context.create_function(entry, "__vcrt_FlsGetValue"));
-    ASSERT_NE(context.function_at(entry), nullptr);
+    const auto external_tail_target =
+        recode::analyzer::tests::find_pdb_function_address(context, "_guard_dispatch_icall_nop");
+    ASSERT_TRUE(external_tail_target.has_value());
+    ASSERT_GT(context.disassemble_flow(*entry), 0U);
+    if (context.function_at(*entry) == nullptr)
+        ASSERT_TRUE(context.create_function(*entry, "__vcrt_FlsGetValue"));
+    ASSERT_NE(context.function_at(*entry), nullptr);
 
-    const auto* function_before_recovery = context.function_at(entry);
+    const auto* function_before_recovery = context.function_at(*entry);
     const auto body_end_range = std::ranges::max_element(function_before_recovery->body_ranges, {},
                                                         [](const auto& range) { return range.end; });
     const auto body_end = function_before_recovery->body_ranges.empty()
-                              ? function_before_recovery->provider_end.value_or(entry)
+                              ? function_before_recovery->provider_end.value_or(*entry)
                               : body_end_range->end;
     std::vector<std::uint64_t> dynamic_pointer_slots;
     for (const auto& [instruction_address, record] : context.instructions()) {
@@ -594,7 +618,7 @@ TEST(DecompilerSwitchAnalysis, DoesNotClaimExternalTailCallAsSwitchCase) {
     }
     recode::decompiler::FunctionDescription description;
     description.name = function_before_recovery->name;
-    description.entry = entry;
+    description.entry = *entry;
     description.end = body_end + 1U;
     // Read-only propagation is what exposes the stale native exit target in this fixture, so reproduce the runtime
     // provider while leaving the indirect branch cells symbolic as the service does.
@@ -610,15 +634,15 @@ TEST(DecompilerSwitchAnalysis, DoesNotClaimExternalTailCallAsSwitchCase) {
 
     recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
-    const auto code_added = code_event_for_indirect_branches(context, entry);
+    const auto code_added = code_event_for_indirect_branches(context, *entry);
     analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&code_added, 1U}, cancellation);
 
-    const auto* function = context.function_at(entry);
+    const auto* function = context.function_at(*entry);
     ASSERT_NE(function, nullptr);
     EXPECT_FALSE(function->switch_recovered);
-    EXPECT_FALSE(function->body.contains(external_tail_target));
+    EXPECT_FALSE(function->body.contains(*external_tail_target));
     EXPECT_FALSE(std::ranges::any_of(context.references(), [branch, external_tail_target](const auto& reference) {
-        return reference.source == branch && reference.target == external_tail_target;
+        return reference.source == branch && reference.target == *external_tail_target;
     }));
 }
 

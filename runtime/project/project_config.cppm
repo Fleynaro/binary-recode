@@ -21,6 +21,9 @@ struct ProjectConfig {
     bool sqlite_projection_uses_wal{true};
     /// Binary artifact selected as the project's primary input.
     core::BinaryArtifact primary_artifact;
+    /// Whether the primary source is a PE file that the compatibility analyzer context can load.
+    /// Ghidra migrations without saved file bytes still have project memory and model rows, but no PE input file.
+    bool has_pe_input_artifact{true};
     /// Compiler specification captured from a migration provider when no native image loader runs.
     std::string compiler_spec_hint;
     /// Project-local verified materialization used to read the pinned input during this session.

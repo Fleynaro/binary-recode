@@ -48,7 +48,13 @@ cl /nologo /c /DRECODE_SNAPSHOT_UNIVERSALITY_FIXTURE test_analyzers_integration.
     /Zc:inline- /MT /W4 /WX /Brepro
 if errorlevel 1 exit /b 1
 
-link /nologo test_analyzers_integration.obj test_analyzers_integration.res kernel32.lib user32.lib ^
+rem Compile only the exception helpers with EH enabled; link them into the universal fixture for PDB/report analysis.
+cl /nologo /c /DRECODE_SNAPSHOT_UNIVERSALITY_FIXTURE /DRECODE_EXCEPTION_FIXTURE_ONLY test_analyzers_integration.cpp ^
+    /Fo:test_analyzers_integration_exceptions.obj /Zi /O2 /Ob0 /Oi- /Oy- /GS- /GR- /EHsc /GL- /Gy- /Gw- ^
+    /Zc:inline- /MT /W4 /WX /Brepro
+if errorlevel 1 exit /b 1
+
+link /nologo test_analyzers_integration.obj test_analyzers_integration_exceptions.obj test_analyzers_integration.res kernel32.lib user32.lib ^
     libcmt.lib libucrt.lib libvcruntime.lib bufferoverflowU.lib ^
     /OUT:test_analyzers_integration.exe /PDB:test_analyzers_integration.pdb /DEBUG:FULL ^
     /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:REF /OPT:NOICF ^
@@ -59,8 +65,8 @@ if not exist test_analyzers_integration.pdb (
     exit /b 1
 )
 
-del /q test_analyzers_integration_core.obj test_analyzers_integration.obj test_analyzers_integration.res >nul 2>&1
+del /q test_analyzers_integration_core.obj test_analyzers_integration.obj test_analyzers_integration_exceptions.obj test_analyzers_integration.res >nul 2>&1
 del /q test_analyzers_integration_core.lib test_analyzers_integration_core.exp >nul 2>&1
 del /q test_analyzers_integration.lib test_analyzers_integration.exp vc140.pdb >nul 2>&1
-echo Built test_analyzers_integration_core.exe and test_analyzers_integration.exe with matching PDB files
+echo Built analyzer integration and snapshot-universality fixtures with matching PDB files
 exit /b 0

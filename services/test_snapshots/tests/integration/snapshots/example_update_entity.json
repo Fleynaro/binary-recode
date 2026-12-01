@@ -169,15 +169,15 @@
     },
     {
       "cellId": "target.memory.0.cell.0",
-      "hex": "60c32dd0f77f0000"
+      "hex": "60e34115f77f0000"
     },
     {
       "cellId": "target.memory.1.cell.0",
-      "hex": "90212dd0f77f0000"
+      "hex": "b0214115f77f0000"
     },
     {
       "cellId": "target.memory.1.cell.1",
-      "hex": "b0202dd0f77f0000"
+      "hex": "d0204115f77f0000"
     },
     {
       "cellId": "target.memory.2.cell.0",
@@ -229,15 +229,15 @@
     "values": [
       {
         "cellId": "target.memory.0.cell.0",
-        "hex": "60c32dd0f77f0000"
+        "hex": "60e34115f77f0000"
       },
       {
         "cellId": "target.memory.1.cell.0",
-        "hex": "90212dd0f77f0000"
+        "hex": "b0214115f77f0000"
       },
       {
         "cellId": "target.memory.1.cell.1",
-        "hex": "b0202dd0f77f0000"
+        "hex": "d0204115f77f0000"
       },
       {
         "cellId": "target.memory.2.cell.0",
@@ -252,5 +252,5 @@
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-c93bea7760f779ba.schema.json"
+  "schemaPath": "schemas/example_update_entity.schema.json"
 }

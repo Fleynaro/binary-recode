@@ -8,6 +8,7 @@ module;
 export module analyzer_test_support;
 
 export import analyzer;
+import analyzer_pdb_universal;
 import std;
 
 // The support library also exports inline fixture helpers to test module
@@ -43,6 +44,29 @@ export namespace recode::analyzer::tests {
 [[nodiscard]] GHIDRA_ANALYZER_TEST_MODULE_EXPORT AnalysisContext load_fixture(std::string_view fixture) {
     const std::string executable_name = "test_" + std::string(fixture) + ".exe";
     return load_fixture(fixture, executable_name);
+}
+
+/// Resolves a named procedure in the adjacent PDB without adding a symbol or function to the analysis context.
+/// @param context PE-backed analysis context whose input executable has the sibling PDB.
+/// @param procedure_name Exact readable CodeView procedure name.
+/// @return Preferred virtual address for the PDB procedure, or no value if the PDB/name/section is unavailable.
+[[nodiscard]] GHIDRA_ANALYZER_TEST_MODULE_EXPORT std::optional<Address>
+find_pdb_function_address(const AnalysisContext& context, std::string_view procedure_name) {
+    auto pdb_path = context.image().source_path();
+    pdb_path.replace_extension(".pdb");
+    const auto pdb = recode::pdb::universal::PdbReader::parse(pdb_path);
+    if (!pdb)
+        return std::nullopt;
+    const auto procedure = std::ranges::find_if(pdb->symbols, [procedure_name](const auto& symbol) {
+        return symbol.function && symbol.name == procedure_name;
+    });
+    if (procedure == pdb->symbols.end() || procedure->section == 0U ||
+        procedure->section > context.image().sections().size())
+        return std::nullopt;
+    const auto& section = context.image().sections()[procedure->section - 1U];
+    const auto rva = static_cast<std::uint64_t>(section.virtual_address) + procedure->offset;
+    const auto address = context.image().rva_to_va(static_cast<pe::Rva>(rva));
+    return address ? std::optional<Address>{*address} : std::nullopt;
 }
 
 /// Materializes every executable byte before running a Ghidra-equivalent analyzer fixture.

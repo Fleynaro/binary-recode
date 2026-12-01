@@ -122,6 +122,7 @@ private:
             return options.function_start_search;
         if (analyzer_name == "Function Start Search After Code") return options.function_start_after_code;
         if (analyzer_name == "Function Start Search After Data") return options.function_start_after_data;
+        if (analyzer_name == "Undefined Function Coverage") return options.undefined_function_coverage;
         if (analyzer_name == "Non-Returning Functions - Known") return options.known_non_returning_functions;
         if (analyzer_name == "Non-Returning Functions - Discovered") return options.discovered_non_returning_functions;
         if (analyzer_name == "PDB MSDIA") return options.pdb_msdia;
@@ -643,7 +644,7 @@ public:
             context_.clear_pending_events();
             for (const auto& analyzer : registry_.analyzers()) {
                 try {
-                    analyzer->analysis_ended(context_, true);
+                    analyzer->analysis_ended(context_, true, cancellation_);
                 } catch (const std::exception&) {
                     analysis_span.exception("std.exception", "analysis_ended exception details omitted");
                     telemetry::log(telemetry::Severity::error, "analyzer", "Analyzer end callback failed after cancellation",
@@ -704,7 +705,7 @@ public:
             // their analysis graph is invalid.
             for (const auto& analyzer : registry_.analyzers()) {
                 try {
-                    analyzer->analysis_ended(context_, false);
+                    analyzer->analysis_ended(context_, false, cancellation_);
                 } catch (const std::exception& error) {
                     result.errors.push_back(analyzer->descriptor().name + ": analysis-ended: " + error.what());
                     telemetry::log(telemetry::Severity::error, "analyzer", "Analyzer end callback failed after setup rejection",
@@ -2554,14 +2555,18 @@ public:
                     jsonl_invocation_id = jsonl_trace->begin_invocation(
                         analyzer_name, descriptor.priority, triggers, callback_methods, {}, trace_counts, false);
                 }
-                analyzer->analysis_ended(context_, result.cancelled);
+                analyzer->analysis_ended(context_, result.cancelled, cancellation_);
                 const auto finalization_elapsed = std::chrono::steady_clock::now() - finalization_started;
+                if (cancellation_.is_cancelled()) {
+                    result.cancelled = true;
+                    result.completed = false;
+                }
                 if (progress_entry != analyzer_progress.end() &&
                     progress_entry->state != AnalyzerProgressState::disabled) {
                     add_progress_duration(*progress_entry, finalization_elapsed);
                 }
-                finalization_span.result("ok");
-                finish_jsonl_finalization(result.cancelled ? "completed_after_cancel" : "completed");
+                finalization_span.result(cancellation_.is_cancelled() ? "cancelled" : "ok");
+                finish_jsonl_finalization(cancellation_.is_cancelled() ? "cancelled" : "completed");
             } catch (const std::exception& error) {
                 const auto finalization_elapsed = std::chrono::steady_clock::now() - finalization_started;
                 finalization_span.fail("Analyzer finalization callback failed");

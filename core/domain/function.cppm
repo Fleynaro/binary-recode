@@ -81,6 +81,8 @@ struct FunctionSnapshot {
     bool listing_state_stale{};
     /// Stable namespace identity; empty denotes a legacy path-only snapshot or global scope.
     NamespaceId namespace_id;
+    /// Whether this function was inferred by the undefined-function coverage pass rather than a stronger source.
+    bool undefined{};
 };
 
 /// Finds the indexes of instructions owned by one function without building a project-wide reverse membership map.

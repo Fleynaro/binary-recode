@@ -3400,7 +3400,7 @@ struct ProjectSymbolCatalogAccess final {
 /// Converts named project data symbols into native global symbols without assigning unsupported type identities.
 /// @param symbols Revision-pinned project symbols to consider for C output.
 /// @param data_types Canonical type descriptors used to supply declared global type and extent.
-/// @param data_objects Typed data extents that can supply the full storage size when one starts at a named symbol.
+/// @param data_objects Request-scoped typed extents; selected strings may supply a native symbol even without a project name.
 /// @param address_space Address space used by the native decompiler for this image's global storage.
 /// @return One deterministic native data symbol per address, preferring the strongest primary project name.
 [[nodiscard]] std::vector<recode::decompiler::SymbolDescription> project_data_symbol_descriptions(
@@ -3495,6 +3495,30 @@ struct ProjectSymbolCatalogAccess final {
         if (stronger_name || stable_tie_break)
             selected.insert_or_assign(description.address,
                                       std::tuple{symbol.primary, symbol.source_priority, std::move(description)});
+    }
+
+    // Selected strings can be valid pointer targets without an independent symbol row. Keep their symbol-map entry
+    // request-scoped to the data objects already selected by this function's references or observed data accesses.
+    for (const auto& data_object : data_objects) {
+        if (!data_object.string_value || data_object.selection != core::CandidateSelectionState::selected ||
+            data_object.range.start.space != address_space || data_object.range.end.space != address_space ||
+            data_object.range.end.offset < data_object.range.start.offset ||
+            selected.contains(data_object.range.start.offset))
+            continue;
+        const std::uint64_t extent = data_object.range.end.offset - data_object.range.start.offset;
+        if (extent >= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
+            continue;
+        const auto size = static_cast<std::uint32_t>(extent + 1U);
+
+        recode::decompiler::SymbolDescription description;
+        description.address = data_object.range.start.offset;
+        description.name = "DAT_" + hex_offset(description.address).substr(2U);
+        description.kind = recode::decompiler::SymbolKind::data;
+        description.size = size;
+        description.space = address_space.name();
+        description.string_data = true;
+        selected.emplace(description.address,
+                         std::tuple{false, std::int32_t{}, std::move(description)});
     }
 
     std::vector<recode::decompiler::SymbolDescription> result;
@@ -4145,6 +4169,19 @@ public:
                     referenced_data_targets.end());
                 span.attribute("recode.decompiler.provider.symbols.reference_target_count",
                                static_cast<std::int64_t>(referenced_data_targets.size()));
+                // GZF can preserve a selected string as a data object without a symbol at its start. Query only
+                // exact targets referenced by this function so those strings can participate in pointer recovery.
+                for (std::size_t offset{}; offset < referenced_data_targets.size(); offset += data_object_page_size) {
+                    const auto count = std::min(data_object_page_size, referenced_data_targets.size() - offset);
+                    const auto target_objects = query_->data_objects_starting_at(
+                        std::span<const core::Address>{referenced_data_targets}.subspan(offset, count), true);
+                    if (!target_objects)
+                        throw_listing_query_error("Unable to query reference-targeted string data objects",
+                                                  target_objects.error());
+                    for (const auto& object : *target_objects)
+                        if (object.string_value && object.selection == core::CandidateSelectionState::selected)
+                            exact_data_objects.push_back(object);
+                }
                 for (std::size_t offset{}; offset < referenced_data_targets.size();
                      offset += symbol_range_page_size) {
                     const auto count = std::min(symbol_range_page_size, referenced_data_targets.size() - offset);

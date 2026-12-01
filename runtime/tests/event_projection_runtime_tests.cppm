@@ -1050,7 +1050,8 @@ TEST(RuntimeInfrastructureTest, SqliteMemoryLookupCoalescesOnlyEquivalentOverlap
             return region;
         };
         const auto imported_region = make_region("memory_bytes:1", "ghidra_gzf");
-        const auto loader_region = make_region("memory-1", "pe_loader");
+        auto loader_region = make_region("memory-1", "pe_loader");
+        loader_region.headers = true;
         const std::array duplicate_events{
             make_projection_test_envelope(core::events::memory_state_changed(project, imported_region, correlation), 1U,
                                           "duplicate-memory-region-imported"),
@@ -1065,6 +1066,7 @@ TEST(RuntimeInfrastructureTest, SqliteMemoryLookupCoalescesOnlyEquivalentOverlap
         ASSERT_TRUE(selected->has_value());
         EXPECT_EQ(selected->value().range, loader_region.range);
         EXPECT_EQ(selected->value().content_object_id, loader_region.content_object_id);
+        EXPECT_TRUE(selected->value().headers);
         const auto scoped = projection_store.memory_regions_in_range(
             core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x140001000U},
                                core::Address{core::AddressSpaceId{"ram"}, 0x140001fffU}},
@@ -1080,6 +1082,59 @@ TEST(RuntimeInfrastructureTest, SqliteMemoryLookupCoalescesOnlyEquivalentOverlap
         const auto conflict = projection_store.memory_region_at(address);
         ASSERT_FALSE(conflict);
         EXPECT_EQ(conflict.error().code, core::DiagnosticCode::conflict);
+    }
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
+TEST(RuntimeInfrastructureTest, MemoryRegionRefinementUpdatesOneStableProjectionEntity) {
+    const auto directory = temporary_project_path("memory-region-refinement");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"memory-region-refinement-project"};
+    const core::CorrelationId correlation{"memory-region-refinement-correlation"};
+    {
+        storage::SqliteProjectionStore projection_store{database_path};
+        ASSERT_TRUE(projection_store.open(project));
+
+        core::MemoryRegion imported_region;
+        imported_region.id = core::EntityId{"memory_bytes:0"};
+        imported_region.range = core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x140000000U},
+                                                   core::Address{core::AddressSpaceId{"ram"}, 0x140000fffU}};
+        imported_region.name = "Headers";
+        imported_region.initialized = true;
+        imported_region.file_backed = true;
+        imported_region.provenance = "ghidra_gzf";
+        imported_region.content_object_id = std::string(64U, 'b');
+        imported_region.content_object_namespace = "project-memory";
+        imported_region.content_object_schema_version = 1U;
+        imported_region.content_object_byte_length = 0x1000U;
+
+        const auto original = core::events::memory_state_changed(project, imported_region, correlation);
+        auto refined_region = imported_region;
+        refined_region.headers = true;
+        const auto refinement = core::events::memory_state_refined(project, refined_region, correlation);
+        const auto refinement_retry = core::events::memory_state_refined(project, refined_region, correlation);
+        EXPECT_NE(original.idempotency_key, refinement.idempotency_key);
+        EXPECT_EQ(refinement.idempotency_key, refinement_retry.idempotency_key);
+
+        const std::array events{
+            make_projection_test_envelope(original, 1U, "memory-region-refinement-original"),
+            make_projection_test_envelope(refinement, 2U, "memory-region-refinement-updated"),
+        };
+        const auto persisted = projection_store.persist_batch(events);
+        ASSERT_TRUE(persisted) << persisted.error().message;
+
+        const auto selected = projection_store.memory_region_at(imported_region.range.start);
+        ASSERT_TRUE(selected) << selected.error().message;
+        ASSERT_TRUE(selected->has_value());
+        EXPECT_EQ(selected->value().id, imported_region.id);
+        EXPECT_TRUE(selected->value().headers);
+        const auto regions = projection_store.memory_regions_in_range(imported_region.range, 8U);
+        ASSERT_TRUE(regions) << regions.error().message;
+        ASSERT_EQ(regions->size(), 1U);
+        EXPECT_EQ(regions->front().content_object_id, imported_region.content_object_id);
     }
 
     std::error_code cleanup_error;
@@ -1729,6 +1784,51 @@ TEST(RuntimeInfrastructureTest, ListingCompatibilityScanLoadsEachScopeOnlyOnce) 
     // Six hundred rows cross the positional page limit, but the full scan must decode their shared scope only once.
     EXPECT_EQ(chunk_deserializations, 1U);
 
+    // Coverage reconciliation must remain available while the optional positional rank hierarchy is backfilled.
+    const auto rank_state_connection = storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(rank_state_connection) << (rank_state_connection ? "" : rank_state_connection.error().message);
+    ASSERT_TRUE((*rank_state_connection)->execute(
+        "UPDATE listing_rank_backfill_state SET ready=0 WHERE project_id='listing-compatibility-single-scan-project';"));
+
+    std::size_t streamed_listing_instruction_count{};
+    std::size_t streamed_listing_batch_count{};
+    std::size_t maximum_streamed_listing_batch{};
+    bool streamed_expected_instruction{};
+    std::optional<core::Address> previous_streamed_address;
+    std::size_t streaming_chunk_deserializations{};
+    {
+        telemetry::SpanCaptureScope captured_spans;
+        const auto streamed_listing = projection->for_each_listing_instruction_batch(
+            [&](std::span<const core::contracts::ListingQueryRecord> rows) -> core::Result<void> {
+                ++streamed_listing_batch_count;
+                maximum_streamed_listing_batch = std::max(maximum_streamed_listing_batch, rows.size());
+                for (const core::contracts::ListingQueryRecord& row : rows) {
+                    const core::Address address = row.instruction.key.address;
+                    if (previous_streamed_address && address < *previous_streamed_address)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "Sequential Listing batches are not address ordered"));
+                    previous_streamed_address = address;
+                    streamed_expected_instruction = streamed_expected_instruction ||
+                                                    address.offset == first_address;
+                    ++streamed_listing_instruction_count;
+                }
+                return {};
+            });
+        ASSERT_TRUE(streamed_listing) << (streamed_listing ? "" : streamed_listing.error().message);
+        streaming_chunk_deserializations = static_cast<std::size_t>(std::ranges::count_if(
+            captured_spans.spans(), [](const auto& span) {
+                return span.name == "storage.instruction_chunk.deserialize";
+            }));
+    }
+    EXPECT_EQ(streamed_listing_instruction_count, instruction_count);
+    EXPECT_EQ(streamed_listing_batch_count, 2U);
+    EXPECT_LE(maximum_streamed_listing_batch, core::contracts::maximum_listing_query_page_size);
+    EXPECT_TRUE(streamed_expected_instruction);
+    EXPECT_EQ(streaming_chunk_deserializations, 1U);
+    ASSERT_TRUE((*rank_state_connection)->execute(
+        "UPDATE listing_rank_backfill_state SET ready=1 WHERE project_id='listing-compatibility-single-scan-project';"));
+
     const auto boundary_query = projection_store->listing_snapshot(projection->current_revision());
     ASSERT_TRUE(boundary_query) << (boundary_query ? "" : boundary_query.error().message);
     std::vector<std::pair<std::uint64_t, std::uint32_t>> compact_boundaries;
@@ -2090,9 +2190,10 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     auto recovered_coordinator =
         projections::ProjectionCoordinator{*reopened_log, recovered_projection, recovered_store, bus};
     ASSERT_TRUE(recovered_coordinator.rebuild(project));
-    // The replacement chunk is recovered from its manifest; chunk records do not become legacy instruction rows.
+    // The replacement chunk is recovered from its manifest and exposed by the compatibility instruction view.
     const auto recovered_instructions = recovered_projection->instructions();
-    EXPECT_TRUE(recovered_instructions.empty());
+    ASSERT_EQ(recovered_instructions.size(), 1U);
+    EXPECT_EQ(recovered_instructions.front().mnemonic, "ret");
     const auto recovered_instruction = recovered_projection->instruction_at(replacement.key.address);
     ASSERT_TRUE(recovered_instruction);
     EXPECT_EQ(recovered_instruction->mnemonic, "ret");
@@ -4315,6 +4416,28 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
     ASSERT_EQ(next_function_cursor_rows.size(), 1U);
     EXPECT_EQ(next_function_cursor_rows.front().key.entity, overloaded_function.key.entity);
     EXPECT_FALSE(next_function_cursor_page->has_more);
+    const core::contracts::ProjectModelFunctionCursorPageRequest first_pinned_function_page_request{
+        std::nullopt, 1U};
+    const auto first_pinned_function_page =
+        pinned->project_model_function_cursor_page(first_pinned_function_page_request);
+    ASSERT_TRUE(first_pinned_function_page)
+        << (first_pinned_function_page ? "" : first_pinned_function_page.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_function_cursor_page(
+        *first_pinned_function_page, first_pinned_function_page_request));
+    ASSERT_EQ(first_pinned_function_page->functions.size(), 1U);
+    EXPECT_EQ(first_pinned_function_page->functions.front().key.entity, function.key.entity);
+    ASSERT_TRUE(first_pinned_function_page->has_more);
+    const core::contracts::ProjectModelFunctionCursorPageRequest next_pinned_function_page_request{
+        first_pinned_function_page->next_cursor, 1U};
+    const auto next_pinned_function_page =
+        pinned->project_model_function_cursor_page(next_pinned_function_page_request);
+    ASSERT_TRUE(next_pinned_function_page)
+        << (next_pinned_function_page ? "" : next_pinned_function_page.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_function_cursor_page(
+        *next_pinned_function_page, next_pinned_function_page_request));
+    ASSERT_EQ(next_pinned_function_page->functions.size(), 1U);
+    EXPECT_EQ(next_pinned_function_page->functions.front().key.entity, overloaded_function.key.entity);
+    EXPECT_FALSE(next_pinned_function_page->has_more);
     const core::contracts::ProjectModelAddressPageRequest symbol_address_page_request{
         core::contracts::ProjectModelAddressPageKind::symbols,
         core::AddressRange{core::Address{core::AddressSpaceId{"register"}, 0x200U},
@@ -4449,6 +4572,22 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
     EXPECT_EQ(function_owners->front().function.key.entity, function.key.entity);
     EXPECT_EQ(function_owners->back().address_index, 2U);
     EXPECT_EQ(function_owners->back().function.key.entity, function.key.entity);
+    const auto function_owner_flags = pinned->function_owner_flags_batch(owner_addresses);
+    ASSERT_TRUE(function_owner_flags) << (function_owner_flags ? "" : function_owner_flags.error().message);
+    EXPECT_EQ(*function_owner_flags, (std::vector<std::uint8_t>{1U, 0U, 1U}));
+    const std::array function_entry_addresses{
+        function.key.entry, function.key.entry,
+        core::Address{function.key.entry.space, 0xDEADBEEFU},
+        core::Address{core::AddressSpaceId{"other"}, function.key.entry.offset}};
+    const auto function_entry_flags = pinned->function_entry_flags_batch(function_entry_addresses);
+    ASSERT_TRUE(function_entry_flags)
+        << (function_entry_flags ? "" : function_entry_flags.error().message);
+    EXPECT_EQ(*function_entry_flags, (std::vector<std::uint8_t>{1U, 1U, 0U, 0U}));
+    std::array<core::Address, core::contracts::maximum_function_entry_flags_batch_size + 1U>
+        oversized_function_entry_addresses;
+    for (auto& address : oversized_function_entry_addresses)
+        address = function.key.entry;
+    EXPECT_FALSE(pinned->function_entry_flags_batch(oversized_function_entry_addresses));
     const auto containing_function = pinned->function_containing(
         core::Address{function.key.entry.space, function.key.entry.offset + 1U});
     ASSERT_TRUE(containing_function);
@@ -5073,6 +5212,7 @@ TEST(RuntimeInfrastructureTest, SqliteFunctionProjectionBatchUpdatesCurrentIndex
     moved.name = "after_batch_name";
     moved.namespace_name = "after";
     moved.namespace_id = core::NamespaceId{"namespace-after"};
+    moved.undefined = true;
     moved.body = {};
     moved.body.add(core::AddressRange{moved.key.entry, core::Address{ram, 0x2002U}});
     moved.body.add(core::AddressRange{core::Address{ram, 0x2010U}, core::Address{ram, 0x2014U}});
@@ -5149,6 +5289,22 @@ TEST(RuntimeInfrastructureTest, SqliteFunctionProjectionBatchUpdatesCurrentIndex
     EXPECT_EQ(name_index->front()[0], "after_batch_name");
     EXPECT_EQ(name_index->front()[1], "after");
     EXPECT_EQ(name_index->front()[2], "function-batch-second");
+    const auto undefined_state = query_rows(
+        "SELECT f.undefined,n.is_undefined FROM functions f JOIN function_current_by_name n "
+        "ON n.entity_id=f.entity_id WHERE n.project_id=? AND n.entity_id=?;",
+        {project.value(), "batched-function"});
+    ASSERT_TRUE(undefined_state);
+    ASSERT_EQ(undefined_state->size(), 1U);
+    EXPECT_EQ(undefined_state->front()[0], "1");
+    EXPECT_EQ(undefined_state->front()[1], "1");
+    const auto undefined_plan = query_rows(
+        "EXPLAIN QUERY PLAN SELECT entity_id FROM function_current_by_name INDEXED BY "
+        "function_current_by_undefined WHERE project_id=? AND is_undefined=1;",
+        {project.value()});
+    ASSERT_TRUE(undefined_plan);
+    EXPECT_TRUE(std::ranges::any_of(*undefined_plan, [](const auto& row) {
+        return row.size() >= 4U && row[3].find("function_current_by_undefined") != std::string::npos;
+    }));
     const auto stale_name_count = query_count(
         "SELECT COUNT(*) FROM function_current_by_name WHERE project_id=? AND name=?;",
         {project.value(), "before_batch_name"});

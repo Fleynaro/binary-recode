@@ -98,9 +98,14 @@ TEST(AnalysisCoordinatorRetry, FailedCompletionMarkerClosesStartedRun) {
     recode::observability::telemetry::Span span{
         "test.analysis_coordinator_terminal", core::OperationId{"terminal-marker-test"},
         recode::observability::telemetry::SpanKind::internal, "analysis"};
+    // These lifecycle-only fixtures do not execute analyzer memory reads.
+    const auto no_memory_provider = [](auto) {
+        return std::shared_ptr<const core::contracts::IMemoryProvider>{};
+    };
     const auto result = recode::runtime::project::analysis::AnalysisCoordinator::run(
-        config, state, next_operation, *log, scheduler, {}, projection, {}, {}, std::nullopt,
-        core::OperationId{"terminal-marker-test"}, span, no_op, no_op, commit, std::nullopt, false);
+        config, state, next_operation, *log, scheduler, {}, projection, {}, std::nullopt,
+        core::OperationId{"terminal-marker-test"}, span, no_op, no_op, commit, no_memory_provider,
+        std::nullopt, false);
 
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().code, core::DiagnosticCode::conflict);
@@ -164,11 +169,15 @@ TEST(AnalysisCoordinatorRetry, ClosingProjectClosesStartedRunAsCancelled) {
     recode::observability::telemetry::Span span{
         "test.analysis_coordinator_closing", core::OperationId{"closing-run-test"},
         recode::observability::telemetry::SpanKind::internal, "analysis"};
+    // These lifecycle-only fixtures do not execute analyzer memory reads.
+    const auto no_memory_provider = [](auto) {
+        return std::shared_ptr<const core::contracts::IMemoryProvider>{};
+    };
 
     const auto result = recode::runtime::project::analysis::AnalysisCoordinator::run(
-        config, state, next_operation, *log, scheduler, {}, projection, {}, {}, std::nullopt,
+        config, state, next_operation, *log, scheduler, {}, projection, {}, std::nullopt,
         core::OperationId{"closing-run-test"}, span, unlock_and_request_close, relock, commit,
-        std::nullopt, false, 0U, operation);
+        no_memory_provider, std::nullopt, false, 0U, operation);
 
     ASSERT_FALSE(result);
     EXPECT_TRUE(result.error().code == core::DiagnosticCode::project_closed ||

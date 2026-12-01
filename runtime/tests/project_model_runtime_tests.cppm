@@ -19,6 +19,9 @@ import recode.runtime.projections.software_model;
 import recode.runtime.projections.software_model.query;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.storage.projection;
+import recode.runtime.storage.listing.instruction_chunk;
+import recode.runtime.storage.listing.instruction_chunk_publisher;
+import recode.runtime.storage.objects.store;
 import recode.runtime.storage.retained_blob_store;
 import recode.observability.telemetry;
 import recode.runtime.workers.pool;
@@ -91,6 +94,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelFunctionPartitionTracksExactRowAndIg
     const auto stale_content = analysis::validate_analyzer_read_set_currentness(read_set, *changed_view);
     ASSERT_FALSE(stale_content);
     EXPECT_EQ(stale_content.error().code, core::DiagnosticCode::conflict);
+
 }
 
 /// Verifies exact instruction rows distinguish absence, bytes, and semantics while ignoring other addresses.
@@ -149,6 +153,64 @@ TEST(RuntimeInfrastructureTest, ProjectModelInstructionPartitionTracksExactRowCo
     const auto stale_content = analysis::validate_analyzer_read_set_currentness(read_set, *changed_view);
     ASSERT_FALSE(stale_content);
     EXPECT_EQ(stale_content.error().code, core::DiagnosticCode::conflict);
+
+    const auto changed_instruction = changed_view->instruction_at(address);
+    ASSERT_TRUE(changed_instruction);
+    EXPECT_EQ(changed_instruction->assembly, "mov rax, rcx");
+}
+
+/// Verifies the pinned SQLite Listing query reports exact instruction boundaries in a bounded address batch.
+TEST(RuntimeInfrastructureTest, ProjectModelListingInstructionFlagsMatchExactStarts) {
+    const auto directory = temporary_project_path("listing-instruction-flags");
+    const core::ProjectId project_id{"listing-instruction-flags-project"};
+    const core::CorrelationId correlation{"listing-instruction-flags-correlation"};
+    const core::AddressSpaceId ram_space{"ram"};
+    constexpr std::uint64_t instruction_address{0x140001000U};
+    constexpr std::uint64_t scope_start =
+        instruction_address - instruction_address % recode::runtime::storage::listing::instruction_chunk_scope_size;
+    constexpr std::uint64_t scope_end =
+        scope_start + recode::runtime::storage::listing::instruction_chunk_scope_size - 1U;
+    auto object_store = recode::runtime::storage::objects::ObjectStore::open(directory / "objects");
+    ASSERT_TRUE(object_store) << (object_store ? "" : object_store.error().message);
+    auto event_log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(event_log) << (event_log ? "" : event_log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        directory / "projection.sqlite", storage::SqliteConnectionOptions{}, *object_store);
+    ASSERT_TRUE(projection_store->open(project_id));
+    auto projection =
+        std::make_shared<projections::SoftwareModelProjection>(project_id, projection_store, *object_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*event_log, projection, projection_store, bus};
+
+    core::Instruction instruction;
+    instruction.key = core::InstructionKey{core::EntityId{"listing-instruction-flags-instruction"},
+                                           core::Address{ram_space, instruction_address}};
+    instruction.length = 2U;
+    instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x48U, 0x89U}};
+    instruction.mnemonic = "mov";
+    instruction.assembly = "mov rax, rbx";
+    instruction.provenance = "listing-instruction-flags-test";
+    const recode::runtime::storage::listing::InstructionChunkHeader header{ram_space,
+                                                                           "listing-instruction-flags-module",
+                                                                           scope_start,
+                                                                           scope_end,
+                                                                           "listing-instruction-flags-producer",
+                                                                           "listing-instruction-flags-candidate",
+                                                                           std::string(64U, 'a'),
+                                                                           "listing-instruction-flags-decoder-v1-" +
+                                                                               std::string(64U, 'b')};
+    auto publication = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project_id, header, std::span{&instruction, 1U},
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(publication) << (publication ? "" : publication.error().message);
+    ASSERT_TRUE(coordinator.commit(project_id, std::span{&*publication, 1U}));
+
+    const std::array addresses{core::Address{ram_space, instruction_address},
+                               core::Address{ram_space, instruction_address + 1U},
+                               core::Address{ram_space, instruction_address + 2U}};
+    const auto flags = projection->pinned_snapshot()->listing_instruction_flags_batch(addresses);
+    ASSERT_TRUE(flags) << (flags ? "" : flags.error().message);
+    EXPECT_EQ(*flags, (std::vector<std::uint8_t>{1U, 0U, 0U}));
 }
 
 /// Verifies project-model scope keys round-trip exactly and reject malformed or non-canonical address spellings.
@@ -492,6 +554,88 @@ TEST(RuntimeInfrastructureTest, ProjectModelEnumerationPagesAreStableAndBounded)
                                                       true};
     const auto fingerprint = analysis::current_analyzer_partition_fingerprint(read, *query);
     ASSERT_TRUE(fingerprint) << (fingerprint ? "" : fingerprint.error().message);
+}
+
+/// Verifies analysis memory-region catalogs page past one SQLite enumeration batch without exceeding the cap.
+TEST(RuntimeInfrastructureTest, ProjectMemoryRegionCatalogReadsMultipleBoundedPages) {
+    constexpr std::size_t row_count{core::contracts::maximum_project_model_enumeration_page_size + 73U};
+    const core::ProjectId project_id{"memory-region-catalog-pages"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    std::vector<core::events::EventEnvelope> events;
+    events.reserve(row_count);
+    const core::AddressSpaceId ram_space{"ram"};
+    for (std::size_t index{}; index < row_count; ++index) {
+        const auto start = 0x10000U + static_cast<std::uint64_t>(index) * 0x1000U;
+        core::MemoryRegion region;
+        region.id = core::EntityId{"memory-region-" + std::to_string(index)};
+        region.range = core::AddressRange{core::Address{ram_space, start},
+                                          core::Address{ram_space, start + 0xFFFU}};
+        region.name = "section-" + std::to_string(index);
+        region.permissions = {true, false, true};
+        region.initialized = true;
+        region.provenance = "bounded-catalog-test";
+        events.push_back(make_projection_test_envelope(
+            core::events::memory_state_changed(project_id, region,
+                                               core::CorrelationId{"memory-region-catalog-pages"}),
+            index + 1U, "memory-region-event-" + std::to_string(index)));
+    }
+    ASSERT_TRUE(projection->apply_batch(events));
+
+    const auto query = projection->pinned_snapshot();
+    const auto catalog = core::contracts::read_project_memory_region_catalog(*query);
+    ASSERT_TRUE(catalog) << (catalog ? "" : catalog.error().message);
+    ASSERT_EQ(catalog->size(), row_count);
+    std::set<std::string, std::less<>> observed_ids;
+    for (const auto& region : *catalog)
+        observed_ids.emplace(region.id.value());
+    EXPECT_EQ(observed_ids.size(), row_count);
+    EXPECT_TRUE(observed_ids.contains("memory-region-0"));
+    EXPECT_TRUE(observed_ids.contains("memory-region-" + std::to_string(row_count - 1U)));
+}
+
+/// Verifies identical importer and PE-loader rows resolve to one region with the stronger header flag retained.
+TEST(RuntimeInfrastructureTest, ProjectMemoryRegionCatalogCollapsesEquivalentImportedAndLoaderRows) {
+    const core::ProjectId project_id{"memory-region-canonicalization"};
+    const core::CorrelationId correlation{"memory-region-canonicalization"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+
+    core::MemoryRegion imported_region;
+    imported_region.id = core::EntityId{"memory_bytes:0"};
+    imported_region.range = core::AddressRange{
+        core::Address{core::AddressSpaceId{"ram"}, 0x140000000U},
+        core::Address{core::AddressSpaceId{"ram"}, 0x1400003FFU}};
+    imported_region.name = "Headers";
+    imported_region.permissions = core::MemoryPermissions{true, false, false};
+    imported_region.initialized = true;
+    imported_region.file_backed = true;
+    imported_region.provenance = "ghidra_gzf";
+    imported_region.content_object_id = std::string(64U, 'a');
+    imported_region.content_object_namespace = "project-memory";
+    imported_region.content_object_schema_version = 1U;
+    imported_region.content_object_byte_length = 0x400U;
+
+    core::MemoryRegion loader_region = imported_region;
+    loader_region.id = core::EntityId{"memory-0"};
+    loader_region.headers = true;
+    loader_region.provenance = "pe_loader";
+
+    const std::array events{
+        make_projection_test_envelope(
+            core::events::memory_state_changed(project_id, imported_region, correlation), 1U,
+            "canonical-imported-memory-region"),
+        make_projection_test_envelope(
+            core::events::memory_state_changed(project_id, loader_region, correlation), 2U,
+            "canonical-loader-memory-region"),
+    };
+    ASSERT_TRUE(projection->apply_batch(events));
+
+    const auto snapshot = projection->pinned_snapshot();
+    const auto catalog = core::contracts::read_project_memory_region_catalog(*snapshot);
+    ASSERT_TRUE(catalog) << (catalog ? "" : catalog.error().message);
+    ASSERT_EQ(catalog->size(), 1U);
+    EXPECT_EQ(catalog->front().range, loader_region.range);
+    EXPECT_TRUE(catalog->front().headers);
+    EXPECT_EQ(catalog->front().content_object_id, loader_region.content_object_id);
 }
 
 /// Verifies malformed page identity, counts, row variants, and limits fail closed before a fingerprint is trusted.

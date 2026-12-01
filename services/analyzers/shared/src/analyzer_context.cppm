@@ -303,6 +303,14 @@ private:
         return checked_add(address, static_cast<std::uint64_t>(length - 1));
     }
 
+    /// Promotes common decoder flow facts to the compact persisted Listing scan record.
+    [[nodiscard]] static ProjectCoverageInstruction project_coverage_instruction(Address address, std::uint32_t length,
+                                                                                   bool call_flow,
+                                                                                   bool has_fallthrough) {
+        const auto fallthrough = has_fallthrough ? checked_add(address, length) : std::nullopt;
+        return ProjectCoverageInstruction{address, length, call_flow, fallthrough};
+    }
+
     /// Number of low address bits used to group exact instruction intervals into 4 KiB overlap-query pages.
     static constexpr unsigned int instruction_overlap_page_shift = 12U;
 
@@ -631,7 +639,7 @@ private:
         }
         if (operand.value) {
             const Address target = *operand.value;
-            if (image_.find_memory_region(target) ||
+            if (image_->find_memory_region(target) ||
                 std::ranges::any_of(instruction.pcode, [target](const auto& operation) {
                     if (operation.output && is_target_memory_location(*operation.output, target)) {
                         return true;
@@ -2601,7 +2609,7 @@ private:
     /// Seeds provisional functions from PE exception/unwind metadata.
     void seed_provider_functions(bool notify_analyzers = true) {
         // Index the exact PE rows because chained unwind records name their parent by its complete table tuple.
-        const auto& runtime_functions = image_.exception_functions();
+        const auto& runtime_functions = image_->exception_functions();
         std::map<pe::Rva, const pe::RuntimeFunction*> runtime_by_begin;
         for (const auto& runtime : runtime_functions) {
             runtime_by_begin.try_emplace(runtime.begin_rva, std::addressof(runtime));
@@ -2654,7 +2662,7 @@ private:
             if (runtime.chained_function) {
                 continue;
             }
-            if (!image_.is_executable(runtime.begin_va) || functions_.contains(runtime.begin_va)) {
+            if (!image_->is_executable(runtime.begin_va) || functions_.contains(runtime.begin_va)) {
                 continue;
             }
             std::optional<Address> provider_end;
@@ -2666,7 +2674,7 @@ private:
             SymbolSource function_name_source = SymbolSource::default_source;
             if (const auto exported = exported_function_name_indices_.find(runtime.begin_va);
                 exported != exported_function_name_indices_.end()) {
-                const auto& symbol = image_.exported_symbols()[exported->second];
+                const auto& symbol = image_->exported_symbols()[exported->second];
                 function_name = symbol.name.value_or("Ordinal_" + std::to_string(symbol.ordinal));
                 function_name_source = SymbolSource::imported;
                 ++artifact_statistics_.named_functions;
@@ -2690,7 +2698,7 @@ private:
         }
     }
 
-    pe::LoadedPeImage image_;
+    std::shared_ptr<pe::LoadedPeImage> image_;
     /// Resolved SLA path retained so read-only analyzer workers can own independent decoder runtimes.
     std::filesystem::path decoder_specification_path_;
     mutable sleigh_runtime::Decoder decoder_;
@@ -2700,6 +2708,8 @@ private:
     std::string analyzer_cache_configuration_identity_;
     sleigh_runtime::ProcessorContext processor_context_;
     AnalysisOptions options_;
+    /// Bounded project-query readers for persisted facts consulted by analyzers on repeated runs.
+    std::shared_ptr<const ProjectModelReadSource> project_model_read_source_;
     /// Whether later function commits also allocate a tree node for every byte in their normalized body ranges.
     bool materialize_function_body_bytes_{true};
     /// Optional synchronous observer used by diagnostic tools to verify mutations before later dispatch.
@@ -2922,14 +2932,14 @@ private:
     /// bound); default ASCII decoding uses UTF-8 replacement glyphs for non-ASCII bytes without changing byte extents.
     /// @sideeffects Adds pre-analysis loader string/data records and coalesced data events; telemetry is stage-level.
     void import_pe_export_string_listing() {
-        const auto& exports = image_.exports();
+        const auto& exports = image_->exports();
         if (!exports) {
             return;
         }
         using namespace recode::observability;
         telemetry::Span span{"pe_loader.export_string_markup", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "pe_loader"};
-        const Address base = image_.optional_header().image_base;
+        const Address base = image_->optional_header().image_base;
         std::size_t created{};
         std::size_t duplicates{};
         std::size_t rejected{};
@@ -2974,7 +2984,7 @@ private:
                 if (!position) {
                     break;
                 }
-                const auto bytes = image_.read_memory_window(*position, maximum_bytes - consumed);
+                const auto bytes = image_->read_memory_window(*position, maximum_bytes - consumed);
                 if (!bytes || bytes->empty()) {
                     break;
                 }
@@ -2996,12 +3006,12 @@ private:
                 }
                 consumed += bytes->size();
             }
-            if (size == 0U || !image_.find_memory_region(*address, size) ||
+            if (size == 0U || !image_->find_memory_region(*address, size) ||
                 instruction_range_overlaps(*address, *address + size - 1U)) {
                 ++rejected;
                 return false;
             }
-            const auto region = image_.find_memory_region(*address, size);
+            const auto region = image_->find_memory_region(*address, size);
             // Constructor-owned markup permits empty C strings and already-decoded display text; analyzer
             // add_string's value-length heuristic is not a substitute for this verified raw terminator extent.
             if (!add_data(DataObject{*address, size, "TerminatedCString", value, !region->writable, false, true, 1U})) {
@@ -3029,7 +3039,7 @@ private:
                 ++rejected;
                 break;
             }
-            const auto bytes = image_.read_memory_window(*slot, 4U);
+            const auto bytes = image_->read_memory_window(*slot, 4U);
             if (!bytes || bytes->size() != 4U) {
                 ++rejected;
                 break;
@@ -3062,7 +3072,7 @@ private:
         using namespace recode::observability;
         telemetry::Span span{"pe_loader.header_listing_markup", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "pe_loader"};
-        const Address image_base = image_.optional_header().image_base;
+        const Address image_base = image_->optional_header().image_base;
         std::size_t created_count{};
         std::size_t rejected_count{};
         /// Places one mapped header structure, preserving Ghidra's best-effort CHECK_FOR_SPACE failure semantics.
@@ -3078,7 +3088,7 @@ private:
                 ++rejected_count;
                 return false;
             }
-            const auto region = image_.find_memory_region(*address, size);
+            const auto region = image_->find_memory_region(*address, size);
             if (!region ||
                 !add_data(DataObject{*address, size, std::move(type), {}, !region->writable})) {
                 ++rejected_count;
@@ -3086,7 +3096,7 @@ private:
             }
             ++created_count;
             if (string_width != 0U) {
-                const auto bytes = image_.read_memory_window(*address, string_width);
+                const auto bytes = image_->read_memory_window(*address, string_width);
                 if (!bytes || bytes->size() != string_width) {
                     ++rejected_count;
                     return false;
@@ -3114,22 +3124,22 @@ private:
             return true;
         };
 
-        const auto nt_offset = image_.dos_header().e_lfanew;
+        const auto nt_offset = image_->dos_header().e_lfanew;
         std::uint32_t dos_size = 64U;
         if (nt_offset < 0x10000U) {
             // DOSHeader.parse reads the intervening program only below its explicit 64 KiB cutoff.
             dos_size = std::max(dos_size, nt_offset);
-            if (const auto& rich = image_.rich_header(); rich && rich->size != 0U && dos_size > 64U) {
+            if (const auto& rich = image_->rich_header(); rich && rich->size != 0U && dos_size > 64U) {
                 // PortableExecutable.decrementStub prevents the DOS datatype from consuming the Rich table.
                 dos_size = static_cast<std::uint32_t>(std::max<std::uint64_t>(64U, rich->offset));
             }
         }
         static_cast<void>(place_header(0U, dos_size, "IMAGE_DOS_HEADER", 2U));
-        if (const auto& rich = image_.rich_header(); rich && rich->size != 0U) {
+        if (const auto& rich = image_->rich_header(); rich && rich->size != 0U) {
             static_cast<void>(place_header(rich->offset, rich->size, "IMAGE_RICH_HEADER"));
         }
 
-        const auto& optional = image_.optional_header();
+        const auto& optional = image_->optional_header();
         // OptionalHeader clamps out-of-range signed directory counts to its original sixteen-entry maximum.
         const auto directory_count = std::min(optional.number_of_rva_and_sizes, 16U);
         const std::uint32_t optional_prefix_size = optional.pe32_plus ? 112U : 96U;
@@ -3138,13 +3148,13 @@ private:
                                        optional.pe32_plus ? "IMAGE_NT_HEADERS64" : "IMAGE_NT_HEADERS32", 4U));
 
         const std::uint64_t section_table_offset = static_cast<std::uint64_t>(nt_offset) + 4U + 20U +
-                                                   image_.coff_header().size_of_optional_header;
-        for (std::size_t index = 0U; index < image_.sections().size(); ++index) {
+                                                   image_->coff_header().size_of_optional_header;
+        for (std::size_t index = 0U; index < image_->sections().size(); ++index) {
             static_cast<void>(place_header(section_table_offset + index * 40U, 40U, "IMAGE_SECTION_HEADER", 8U));
         }
         span.attribute("recode.pe.headers.created_count", static_cast<std::int64_t>(created_count));
         span.attribute("recode.pe.headers.rejected_count", static_cast<std::int64_t>(rejected_count));
-        span.attribute("recode.pe.headers.section_count", static_cast<std::int64_t>(image_.sections().size()));
+        span.attribute("recode.pe.headers.section_count", static_cast<std::int64_t>(image_->sections().size()));
         span.attribute("recode.pe.headers.string_component_count", static_cast<std::int64_t>(string_component_count_));
         span.result(rejected_count == 0U ? "completed" : "partial");
     }
@@ -3156,13 +3166,13 @@ private:
         using namespace recode::observability;
         telemetry::Span span{"pe_loader.control_flow_guard_markup", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "pe_loader"};
-        const auto& load_config = image_.load_config();
+        const auto& load_config = image_->load_config();
         if (!load_config) {
             span.result("no_load_config");
             return;
         }
 
-        const std::uint32_t pointer_width = image_.optional_header().pe32_plus ? 8U : 4U;
+        const std::uint32_t pointer_width = image_->optional_header().pe32_plus ? 8U : 4U;
         std::size_t pointer_slot_count{};
         std::size_t resolved_pointer_count{};
         std::size_t created_function_count{};
@@ -3175,7 +3185,7 @@ private:
 
             // Ghidra first defines a pointer CodeUnit even when the pointer value later proves unreadable.
             static_cast<void>(add_data(DataObject{pointer_slot, pointer_width, "pointer"}));
-            const auto pointer_bytes = image_.read_memory(pointer_slot, pointer_width);
+            const auto pointer_bytes = image_->read_memory(pointer_slot, pointer_width);
             if (!pointer_bytes) {
                 ++unreadable_pointer_count;
                 return;
@@ -3217,23 +3227,23 @@ private:
     /// @remarks `ImageRuntimeFunctionEntries_X86.markup()` creates one 12-byte data row per runtime function; its
     ///          IBO32 fields at offsets 0 and 8 create loader-owned DATA references before analyzer callbacks run.
     void import_amd64_runtime_function_listing() {
-        if (image_.coff_header().machine != pe::Machine::amd64 || !image_.optional_header().pe32_plus) {
+        if (image_->coff_header().machine != pe::Machine::amd64 || !image_->optional_header().pe32_plus) {
             // The 12-byte IMAGE_RUNTIME_FUNCTION_ENTRY contract is specific to the AMD64 PE exception table.
             return;
         }
 
-        const auto directory = std::ranges::find(image_.data_directories(), pe::DirectoryIndex::exception_table,
+        const auto directory = std::ranges::find(image_->data_directories(), pe::DirectoryIndex::exception_table,
                                                  &pe::DataDirectory::index);
-        const auto& runtime_functions = image_.exception_functions();
+        const auto& runtime_functions = image_->exception_functions();
         constexpr std::uint32_t runtime_function_row_size = 12U;
-        if (directory == image_.data_directories().end() || directory->size == 0U ||
+        if (directory == image_->data_directories().end() || directory->size == 0U ||
             directory->size % runtime_function_row_size != 0U ||
             directory->size / runtime_function_row_size != runtime_functions.size()) {
             // A malformed, hybrid, or unsupported row layout must not be reinterpreted as ordinary AMD64 metadata.
             return;
         }
 
-        const auto directory_start = checked_add(image_.optional_header().image_base, directory->rva);
+        const auto directory_start = checked_add(image_->optional_header().image_base, directory->rva);
         if (!directory_start) {
             // PE validation normally guarantees this sum; keep loader-model construction safe if that contract changes.
             return;
@@ -3242,7 +3252,7 @@ private:
         for (std::size_t index = 0; index < runtime_functions.size(); ++index) {
             const auto row_offset = static_cast<std::uint64_t>(index) * runtime_function_row_size;
             const auto row_start = checked_add(*directory_start, row_offset);
-            if (!row_start || !image_.find_memory_region(*row_start, runtime_function_row_size)) {
+            if (!row_start || !image_->find_memory_region(*row_start, runtime_function_row_size)) {
                 // Ghidra's loader logs and skips a row whose complete structure cannot be placed in mapped memory.
                 continue;
             }
@@ -3717,23 +3727,32 @@ public:
 
     /// Creates a context from an already validated PE image and compiled SLA, including loader-owned Listing facts.
     /// Throws `std::runtime_error` when the decoder cannot load the SLA.
-    /// @param image Validated executable contents and PE metadata owned for the analysis lifetime.
+    /// @param image Validated executable contents and PE metadata transferred into shared ownership.
     /// @param sla_path Compiled decoder specification path; its content digest and PE machine form proposal provenance.
     /// @post PE headers/export CStrings, AMD64 `.pdata` structures and IBO32 DATA references precede callbacks.
     AnalysisContext(pe::LoadedPeImage image, std::filesystem::path sla_path)
-        : image_(std::move(image)), decoder_specification_path_(sleigh_runtime::resolve_sla_path(sla_path)),
+        : AnalysisContext(std::make_shared<pe::LoadedPeImage>(std::move(image)), std::move(sla_path)) {}
+
+    /// Creates a context that shares a session-cached metadata image without copying parser-owned tables.
+    /// The caller may rebind its ProjectMemoryProvider before construction and must release that callback afterwards.
+    /// @param image Validated image metadata shared with the owning project session.
+    /// @param sla_path Compiled decoder specification path used to construct the read-only decoder.
+    AnalysisContext(std::shared_ptr<pe::LoadedPeImage> image, std::filesystem::path sla_path)
+        : image_(image ? std::move(image)
+                       : throw std::invalid_argument("AnalysisContext requires a validated PE image")),
+          decoder_specification_path_(sleigh_runtime::resolve_sla_path(sla_path)),
           decoder_(decoder_specification_path_),
-          decoder_identity_(decoder_identity_for(decoder_, image_.coff_header().machine)), processor_context_({}) {
+          decoder_identity_(decoder_identity_for(decoder_, image_->coff_header().machine)), processor_context_({}) {
         // PE language defaults are part of processor context, not instruction bytes. The x86 pspec explicitly sets
         // addrsize/opsize for both modes; omitting its 32-bit defaults decodes PUSH imm32 as a 16-bit instruction and
         // corrupts every subsequent boundary until control flow happens to resynchronize.
-        if (image_.coff_header().machine == pe::Machine::amd64) {
+        if (image_->coff_header().machine == pe::Machine::amd64) {
             processor_context_.values = {{"addrsize", 2}, {"opsize", 1}, {"rexprefix", 0}, {"longMode", 1}};
-        } else if (image_.coff_header().machine == pe::Machine::i386) {
+        } else if (image_->coff_header().machine == pe::Machine::i386) {
             // x86.pspec context_data sets addrsize=1 and opsize=1; explicit zero mode flags match its 32-bit default.
             processor_context_.values = {{"addrsize", 1}, {"opsize", 1}, {"rexprefix", 0}, {"longMode", 0}};
         }
-        for (const auto& descriptor : image_.imports()) {
+        for (const auto& descriptor : image_->imports()) {
             for (const auto& symbol : descriptor.symbols) {
                 const std::string name =
                     symbol.name.empty() && symbol.ordinal ? "Ordinal_" + std::to_string(*symbol.ordinal) : symbol.name;
@@ -3746,7 +3765,7 @@ public:
                 emit(EventKind::external_added, symbol.iat_slot_va);
             }
         }
-        for (const auto& descriptor : image_.delay_imports()) {
+        for (const auto& descriptor : image_->delay_imports()) {
             for (const auto& symbol : descriptor.symbols) {
                 const std::string name =
                     symbol.name.empty() && symbol.ordinal ? "Ordinal_" + std::to_string(*symbol.ordinal) : symbol.name;
@@ -3762,7 +3781,7 @@ public:
         // PE exports are the native equivalent of Ghidra's external-entry
         // symbols: they are callable entry points outside the current local
         // call graph and are eligible for ExternalEntryFunctionAnalyzer.
-        const auto& exported_symbols = image_.exported_symbols();
+        const auto& exported_symbols = image_->exported_symbols();
         exported_function_name_indices_.reserve(exported_symbols.size());
         for (std::size_t index = 0U; index < exported_symbols.size(); ++index) {
             const auto& symbol = exported_symbols[index];
@@ -3793,7 +3812,922 @@ public:
 
     /// Returns immutable PE metadata and mapped memory.
     [[nodiscard]] const pe::LoadedPeImage& image() const noexcept {
-        return image_;
+        return *image_;
+    }
+
+    /// Installs bounded project-query readers for persisted facts consulted by repeated analyzer runs.
+    /// @param source Listing, function, and reference callbacks captured from one analysis snapshot.
+    /// @sideeffects Retains callback handles and bounded region metadata; it does not hydrate project entity rows.
+    void set_project_model_read_source(std::shared_ptr<const ProjectModelReadSource> source) noexcept {
+        project_model_read_source_ = std::move(source);
+    }
+
+    /// Returns the optional pinned project-query readers used by repeated analysis.
+    [[nodiscard]] const std::shared_ptr<const ProjectModelReadSource>& project_model_read_source() const noexcept {
+        return project_model_read_source_;
+    }
+
+    /// Returns the revision-pinned canonical project query available to compatibility analyzers.
+    /// @return The read-only project view, or null when the context is used outside a project-backed run.
+    /// @remarks Use its bounded pages and batch lookups instead of calling whole-project convenience collections.
+    [[nodiscard]] const recode::core::contracts::IProjectQuery* project_query() const noexcept {
+        return project_model_read_source_ ? project_model_read_source_->query.get() : nullptr;
+    }
+
+    /// Reports whether this context can stream the pinned Listing with its indexed outgoing-reference pages.
+    [[nodiscard]] bool has_project_instruction_reference_batches() const noexcept {
+        return project_query() != nullptr ||
+               (project_model_read_source_ && project_model_read_source_->visit_instruction_reference_batches);
+    }
+
+    /// Reports whether complete Listing rows and pinned outgoing-reference pages are available together.
+    [[nodiscard]] bool has_project_listing_instruction_reference_batches() const noexcept {
+        return project_query() != nullptr ||
+               (project_model_read_source_ && project_model_read_source_->visit_listing_record_batches &&
+                project_model_read_source_->references_from_pages);
+    }
+
+    /// Streams the sorted union of full persisted Listing instructions and instructions decoded by this run.
+    /// @param visitor Receives at most 512 short-lived views per callback; persisted pointers expire when it returns.
+    /// @return Query, boundary-validation, or visitor failure; succeeds after the complete active Listing is visited.
+    /// @remarks O(P + L) row visits for persisted Listing rows P and local rows L. It retains one bounded view batch;
+    /// it does not copy instruction bytes, operands, p-code, or the project-wide Listing into RAM.
+    [[nodiscard]] std::expected<void, std::string> visit_project_listing_instruction_view_batches(
+        const ProjectListingInstructionViewBatchVisitor& visitor) const {
+        if (!visitor)
+            return std::unexpected(std::string{"Merged full Listing scan requires a batch visitor"});
+
+        constexpr std::size_t page_limit =
+            recode::core::contracts::maximum_project_model_enumeration_page_size;
+        const recode::core::AddressSpaceId ram_space{"ram"};
+        std::vector<ProjectListingInstructionView> batch;
+        batch.reserve(page_limit);
+        std::optional<Address> last_emitted;
+        auto local = instructions_.begin();
+
+        const auto flush = [&]() -> std::expected<void, std::string> {
+            if (batch.empty())
+                return {};
+            const auto delivered = visitor(batch);
+            if (!delivered)
+                return std::unexpected(delivered.error());
+            batch.clear();
+            return {};
+        };
+        const auto append = [&](ProjectListingInstructionView view) -> std::expected<void, std::string> {
+            if ((view.persisted == nullptr) == (view.local == nullptr))
+                return std::unexpected(std::string{"Merged Listing view must identify exactly one instruction source"});
+            const auto length = view.length();
+            if (length == 0U || static_cast<Address>(length - 1U) >
+                                    std::numeric_limits<Address>::max() - view.address)
+                return std::unexpected(std::string{"Merged full Listing contains an invalid instruction boundary"});
+            if (last_emitted && view.address <= *last_emitted)
+                return std::unexpected(std::string{"Merged full Listing sources are not uniquely address ordered"});
+            last_emitted = view.address;
+            batch.push_back(view);
+            if (batch.size() == page_limit)
+                return flush();
+            return {};
+        };
+        const auto append_local = [&]() -> std::expected<void, std::string> {
+            if (local == instructions_.end())
+                return {};
+            const Address address = local->first;
+            const InstructionRecord* record = std::addressof(local->second);
+            ++local;
+            return append(ProjectListingInstructionView{address, nullptr, record});
+        };
+        const auto merge_persisted = [&](std::span<const recode::core::contracts::ListingQueryRecord> rows)
+            -> std::expected<void, std::string> {
+            if (rows.size() > page_limit)
+                return std::unexpected(std::string{"Pinned Listing exceeded its 512-row full-record bound"});
+            for (const auto& row : rows) {
+                const auto& address = row.instruction.key.address;
+                if (address.space != ram_space)
+                    continue;
+                while (local != instructions_.end() && local->first < address.offset) {
+                    if (const auto appended = append_local(); !appended)
+                        return appended;
+                }
+                if (local != instructions_.end() && local->first == address.offset) {
+                    // The same-run decoder is the candidate model and supersedes the pinned row at this start.
+                    if (const auto appended = append_local(); !appended)
+                        return appended;
+                    continue;
+                }
+                if (const auto appended = append(ProjectListingInstructionView{
+                        address.offset, std::addressof(row.instruction), nullptr});
+                    !appended)
+                    return appended;
+            }
+            return {};
+        };
+
+        const auto* query = project_query();
+        if (query != nullptr) {
+            const auto scanned = query->for_each_listing_instruction_batch(
+                [&](std::span<const recode::core::contracts::ListingQueryRecord> rows)
+                    -> recode::core::Result<void> {
+                    const auto merged = merge_persisted(rows);
+                    if (!merged)
+                        return std::unexpected(recode::core::Error::make(
+                            recode::core::DiagnosticCode::unknown, merged.error()));
+                    return {};
+                });
+            if (!scanned)
+                return std::unexpected(scanned.error().message);
+        } else if (project_model_read_source_) {
+            if (!project_model_read_source_->visit_listing_record_batches)
+                return std::unexpected(std::string{"Project-backed context has no full Listing record reader"});
+            const auto scanned = project_model_read_source_->visit_listing_record_batches(merge_persisted);
+            if (!scanned)
+                return std::unexpected(scanned.error());
+        }
+
+        while (local != instructions_.end()) {
+            if (const auto appended = append_local(); !appended)
+                return appended;
+        }
+        return flush();
+    }
+
+    /// Streams complete persisted instruction views with set-oriented outgoing-reference pages.
+    /// @param visitor Receives one at-most-512 instruction batch, one bounded reference page, its offset, and whether
+    /// another page follows for the same instruction batch.
+    /// @return Query, page-validation, or visitor failure.
+    /// @remarks The callback may run repeatedly for one instruction batch when a source has more than 16 outgoing
+    /// references. The maximum reference payload is 8,192 rows per call. Current-run references stay in each local
+    /// `InstructionRecord::reference_indices`; the joined page contains only references from the pinned snapshot.
+    [[nodiscard]] std::expected<void, std::string> visit_project_listing_instruction_reference_batches(
+        const ProjectListingInstructionReferenceBatchVisitor& visitor) const {
+        if (!visitor)
+            return std::unexpected(std::string{"Full Listing/reference scan requires a batch visitor"});
+        const auto* query = project_query();
+        const auto& source = project_model_read_source_;
+        if (query == nullptr && (!source || !source->references_from_pages))
+            return std::unexpected(std::string{"Project-backed context has no set-oriented reference page reader"});
+
+        constexpr std::size_t reference_page_size{16U};
+        return visit_project_listing_instruction_view_batches(
+            [&](std::span<const ProjectListingInstructionView> instructions) -> std::expected<void, std::string> {
+                if (instructions.size() > recode::core::contracts::maximum_project_model_enumeration_page_size)
+                    return std::unexpected(std::string{"Project Listing exceeded its 512-instruction full-record bound"});
+                std::vector<recode::core::Address> sources;
+                sources.reserve(instructions.size());
+                for (const auto& instruction : instructions)
+                    sources.emplace_back(recode::core::AddressSpaceId{"ram"}, instruction.address);
+
+                std::vector<std::size_t> stable_totals(instructions.size(), std::numeric_limits<std::size_t>::max());
+                std::size_t offset{};
+                for (;;) {
+                    std::expected<std::vector<recode::core::ReferencePage>, std::string> pages;
+                    if (query != nullptr) {
+                        auto queried = query->references_from_pages(sources, offset, reference_page_size);
+                        if (!queried)
+                            return std::unexpected(queried.error().message);
+                        pages = std::move(*queried);
+                    } else {
+                        pages = source->references_from_pages(sources, offset, reference_page_size);
+                    }
+                    if (!pages)
+                        return std::unexpected(pages.error());
+                    if (pages->size() != instructions.size())
+                        return std::unexpected(std::string{"Project query returned misaligned outgoing-reference pages"});
+
+                    std::vector<ProjectInstructionReference> joined;
+                    joined.reserve(instructions.size() * reference_page_size);
+                    bool has_more{};
+                    for (std::size_t index{}; index < pages->size(); ++index) {
+                        const auto& page = (*pages)[index];
+                        if (page.offset != offset || page.references.size() > reference_page_size)
+                            return std::unexpected(std::string{"Project query returned an invalid outgoing-reference page"});
+                        if (stable_totals[index] == std::numeric_limits<std::size_t>::max())
+                            stable_totals[index] = page.total_count;
+                        else if ((page.total_count_is_exact && page.total_count != stable_totals[index]) ||
+                                 page.total_count < stable_totals[index])
+                            return std::unexpected(std::string{
+                                "Project query changed an outgoing-reference total within a pinned snapshot"});
+                        if (!page.total_count_is_exact && page.references.size() < reference_page_size)
+                            return std::unexpected(std::string{"Project query returned an incomplete outgoing-reference page"});
+                        for (const auto& reference : page.references) {
+                            if (reference.source != sources[index])
+                                return std::unexpected(std::string{
+                                    "Project query returned an outgoing reference for the wrong instruction"});
+                            joined.push_back(ProjectInstructionReference{index, reference});
+                        }
+                        if (page.offset > std::numeric_limits<std::size_t>::max() - page.references.size())
+                            return std::unexpected(std::string{"Project reference page offset overflowed"});
+                        has_more = has_more || page.total_count > offset + page.references.size() ||
+                                   !page.total_count_is_exact;
+                    }
+                    if (const auto visited = visitor(instructions, joined, offset, has_more); !visited)
+                        return std::unexpected(visited.error());
+                    if (!has_more)
+                        return {};
+                    if (offset > std::numeric_limits<std::size_t>::max() - reference_page_size)
+                        return std::unexpected(std::string{"Project reference page offset overflowed"});
+                    offset += reference_page_size;
+                }
+            });
+    }
+
+    /// Visits persisted function snapshots from the pinned project view without copying them into `functions_`.
+    /// @param visitor Receives a short-lived address-ordered page of at most 512 snapshots.
+    /// @return Query, page-validation, or visitor failure; succeeds after the pinned function index is exhausted.
+    /// @remarks Memory use is bounded by one query page plus caller-owned state; the mutable local function overlay
+    /// remains available through `functions()` and is deliberately not mixed into these persisted snapshots.
+    [[nodiscard]] std::expected<void, std::string> visit_project_function_snapshot_batches(
+        const ProjectFunctionSnapshotBatchVisitor& visitor) const {
+        if (!visitor)
+            return std::unexpected(std::string{"Project function scan requires a batch visitor"});
+        constexpr std::size_t page_limit =
+            recode::core::contracts::maximum_project_model_enumeration_page_size;
+        const auto* query = project_query();
+        const auto& source = project_model_read_source_;
+        if (query == nullptr && (!source || !source->function_page))
+            return std::unexpected(std::string{"Analysis context has no pinned function page reader"});
+
+        std::optional<recode::core::contracts::ProjectModelFunctionCursor> cursor;
+        for (;;) {
+            const recode::core::contracts::ProjectModelFunctionCursorPageRequest request{cursor, page_limit};
+            std::expected<recode::core::contracts::ProjectModelFunctionCursorPage, std::string> page;
+            if (query != nullptr) {
+                auto queried = query->project_model_function_cursor_page(request);
+                if (!queried)
+                    return std::unexpected(queried.error().message);
+                page = std::move(*queried);
+            } else {
+                page = source->function_page(request.cursor, request.limit);
+            }
+            if (!page)
+                return std::unexpected(page.error());
+            if (const auto valid = recode::core::contracts::validate_project_model_function_cursor_page(*page, request);
+                !valid)
+                return std::unexpected(valid.error().message);
+            if (const auto visited = visitor(page->functions); !visited)
+                return std::unexpected(visited.error());
+            if (!page->has_more)
+                return {};
+            cursor = page->next_cursor;
+        }
+    }
+
+    /// Streams selected persisted data objects from one address range without filling the local `data()` map.
+    /// @param range Inclusive range in one address space; callers should keep each query scope as narrow as practical.
+    /// @param visitor Receives a short-lived address-ordered page of at most 512 roots.
+    /// @param page_limit Requested page size, restricted to the shared project-model bound.
+    /// @return Query, cursor/page validation, or visitor failure.
+    /// @remarks The reader uses the indexed selected-data start cursor and retains only one page at a time.
+    [[nodiscard]] std::expected<void, std::string> visit_project_data_object_range_batches(
+        recode::core::AddressRange range, const ProjectDataObjectBatchVisitor& visitor,
+        std::size_t page_limit = recode::core::contracts::maximum_project_model_enumeration_page_size) const {
+        if (!visitor)
+            return std::unexpected(std::string{"Project data-object scan requires a batch visitor"});
+        if (range.start.space.empty() || range.start.space != range.end.space ||
+            range.start.offset > range.end.offset || page_limit == 0U ||
+            page_limit > recode::core::contracts::maximum_project_model_enumeration_page_size)
+            return std::unexpected(std::string{"Project data-object scan has an invalid range or page limit"});
+
+        const auto* query = project_query();
+        const auto& source = project_model_read_source_;
+        if (query == nullptr && (!source || !source->data_object_range_page))
+            return std::unexpected(std::string{"Analysis context has no pinned data-object range reader"});
+
+        std::optional<recode::core::Address> cursor;
+        std::optional<recode::core::Address> previous_start;
+        for (;;) {
+            std::expected<recode::core::contracts::ProjectModelDataObjectRangePage, std::string> page;
+            if (query != nullptr) {
+                auto queried = query->data_objects_in_range_page(range, cursor, page_limit);
+                if (!queried)
+                    return std::unexpected(queried.error().message);
+                page = std::move(*queried);
+            } else {
+                page = source->data_object_range_page(range, cursor, page_limit);
+            }
+            if (!page)
+                return std::unexpected(page.error());
+            if (page->objects.size() > page_limit)
+                return std::unexpected(std::string{"Project data-object page exceeds its requested limit"});
+            for (const auto& object : page->objects) {
+                if (!range.contains(object.range.start) || object.range.start.space != object.range.end.space ||
+                    object.range.start.offset > object.range.end.offset ||
+                    (previous_start && object.range.start <= *previous_start))
+                    return std::unexpected(std::string{"Project data-object page is unordered or outside its range"});
+                previous_start = object.range.start;
+            }
+            if (page->objects.empty()) {
+                if (page->has_more || page->next_cursor)
+                    return std::unexpected(std::string{"Empty project data-object page has an invalid cursor"});
+                return {};
+            }
+            const auto& last_start = page->objects.back().range.start;
+            if (!page->next_cursor || *page->next_cursor != last_start ||
+                (cursor && page->next_cursor->offset <= cursor->offset))
+                return std::unexpected(std::string{"Project data-object page returned an invalid continuation cursor"});
+            if (const auto visited = visitor(page->objects); !visited)
+                return std::unexpected(visited.error());
+            if (!page->has_more)
+                return {};
+            cursor = page->next_cursor;
+        }
+    }
+
+    /// Streams persisted references whose sources fall inside the pinned project's memory regions.
+    /// @param visitor Receives one short-lived page of at most 512 references; callbacks must not retain the span.
+    /// @return Query, bounded-region-catalog, cursor, or visitor failure.
+    /// @remarks Memory-region ranges are sorted and merged before scanning, so overlapping descriptors do not
+    /// duplicate references. The catalog uses the shared 65,535-row / 32 MiB bound; reference pages are O(512).
+    /// Register-only or other non-memory source spaces are outside this memory-source scan.
+    [[nodiscard]] std::expected<void, std::string> visit_project_memory_reference_batches(
+        const ProjectMemoryReferenceBatchVisitor& visitor) const {
+        if (!visitor)
+            return std::unexpected(std::string{"Project reference scan requires a batch visitor"});
+
+        constexpr std::size_t page_limit =
+            recode::core::contracts::maximum_project_model_enumeration_page_size;
+        const auto* query = project_query();
+        const auto& source = project_model_read_source_;
+        if (query == nullptr) {
+            if (source && source->visit_memory_reference_batches)
+                return source->visit_memory_reference_batches(visitor);
+            return std::unexpected(std::string{"Analysis context has no pinned project reference query"});
+        }
+
+        auto catalog = recode::core::contracts::read_project_memory_region_catalog(*query);
+        if (!catalog)
+            return std::unexpected(catalog.error().message);
+        auto& regions = *catalog;
+        std::ranges::sort(regions, [](const recode::core::MemoryRegion& left,
+                                     const recode::core::MemoryRegion& right) {
+            if (left.range.start != right.range.start)
+                return left.range.start < right.range.start;
+            return left.range.end < right.range.end;
+        });
+
+        const auto scan_range = [&](const recode::core::AddressRange& range) -> std::expected<void, std::string> {
+            std::optional<recode::core::ReferenceRangeCursor> cursor;
+            for (;;) {
+                const auto page = query->references_from_range_page_checked(range, cursor, page_limit);
+                if (!page)
+                    return std::unexpected(page.error().message);
+                if (page->references.size() > page_limit)
+                    return std::unexpected(std::string{"Project query returned an oversized reference page"});
+                if (const auto visited = visitor(page->references); !visited)
+                    return std::unexpected(visited.error());
+                if (!page->next_cursor)
+                    return {};
+                if (page->references.empty())
+                    return std::unexpected(std::string{"Project reference query advanced an empty page"});
+
+                const auto& next = *page->next_cursor;
+                if (next.source.space != range.start.space || next.source.offset < range.start.offset ||
+                    next.source.offset > range.end.offset)
+                    return std::unexpected(std::string{"Project reference cursor escaped its requested memory range"});
+                if (cursor) {
+                    const auto& previous = *cursor;
+                    const bool advances =
+                        previous.source < next.source ||
+                        (previous.source == next.source &&
+                         (previous.order_sequence < next.order_sequence ||
+                          (previous.order_sequence == next.order_sequence &&
+                           (previous.order_index < next.order_index ||
+                            (previous.order_index == next.order_index && previous.entity_id < next.entity_id)))));
+                    if (!advances)
+                        return std::unexpected(std::string{"Project reference cursor did not advance"});
+                }
+                cursor = next;
+            }
+        };
+
+        std::optional<recode::core::AddressRange> pending_range;
+        for (const auto& region : regions) {
+            const auto& next = region.range;
+            if (pending_range && pending_range->start.space == next.start.space) {
+                const auto pending_end = pending_range->end.offset;
+                const bool overlaps = next.start.offset <= pending_end;
+                const bool adjacent = pending_end != std::numeric_limits<std::uint64_t>::max() &&
+                                      next.start.offset == pending_end + 1U;
+                if (overlaps || adjacent) {
+                    if (pending_range->end.offset < next.end.offset)
+                        pending_range->end = next.end;
+                    continue;
+                }
+            }
+            if (pending_range) {
+                if (const auto scanned = scan_range(*pending_range); !scanned)
+                    return std::unexpected(scanned.error());
+            }
+            pending_range = next;
+        }
+        if (pending_range)
+            return scan_range(*pending_range);
+        return {};
+    }
+
+    /// Streams the current revision's Listing in bounded batches through the pinned project query.
+    /// @param visitor Receives one short-lived batch of RAM instruction starts and lengths.
+    /// @return Query or decoding failure, or success after the complete active Listing was visited.
+    [[nodiscard]] std::expected<void, std::string> visit_project_instruction_batches(
+        const ProjectCoverageInstructionBatchVisitor& visitor,
+        const CancellationToken* cancellation = nullptr) const {
+        if (!visitor)
+            return std::unexpected(std::string{"Project Listing scan requires a batch visitor"});
+        const auto is_cancelled = [cancellation] { return cancellation != nullptr && cancellation->is_cancelled(); };
+        if (is_cancelled())
+            return std::unexpected(std::string{"Project Listing scan was cancelled"});
+        const auto* query = project_query();
+        if (query == nullptr) {
+            if (project_model_read_source_ && project_model_read_source_->visit_instruction_batches) {
+                const auto guarded_visitor = [&](std::span<const ProjectCoverageInstruction> rows)
+                    -> std::expected<void, std::string> {
+                    if (is_cancelled())
+                        return std::unexpected(std::string{"Project Listing scan was cancelled"});
+                    const auto visited = visitor(rows);
+                    if (!visited)
+                        return visited;
+                    if (is_cancelled())
+                        return std::unexpected(std::string{"Project Listing scan was cancelled"});
+                    return {};
+                };
+                const auto scanned = project_model_read_source_->visit_instruction_batches(guarded_visitor);
+                if (!scanned)
+                    return scanned;
+                if (is_cancelled())
+                    return std::unexpected(std::string{"Project Listing scan was cancelled"});
+                return {};
+            }
+            return std::unexpected(std::string{"Analysis context has no pinned project query"});
+        }
+        const recode::core::AddressSpaceId ram_space{"ram"};
+        const auto scanned = query->for_each_listing_instruction_batch(
+            [&](std::span<const recode::core::contracts::ListingQueryRecord> rows) -> recode::core::Result<void> {
+                if (is_cancelled())
+                    return std::unexpected(recode::core::Error::make(
+                        recode::core::DiagnosticCode::cancelled, "Project Listing scan was cancelled"));
+                std::vector<ProjectCoverageInstruction> batch;
+                batch.reserve(rows.size());
+                for (const auto& row : rows) {
+                    if (is_cancelled())
+                        return std::unexpected(recode::core::Error::make(
+                            recode::core::DiagnosticCode::cancelled, "Project Listing scan was cancelled"));
+                    const auto& address = row.instruction.key.address;
+                    if (address.space != ram_space)
+                        continue;
+                    if (row.instruction.length == 0U ||
+                        row.instruction.length > std::numeric_limits<std::uint32_t>::max())
+                        return std::unexpected(recode::core::Error::make(
+                            recode::core::DiagnosticCode::event_corrupt,
+                            "Persisted Listing contains an invalid instruction length"));
+                    const auto flow = row.instruction.flow.kind;
+                    const bool call_flow = flow == recode::core::FlowKind::conditional_call ||
+                                           flow == recode::core::FlowKind::call ||
+                                           flow == recode::core::FlowKind::indirect_call;
+                    batch.push_back(project_coverage_instruction(
+                        address.offset, static_cast<std::uint32_t>(row.instruction.length), call_flow,
+                        row.instruction.flow.has_fallthrough));
+                }
+                if (batch.empty())
+                    return {};
+                const auto delivered = visitor(batch);
+                if (!delivered)
+                    return std::unexpected(recode::core::Error::make(recode::core::DiagnosticCode::unknown,
+                                                                      delivered.error()));
+                if (is_cancelled())
+                    return std::unexpected(recode::core::Error::make(
+                        recode::core::DiagnosticCode::cancelled, "Project Listing scan was cancelled"));
+                return {};
+            });
+        if (!scanned)
+            return std::unexpected(scanned.error().message);
+        return {};
+    }
+
+    /// Streams the sorted union of the pinned Listing and instructions decoded by this run.
+    ///
+    /// The project query remains the persisted baseline; the mutable context is a bounded-in-time analysis overlay
+    /// whose rows are not visible to that pinned snapshot until publication. Merging both ordered sources prevents
+    /// final coverage and similar reconciliation passes from missing instructions emitted during this same task.
+    /// Equal starts use the local decoded boundary, because it is the candidate state this run will publish.
+    ///
+    /// @param visitor Receives at most 512 short-lived instruction boundaries per callback.
+    /// @return Query, validation, or visitor failure; succeeds after the full merged stream is visited.
+    /// @remarks O(P + L) row visits for persisted Listing rows P and local rows L. It retains at most one 512-row
+    /// batch in addition to the existing context map and the query provider's bounded row buffer; no second project-
+    /// sized instruction collection is constructed.
+    [[nodiscard]] std::expected<void, std::string> visit_project_instruction_batches_with_local_overlay(
+        const ProjectCoverageInstructionBatchVisitor& visitor,
+        const CancellationToken* cancellation = nullptr) const {
+        if (!visitor)
+            return std::unexpected(std::string{"Merged Listing scan requires a batch visitor"});
+        const auto is_cancelled = [cancellation] { return cancellation != nullptr && cancellation->is_cancelled(); };
+        if (is_cancelled())
+            return std::unexpected(std::string{"Merged Listing scan was cancelled"});
+
+        constexpr std::size_t page_limit =
+            recode::core::contracts::maximum_project_model_enumeration_page_size;
+        std::vector<ProjectCoverageInstruction> batch;
+        batch.reserve(page_limit);
+        std::optional<Address> last_emitted;
+        auto local = instructions_.begin();
+
+        const auto flush = [&]() -> std::expected<void, std::string> {
+            if (batch.empty())
+                return {};
+            if (is_cancelled())
+                return std::unexpected(std::string{"Merged Listing scan was cancelled"});
+            const auto delivered = visitor(batch);
+            if (!delivered)
+                return std::unexpected(delivered.error());
+            if (is_cancelled())
+                return std::unexpected(std::string{"Merged Listing scan was cancelled"});
+            batch.clear();
+            return {};
+        };
+        const auto append = [&](ProjectCoverageInstruction instruction) -> std::expected<void, std::string> {
+            if (is_cancelled())
+                return std::unexpected(std::string{"Merged Listing scan was cancelled"});
+            if (instruction.length == 0U ||
+                static_cast<Address>(instruction.length - 1U) >
+                    std::numeric_limits<Address>::max() - instruction.address)
+                return std::unexpected(std::string{"Merged Listing contains an invalid instruction boundary"});
+            if (last_emitted && instruction.address <= *last_emitted)
+                return std::unexpected(std::string{"Merged Listing sources are not uniquely address ordered"});
+            last_emitted = instruction.address;
+            batch.push_back(instruction);
+            if (batch.size() == page_limit)
+                return flush();
+            return {};
+        };
+        const auto append_local = [&]() -> std::expected<void, std::string> {
+            if (local == instructions_.end())
+                return {};
+            const auto address = local->first;
+            const auto length = local->second.instruction.length;
+            const auto flow = local->second.instruction.flow.kind;
+            const bool call_flow = flow == sleigh_runtime::FlowKind::conditional_call ||
+                                   flow == sleigh_runtime::FlowKind::call ||
+                                   flow == sleigh_runtime::FlowKind::indirect_call;
+            const bool has_fallthrough = local->second.instruction.flow.has_fallthrough;
+            ++local;
+            if (length > std::numeric_limits<std::uint32_t>::max())
+                return std::unexpected(std::string{"Current-run instruction length exceeds the coverage boundary type"});
+            return append(project_coverage_instruction(address, static_cast<std::uint32_t>(length), call_flow,
+                                                       has_fallthrough));
+        };
+
+        const auto merge_persisted_batch = [&](std::span<const ProjectCoverageInstruction> persisted)
+            -> std::expected<void, std::string> {
+            if (is_cancelled())
+                return std::unexpected(std::string{"Merged Listing scan was cancelled"});
+            if (persisted.size() > page_limit)
+                return std::unexpected(std::string{"Pinned Listing exceeded its 512-row batch bound"});
+            for (const auto& row : persisted) {
+                if (row.length == 0U ||
+                    static_cast<Address>(row.length - 1U) > std::numeric_limits<Address>::max() - row.address)
+                    return std::unexpected(std::string{"Pinned Listing contains an invalid instruction boundary"});
+                while (local != instructions_.end() && local->first < row.address) {
+                    if (auto appended = append_local(); !appended)
+                        return appended;
+                }
+                if (local != instructions_.end() && local->first == row.address) {
+                    // The local decoder's same-run instruction supersedes the pinned boundary at this start.
+                    if (auto appended = append_local(); !appended)
+                        return appended;
+                    continue;
+                }
+                if (auto appended = append(row); !appended)
+                    return appended;
+            }
+            return {};
+        };
+
+        if (project_query() != nullptr ||
+            (project_model_read_source_ && project_model_read_source_->visit_instruction_batches)) {
+            const auto streamed = visit_project_instruction_batches(merge_persisted_batch, cancellation);
+            if (!streamed)
+                return streamed;
+        } else if (project_model_read_source_ && project_model_read_source_->instruction_page) {
+            std::optional<Address> cursor;
+            for (;;) {
+                const auto page = project_model_read_source_->instruction_page(cursor, page_limit);
+                if (!page)
+                    return std::unexpected(page.error());
+                if (page->instructions.size() > page_limit)
+                    return std::unexpected(std::string{"Pinned Listing exceeded its 512-row page bound"});
+                if (page->instructions.empty()) {
+                    if (page->next_cursor)
+                        return std::unexpected(std::string{"Pinned Listing returned an empty page with a cursor"});
+                    break;
+                }
+                if (auto merged = merge_persisted_batch(page->instructions); !merged)
+                    return merged;
+                if (!page->next_cursor)
+                    break;
+                if (cursor && *page->next_cursor <= *cursor)
+                    return std::unexpected(std::string{"Pinned Listing cursor did not advance"});
+                cursor = page->next_cursor;
+            }
+        } else {
+            return std::unexpected(std::string{"Analysis context has no pinned Listing reader"});
+        }
+
+        while (local != instructions_.end()) {
+            if (auto appended = append_local(); !appended)
+                return appended;
+        }
+        return flush();
+    }
+
+    /// Streams instruction batches with bounded, persisted outgoing-reference pages joined by source address.
+    /// @param visitor Receives up to 512 Listing instructions and at most 16 outgoing references per source per call.
+    /// @return Pinned query, page, validation, or visitor failure.
+    /// @remarks The SQLite provider answers each Listing batch with one set-oriented `references_from_pages` query;
+    /// no project-wide reference vector is built. Current-run local references remain in `references()` and are not
+    /// silently mixed into the pinned persisted page.
+    [[nodiscard]] std::expected<void, std::string> visit_project_instruction_reference_batches(
+        const ProjectInstructionReferenceBatchVisitor& visitor) const {
+        if (!visitor)
+            return std::unexpected(std::string{"Instruction/reference scan requires a batch visitor"});
+        const auto* query = project_query();
+        if (query == nullptr) {
+            if (project_model_read_source_ && project_model_read_source_->visit_instruction_reference_batches)
+                return project_model_read_source_->visit_instruction_reference_batches(visitor);
+            return std::unexpected(std::string{"Analysis context has no pinned instruction/reference reader"});
+        }
+
+        constexpr std::size_t reference_page_size{16U};
+        const auto scanned = visit_project_instruction_batches_with_local_overlay(
+            [&](std::span<const ProjectCoverageInstruction> instructions) -> std::expected<void, std::string> {
+                if (instructions.size() > recode::core::contracts::maximum_project_model_enumeration_page_size)
+                    return std::unexpected(std::string{"Project Listing exceeded its 512-instruction batch bound"});
+                std::vector<recode::core::Address> sources;
+                sources.reserve(instructions.size());
+                for (const auto& instruction : instructions)
+                    sources.emplace_back(recode::core::AddressSpaceId{"ram"}, instruction.address);
+
+                std::vector<std::size_t> stable_totals(instructions.size(), std::numeric_limits<std::size_t>::max());
+                std::size_t offset{};
+                for (;;) {
+                    const auto pages = query->references_from_pages(sources, offset, reference_page_size);
+                    if (!pages)
+                        return std::unexpected(pages.error().message);
+                    if (pages->size() != instructions.size())
+                        return std::unexpected(std::string{
+                            "Project query returned misaligned outgoing-reference pages"});
+                    std::vector<ProjectInstructionReference> joined;
+                    joined.reserve(instructions.size() * reference_page_size);
+                    bool has_more{};
+                    for (std::size_t index{}; index < pages->size(); ++index) {
+                        const auto& page = (*pages)[index];
+                        if (page.references.size() > reference_page_size)
+                            return std::unexpected(std::string{
+                                "Project query returned an oversized outgoing-reference page"});
+                        if (stable_totals[index] == std::numeric_limits<std::size_t>::max())
+                            stable_totals[index] = page.total_count;
+                        else if ((page.total_count_is_exact && page.total_count != stable_totals[index]) ||
+                                 page.total_count < stable_totals[index])
+                            return std::unexpected(std::string{
+                                "Project query changed an outgoing-reference total within a pinned snapshot"});
+                        if (!page.total_count_is_exact && page.references.size() < reference_page_size)
+                            return std::unexpected(std::string{
+                                "Project query returned an incomplete outgoing-reference page"});
+                        for (const auto& reference : page.references) {
+                            if (reference.source != sources[index])
+                                return std::unexpected(std::string{
+                                    "Project query returned an outgoing reference for the wrong instruction"});
+                            joined.push_back(ProjectInstructionReference{index, reference});
+                        }
+                        if (offset > std::numeric_limits<std::size_t>::max() - page.references.size())
+                            return std::unexpected(std::string{"Project reference page offset overflowed"});
+                        has_more = has_more || page.total_count > offset + page.references.size() ||
+                                   !page.total_count_is_exact;
+                    }
+                    if (const auto visited = visitor(instructions, joined); !visited)
+                        return std::unexpected(visited.error());
+                    if (!has_more)
+                        return {};
+                    if (offset > std::numeric_limits<std::size_t>::max() - reference_page_size)
+                        return std::unexpected(std::string{"Project reference page offset overflowed"});
+                    offset += reference_page_size;
+                }
+            });
+        return scanned;
+    }
+
+    /// Checks exact persisted Listing instruction starts for up to 512 RAM addresses.
+    /// @param addresses Candidate RAM instruction starts.
+    /// @return Aligned exact-boundary flags; query errors are propagated rather than treated as missing code.
+    [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string>
+    project_listing_instruction_flags(std::span<const Address> addresses) const {
+        constexpr std::size_t maximum_batch =
+            recode::core::contracts::maximum_project_model_enumeration_page_size;
+        if (addresses.size() > maximum_batch)
+            return std::unexpected(std::string{"Project Listing instruction lookup exceeds 512 addresses"});
+        const auto* query = project_query();
+        if (query == nullptr) {
+            if (project_model_read_source_ && project_model_read_source_->has_listing_instruction)
+                return project_model_read_source_->has_listing_instruction(addresses);
+            return std::vector<std::uint8_t>(addresses.size(), 0U);
+        }
+        std::vector<recode::core::Address> project_addresses;
+        project_addresses.reserve(addresses.size());
+        for (const Address address : addresses)
+            project_addresses.emplace_back(recode::core::AddressSpaceId{"ram"}, address);
+        const auto flags = query->listing_instruction_flags_batch(project_addresses);
+        if (!flags)
+            return std::unexpected(flags.error().message);
+        if (flags->size() != addresses.size())
+            return std::unexpected(std::string{"Project query returned misaligned Listing instruction flags"});
+        return *flags;
+    }
+
+    /// Checks function-body ownership for a bounded batch of RAM addresses in the current project revision.
+    /// @param addresses At most 512 instruction addresses.
+    /// @return Aligned owner flags; contexts without a project query return zero flags.
+    [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string>
+    project_function_owner_flags(std::span<const Address> addresses) const {
+        constexpr std::size_t maximum_batch =
+            recode::core::contracts::maximum_project_model_enumeration_page_size;
+        if (addresses.size() > maximum_batch)
+            return std::unexpected(std::string{"Project function-owner lookup exceeds 512 addresses"});
+        const auto* query = project_query();
+        if (query == nullptr) {
+            if (project_model_read_source_ && project_model_read_source_->has_function_owner)
+                return project_model_read_source_->has_function_owner(addresses);
+            return std::vector<std::uint8_t>(addresses.size(), 0U);
+        }
+        std::vector<recode::core::Address> project_addresses;
+        project_addresses.reserve(addresses.size());
+        for (const Address address : addresses)
+            project_addresses.emplace_back(recode::core::AddressSpaceId{"ram"}, address);
+        const auto flags = query->function_owner_flags_batch(project_addresses);
+        if (!flags)
+            return std::unexpected(flags.error().message);
+        if (flags->size() != addresses.size())
+            return std::unexpected(std::string{"Project query returned misaligned function-owner flags"});
+        return *flags;
+    }
+
+    /// Checks exact persisted function entries for a bounded batch of RAM addresses.
+    /// @param entries At most 512 candidate function entries.
+    /// @return Aligned exact-entry flags; contexts without a project query return zero flags.
+    [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string>
+    project_function_entry_flags(std::span<const Address> entries) const {
+        constexpr std::size_t maximum_batch =
+            recode::core::contracts::maximum_function_entry_flags_batch_size;
+        if (entries.size() > maximum_batch)
+            return std::unexpected(std::string{"Project function-entry lookup exceeds 512 addresses"});
+        const auto* query = project_query();
+        if (query == nullptr) {
+            if (project_model_read_source_ && project_model_read_source_->has_function_entry)
+                return project_model_read_source_->has_function_entry(entries);
+            return std::vector<std::uint8_t>(entries.size(), 0U);
+        }
+        std::vector<recode::core::Address> project_addresses;
+        project_addresses.reserve(entries.size());
+        for (const Address address : entries)
+            project_addresses.emplace_back(recode::core::AddressSpaceId{"ram"}, address);
+        const auto flags = query->function_entry_flags_batch(project_addresses);
+        if (!flags)
+            return std::unexpected(flags.error().message);
+        if (flags->size() != entries.size())
+            return std::unexpected(std::string{"Project query returned misaligned function-entry flags"});
+        return *flags;
+    }
+
+    /// Tests whether each address has an incoming indirect-flow or code-pointer reference in the project model.
+    /// @param targets At most 512 candidate executable instruction addresses.
+    /// @return One aligned evidence flag per target; query errors are propagated instead of treated as absence.
+    [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string>
+    project_inferred_reference_flags(std::span<const Address> targets) const {
+        constexpr std::size_t maximum_batch =
+            recode::core::contracts::maximum_project_model_enumeration_page_size;
+        constexpr std::size_t reference_page_size{64U};
+        if (targets.size() > maximum_batch)
+            return std::unexpected(std::string{"Project inferred-reference lookup exceeds 512 addresses"});
+        const auto* query = project_query();
+        if (query == nullptr) {
+            if (project_model_read_source_ && project_model_read_source_->has_inferred_reference)
+                return project_model_read_source_->has_inferred_reference(targets);
+            return std::vector<std::uint8_t>(targets.size(), 0U);
+        }
+        std::vector<recode::core::Address> project_addresses;
+        project_addresses.reserve(targets.size());
+        for (const Address address : targets)
+            project_addresses.emplace_back(recode::core::AddressSpaceId{"ram"}, address);
+
+        std::vector<std::uint8_t> flags(targets.size(), 0U);
+        std::size_t offset{};
+        for (;;) {
+            const auto pages = query->references_to_pages(project_addresses, offset, reference_page_size);
+            if (!pages)
+                return std::unexpected(pages.error().message);
+            if (pages->size() != targets.size())
+                return std::unexpected(std::string{"Project query returned misaligned incoming-reference pages"});
+            bool has_more{};
+            for (std::size_t index{}; index < pages->size(); ++index) {
+                const auto& page = (*pages)[index];
+                if (flags[index] == 0U) {
+                    for (const auto& reference : page.references) {
+                        switch (reference.kind) {
+                            case recode::core::ReferenceKind::computed_call:
+                            case recode::core::ReferenceKind::conditional_computed_call:
+                            case recode::core::ReferenceKind::computed_jump:
+                            case recode::core::ReferenceKind::conditional_computed_jump:
+                                flags[index] = 1U;
+                                break;
+                            case recode::core::ReferenceKind::data:
+                                // Executable code can materialize its next PC as data (for example, call-next
+                                // position discovery). It does not independently prove a function entry. Pointer
+                                // data from non-executable loaded memory remains valid candidate evidence.
+                                if (reference.source.space.name() == "ram" &&
+                                    !image_->is_executable(reference.source.offset))
+                                    flags[index] = 1U;
+                                break;
+                            default:
+                                break;
+                        }
+                        if (flags[index] != 0U)
+                            break;
+                    }
+                }
+                if (flags[index] == 0U && !page.total_count_is_exact &&
+                    page.references.size() < reference_page_size)
+                    return std::unexpected(std::string{"Project query returned an incomplete reference page"});
+                has_more = has_more ||
+                           (flags[index] == 0U &&
+                            (page.total_count > offset + page.references.size() || !page.total_count_is_exact));
+            }
+            if (!has_more)
+                return flags;
+            if (offset > std::numeric_limits<std::size_t>::max() - reference_page_size)
+                return std::unexpected(std::string{"Project reference page offset overflowed"});
+            offset += reference_page_size;
+        }
+    }
+
+    /// Checks whether each exact Listing target has any persisted incoming reference.
+    /// @param targets At most 512 candidate addresses from a bounded Listing range.
+    /// @return One aligned presence flag per target; query errors and malformed pages are propagated.
+    [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string>
+    project_incoming_reference_flags(std::span<const Address> targets) const {
+        constexpr std::size_t maximum_batch =
+            recode::core::contracts::maximum_project_model_enumeration_page_size;
+        constexpr std::size_t reference_page_size{1U};
+        if (targets.size() > maximum_batch)
+            return std::unexpected(std::string{"Project incoming-reference lookup exceeds 512 addresses"});
+
+        std::vector<recode::core::Address> project_addresses;
+        project_addresses.reserve(targets.size());
+        for (const Address address : targets)
+            project_addresses.emplace_back(recode::core::AddressSpaceId{"ram"}, address);
+
+        const auto* query = project_query();
+        if (query == nullptr) {
+            if (!project_model_read_source_ || !project_model_read_source_->references_to_pages)
+                return std::vector<std::uint8_t>(targets.size(), 0U);
+            const auto pages = project_model_read_source_->references_to_pages(project_addresses, 0U,
+                                                                               reference_page_size);
+            if (!pages)
+                return std::unexpected(pages.error());
+            if (pages->size() != targets.size())
+                return std::unexpected(std::string{"Project model returned misaligned incoming-reference pages"});
+            std::vector<std::uint8_t> flags(targets.size(), 0U);
+            for (std::size_t index{}; index < pages->size(); ++index) {
+                const auto& page = (*pages)[index];
+                if (page.offset != 0U || page.references.size() > reference_page_size ||
+                    (page.references.empty() && (page.total_count != 0U || !page.total_count_is_exact)) ||
+                    (!page.references.empty() && page.total_count == 0U))
+                    return std::unexpected(std::string{"Project model returned an inconsistent incoming-reference page"});
+                for (const auto& reference : page.references) {
+                    if (reference.target != project_addresses[index])
+                        return std::unexpected(std::string{"Project model returned a reference for the wrong target"});
+                }
+                flags[index] = page.references.empty() ? 0U : 1U;
+            }
+            return flags;
+        }
+
+        const auto pages = query->references_to_pages(project_addresses, 0U, reference_page_size);
+        if (!pages)
+            return std::unexpected(pages.error().message);
+        if (pages->size() != targets.size())
+            return std::unexpected(std::string{"Project query returned misaligned incoming-reference pages"});
+        std::vector<std::uint8_t> flags(targets.size(), 0U);
+        for (std::size_t index{}; index < pages->size(); ++index) {
+            const auto& page = (*pages)[index];
+            if (page.offset != 0U || page.references.size() > reference_page_size ||
+                (page.references.empty() && (page.total_count != 0U || !page.total_count_is_exact)) ||
+                (!page.references.empty() && page.total_count == 0U))
+                return std::unexpected(std::string{"Project query returned an inconsistent incoming-reference page"});
+            for (const auto& reference : page.references) {
+                if (reference.target != project_addresses[index])
+                    return std::unexpected(std::string{"Project query returned a reference for the wrong target"});
+            }
+            flags[index] = page.references.empty() ? 0U : 1U;
+        }
+        return flags;
     }
 
     /// Returns the current analyzer options.
@@ -4190,16 +5124,16 @@ public:
     /// @param materialize True to retain every exact byte address; false to retain only exact ranges and instruction
     /// starts for memory-bounded benchmark passes.
     /// @return No direct value; body membership and range-based queries remain exact in either storage mode.
-    /// @remarks Project contexts keep the default expanded representation; the analyzer CLI opts into compact storage
-    /// because it verifies ranges in real time and discards the context after writing aggregate summaries.
+    /// @remarks The default remains expanded for direct and oracle contexts. The project adapter and analyzer CLI opt
+    /// into compact storage because durable project functions keep ranges and instruction starts, not this byte set.
     void set_materialize_function_body_bytes(bool materialize) noexcept {
         materialize_function_body_bytes_ = materialize;
     }
 
-    /// Selects whether complete candidate bodies are retained for a later persistence adapter.
+    /// Selects whether complete candidate bodies are retained for replay or differential inspection.
     /// @param retain True for replayable proposal payloads; false to keep only compact identities and counts.
-    /// @remarks Configure before analyzer execution. The benchmark CLI disables retention because it verifies each
-    /// selected body live and intentionally discards all full results when the pass ends.
+    /// @remarks Configure before analyzer execution. The project adapter disables retention because it publishes
+    /// normalized functions directly and does not consume replay payloads; direct/oracle contexts keep the default.
     void set_retain_function_candidate_proposals(bool retain) noexcept {
         retain_function_candidate_proposals_ = retain;
     }
@@ -4210,7 +5144,7 @@ public:
     /// @remarks The borrowed input window is capped at the current region boundary and cannot outlive this call.
     [[nodiscard]] std::expected<sleigh_runtime::Instruction, sleigh_runtime::DecodeError>
     decode(Address address) const {
-        const auto bytes = image_.read_memory_window(address, 16U, options_.restrict_disassembly_to_execute_memory);
+        const auto bytes = image_->read_memory_window(address, 16U, options_.restrict_disassembly_to_execute_memory);
         if (!bytes) {
             return std::unexpected(sleigh_runtime::DecodeError{bytes.error().message});
         }
@@ -4223,7 +5157,7 @@ public:
     /// @remarks The borrowed input window is capped at the current region boundary and cannot outlive this call.
     [[nodiscard]] std::expected<sleigh_runtime::InstructionShape, sleigh_runtime::DecodeError>
     decode_shape(Address address) const {
-        const auto bytes = image_.read_memory_window(address, 16U, options_.restrict_disassembly_to_execute_memory);
+        const auto bytes = image_->read_memory_window(address, 16U, options_.restrict_disassembly_to_execute_memory);
         if (!bytes) {
             return std::unexpected(sleigh_runtime::DecodeError{bytes.error().message});
         }
@@ -4245,7 +5179,7 @@ public:
     /// @remarks The PE memory window is borrowed only until the decode returns; no Listing state is read or mutated.
     [[nodiscard]] std::expected<sleigh_runtime::InstructionShape, sleigh_runtime::DecodeError>
     decode_shape(Address address, sleigh_runtime::Decoder& worker_decoder) const {
-        const auto bytes = image_.read_memory_window(address, 16U, options_.restrict_disassembly_to_execute_memory);
+        const auto bytes = image_->read_memory_window(address, 16U, options_.restrict_disassembly_to_execute_memory);
         if (!bytes) {
             return std::unexpected(sleigh_runtime::DecodeError{bytes.error().message});
         }
@@ -4256,14 +5190,14 @@ public:
     /// @param address Preferred VA to test without copying memory-region metadata.
     /// @return True when the address is mapped and either execution restriction is disabled or the region is executable.
     [[nodiscard]] bool can_disassemble(Address address) const noexcept {
-        return options_.restrict_disassembly_to_execute_memory ? image_.is_executable(address) : image_.is_mapped(address);
+        return options_.restrict_disassembly_to_execute_memory ? image_->is_executable(address) : image_->is_mapped(address);
     }
 
     /// Applies EntryPointAnalyzer's separate Respect Execute Flag rule to a newly supplied entry seed.
     /// @param address Candidate entry seed supplied by the block-added event.
     /// @return True when the analyzer option permits the seed; downstream direct flow still follows the Disassembler policy.
     [[nodiscard]] bool can_disassemble_entry_seed(Address address) const noexcept {
-        return options_.respect_execute_flag ? image_.is_executable(address) : image_.is_mapped(address);
+        return options_.respect_execute_flag ? image_->is_executable(address) : image_->is_mapped(address);
     }
 
     /// Decodes and records one instruction only when its full extent fits the current Listing.
@@ -4975,7 +5909,8 @@ public:
     /// @sideeffects Adds a one-byte body to the function indexes and emits one function-added event without decoding.
     /// @remarks PDB import and Function Start Search use placeholders when later callbacks own code discovery or a
     /// candidate instruction would overlap an existing Listing code unit.
-    [[nodiscard]] bool create_function_placeholder(Address entry, std::string name = {}) {
+    [[nodiscard]] bool create_function_placeholder(Address entry, std::string name = {},
+                                                   std::string analysis_provenance = {}) {
         MutationScope mutation{*this, "function"};
         if (functions_.contains(entry)) {
             mutation.finish("duplicate_noop");
@@ -4983,7 +5918,7 @@ public:
         }
         // Native PE addresses are already normalized, but invalid executable entries and instruction offcuts must
         // retain CreateFunctionCmd's rejection behavior before an address-set placeholder can claim them.
-        if (!image_.is_executable(entry) || is_instruction_offcut(*this, entry)) {
+        if (!image_->is_executable(entry) || is_instruction_offcut(*this, entry)) {
             mutation.finish("overlap_rejected");
             return false;
         }
@@ -5005,8 +5940,125 @@ public:
         }
 
         Function function{entry, name.empty() ? address_name(entry) : std::move(name), {entry}, {}, {}, false, false};
+        function.analysis_provenance = std::move(analysis_provenance);
         function.body_ranges = {AddressRange{entry, entry}};
         // The body is a listing boundary, not decoded code; leave instruction_starts empty until an analyzer decodes it.
+        const auto inserted = functions_.emplace(entry, std::move(function)).first;
+        function_entry_index_.emplace(entry, std::addressof(inserted->second));
+        add_function_body_index(entry, function_body_index_pages(inserted->second));
+        emit(EventKind::function_added, entry);
+        mutation.finish("applied");
+        return true;
+    }
+
+    /// Creates a compact low-confidence function body directly from persisted Listing boundaries without decoding PE bytes.
+    /// @param entry First instruction address in the body.
+    /// @param body_end Inclusive end of the final instruction in a contiguous persisted instruction run.
+    /// @param analysis_provenance Stable source label such as `inferred` or `coverage-fallback`.
+    /// @param rejection_reason Optional bounded diagnostic string populated when the candidate is rejected.
+    /// @param undefined Whether the owner is classified as an undefined function. The Undefined Function Coverage
+    ///        analyzer sets this for both inferred and residual fallback owners; callers may pass false for other
+    ///        coverage-only bookkeeping owners.
+    /// @return True when a new body owner is indexed; false when a duplicate, existing owner, non-executable boundary,
+    ///         or instruction offcut blocks it.
+    /// @sideeffects Adds one function and its exact range to the context's body index and emits a function-added event.
+    /// @remarks `body` retains only the entry byte. The exact address-set remains in `body_ranges`, so a large
+    /// contiguous uncovered run does not allocate one tree node per byte. Pinned project ownership answers may lag
+    /// current-run mutations, so this method always checks the live context and rejects any overlapping body range.
+    [[nodiscard]] bool create_project_coverage_function(Address entry, Address body_end,
+                                                        std::string analysis_provenance,
+                                                        std::string* rejection_reason,
+                                                        bool undefined) {
+        if (entry > body_end) {
+            MutationScope mutation{*this, "function"};
+            if (rejection_reason != nullptr)
+                *rejection_reason = "invalid_range";
+            mutation.finish("invalid_range");
+            return false;
+        }
+        return create_project_coverage_function(entry, std::vector<AddressRange>{{entry, body_end}}, {},
+                                                std::move(analysis_provenance), rejection_reason, undefined);
+    }
+
+    /// Creates a low-confidence function from exact discontiguous instruction ranges without decoding PE bytes.
+    /// @param entry Function entry instruction address.
+    /// @param body_ranges Exact inclusive instruction ranges reachable from the selected entry.
+    /// @param instruction_starts Exact starts used to verify persisted and current-run body ownership in batches.
+    /// @param analysis_provenance Stable source label such as `inferred` or `coverage-fallback`.
+    /// @param rejection_reason Optional bounded diagnostic populated when the candidate is rejected.
+    /// @param undefined Whether this owner is classified as an undefined function.
+    /// @return True when a new function body owner is indexed; false when invalid, duplicated, or overlapping.
+    /// @sideeffects Adds one function owner and its exact ranges to the context body index and emits one event.
+    /// @remarks Persisted owner checks are batched to 512 instruction starts. The caller retains only one bounded
+    /// candidate CFG at a time; current-run function ownership is checked against the live range index.
+    [[nodiscard]] bool create_project_coverage_function(Address entry, std::vector<AddressRange> body_ranges,
+                                                        std::span<const Address> instruction_starts,
+                                                        std::string analysis_provenance,
+                                                        std::string* rejection_reason,
+                                                        bool undefined) {
+        MutationScope mutation{*this, "function"};
+        const auto reject = [&](std::string_view reason) {
+            if (rejection_reason != nullptr)
+                *rejection_reason = reason;
+            mutation.finish(reason);
+            return false;
+        };
+        if (body_ranges.empty())
+            return reject("empty_body");
+        if (functions_.contains(entry))
+            return reject("duplicate_entry");
+        if (is_instruction_offcut(*this, entry))
+            return reject("instruction_offcut");
+        std::ranges::sort(body_ranges, {}, &AddressRange::start);
+        std::vector<AddressRange> normalized;
+        normalized.reserve(body_ranges.size());
+        for (const AddressRange range : body_ranges) {
+            if (range.start > range.end)
+                return reject("invalid_range");
+            if (!image_->is_executable(range.start) || !image_->is_executable(range.end))
+                return reject("non_executable_boundary");
+            if (!normalized.empty() && range.start <= normalized.back().end)
+                return reject("overlapping_body_ranges");
+            if (!normalized.empty() && normalized.back().end != std::numeric_limits<Address>::max() &&
+                range.start == normalized.back().end + 1U) {
+                normalized.back().end = range.end;
+            } else {
+                normalized.push_back(range);
+            }
+            if (function_body_overlaps_range(range.start, range.end))
+                return reject("existing_function_owner");
+        }
+        if (!std::ranges::any_of(normalized, [entry](const AddressRange& range) { return range.contains(entry); }))
+            return reject("entry_outside_body");
+        if (function_containing(entry) != nullptr) {
+            return reject("existing_function_owner");
+        }
+
+        std::vector<Address> checked_starts{instruction_starts.begin(), instruction_starts.end()};
+        std::ranges::sort(checked_starts);
+        checked_starts.erase(std::unique(checked_starts.begin(), checked_starts.end()), checked_starts.end());
+        for (std::size_t base{}; base < checked_starts.size(); base += 512U) {
+            const std::size_t count = std::min<std::size_t>(512U, checked_starts.size() - base);
+            const std::span<const Address> batch{checked_starts.data() + base, count};
+            const auto owners = project_function_owner_flags(batch);
+            if (!owners)
+                return reject("persisted_owner_query_failed");
+            if (owners->size() != count)
+                return reject("persisted_owner_query_misaligned");
+            if (std::ranges::any_of(*owners, [](std::uint8_t owner) { return owner != 0U; }))
+                return reject("existing_function_owner");
+            if (std::ranges::any_of(batch, [this](Address address) { return function_containing(address) != nullptr; }))
+                return reject("existing_function_owner");
+        }
+
+        // Persisted decoded Listing evidence takes precedence for function ownership. Earlier legacy callbacks can
+        // create a local data annotation at one of these bytes because their fresh PE context is not hydrated with
+        // the project's Listing rows. Keep that annotation intact, but do not let it block the required owner.
+
+        Function function{entry, address_name(entry), {entry}, {}, {}, false, false};
+        function.undefined = undefined;
+        function.analysis_provenance = std::move(analysis_provenance);
+        function.body_ranges = std::move(normalized);
         const auto inserted = functions_.emplace(entry, std::move(function)).first;
         function_entry_index_.emplace(entry, std::addressof(inserted->second));
         add_function_body_index(entry, function_body_index_pages(inserted->second));
@@ -5032,12 +6084,13 @@ public:
     [[nodiscard]] bool create_function(Address entry, std::string name = {}, std::string producer = {},
                                        std::size_t work_item_index = 0U, std::size_t work_item_total = 0U,
                                        std::vector<Address> referring_thunk_addresses = {},
-                                       SymbolSource name_source = SymbolSource::default_source) {
+                                       SymbolSource name_source = SymbolSource::default_source,
+                                       std::string analysis_provenance = {}) {
         MutationScope mutation{*this, "function"};
         if (name.empty()) {
             if (const auto exported = exported_function_name_indices_.find(entry);
                 exported != exported_function_name_indices_.end()) {
-                const auto& symbol = image_.exported_symbols()[exported->second];
+                const auto& symbol = image_->exported_symbols()[exported->second];
                 name = symbol.name.value_or("Ordinal_" + std::to_string(symbol.ordinal));
                 name_source = SymbolSource::imported;
             }
@@ -5091,7 +6144,7 @@ public:
                 }
             }
             if (candidate_instruction && candidate_end && instruction_range_overlaps(entry, *candidate_end) &&
-                create_function_placeholder(entry, name)) {
+                create_function_placeholder(entry, name, analysis_provenance)) {
                 // Ghidra can create the requested function boundary after its scheduled disassembly is rejected by
                 // an existing code unit. Keep the boundary, but do not leave an impossible overlapping instruction.
                 report_function_candidate_decision(
@@ -5392,7 +6445,7 @@ public:
                            proposal.instruction_evidence == proposal_instruction_evidence;
                 });
             if (complete_instruction_evidence && !duplicate_proposal) {
-                // Exact replay evidence remains the production default for the legacy persistence adapter.
+                // Full replay evidence remains available to direct/oracle contexts that retain proposal payloads.
                 const std::size_t proposal_index = function_candidate_proposals_.size();
                 function_candidate_proposals_.push_back(FunctionCandidateProposal{
                     entry, proposal_name, proposal_ranges, proposal_instruction_starts, proposal_producer,
@@ -5727,6 +6780,7 @@ public:
         }
 
         Function function{entry, proposal_name, {}, {}, {}, false, false};
+        function.analysis_provenance = std::move(analysis_provenance);
         if (!name.empty()) {
             function.name_source = name_source;
             if (name_source != SymbolSource::default_source) {
@@ -5788,7 +6842,7 @@ public:
         bool matching_export_symbol = false;
         if (const auto exported = exported_function_name_indices_.find(entry);
             exported != exported_function_name_indices_.end()) {
-            const auto& export_symbol = image_.exported_symbols()[exported->second];
+            const auto& export_symbol = image_->exported_symbols()[exported->second];
             const std::string export_name =
                 export_symbol.name.value_or("Ordinal_" + std::to_string(export_symbol.ordinal));
             matching_export_symbol = export_name == name;
@@ -5986,8 +7040,8 @@ public:
         function->second.body_ranges = build_body_ranges(*this, function->second.instruction_starts);
         function->second.body.clear();
         if (materialize_function_body_bytes_) {
-            // Preserve the runtime project's expanded-address representation; range-only benchmark contexts keep the
-            // same exact membership in body_ranges without duplicating every byte as a tree node.
+            // Standalone contexts can preserve the expanded-address representation; range-only project and benchmark
+            // contexts keep the same exact membership in body_ranges without a tree node for every byte.
             for (const auto& range : function->second.body_ranges) {
                 insert_address_range(function->second.body, range);
             }
@@ -6212,7 +7266,7 @@ public:
             return false;
         }
         const auto end = checked_add(data.address, static_cast<std::uint64_t>(data.size - 1U));
-        if (!end || !image_.find_memory_region(data.address, data.size)) {
+        if (!end || !image_->find_memory_region(data.address, data.size)) {
             return false;
         }
         // All data producers share the same exact code guard so strings and pointer cells cannot disagree about
@@ -6278,7 +7332,7 @@ public:
             return false;
         }
         const auto end = checked_add(alignment.address, alignment.size - 1U);
-        if (!end || !image_.find_memory_region(alignment.address, alignment.size) ||
+        if (!end || !image_->find_memory_region(alignment.address, alignment.size) ||
             instruction_range_overlaps(alignment.address, *end)) {
             return false;
         }
@@ -6362,7 +7416,7 @@ public:
             return false;
         }
         const auto end = checked_add(address, static_cast<std::uint64_t>(size - 1U));
-        if (!end || !image_.find_memory_region(address, size) || instruction_range_overlaps(address, *end)) {
+        if (!end || !image_->find_memory_region(address, size) || instruction_range_overlaps(address, *end)) {
             mutation.finish("invalid_or_code_overlapping_extent");
             return false;
         }
@@ -6499,7 +7553,7 @@ public:
             return false;
         }
         const auto end = checked_add(string.address, static_cast<std::uint64_t>(string.size - 1U));
-        if (!end || !image_.find_memory_region(string.address, string.size) ||
+        if (!end || !image_->find_memory_region(string.address, string.size) ||
             instruction_range_overlaps(string.address, *end)) {
             mutation.finish("overlap_rejected");
             return false;
@@ -6695,7 +7749,7 @@ public:
                 !std::all_of(
                     table.secondary_index_values.begin(), table.secondary_index_values.end(),
                     [&](std::uint8_t value) { return value < table.targets.size(); }) ||
-                !image_.find_memory_region(*table.secondary_index_address, index_size)) {
+                !image_->find_memory_region(*table.secondary_index_address, index_size)) {
                 return false;
             }
         }
@@ -6715,7 +7769,7 @@ public:
         for (std::size_t index = 0; index < table.targets.size(); ++index) {
             const auto offset = static_cast<std::uint64_t>(index) * table.entry_size;
             const auto cell = checked_add(table.address, offset);
-            if (!cell || !image_.find_memory_region(*cell, table.entry_size)) {
+            if (!cell || !image_->find_memory_region(*cell, table.entry_size)) {
                 return false;
             }
             const auto cell_end = checked_add(*cell, table.entry_size - 1U);
@@ -8515,6 +9569,34 @@ public:
         return nullptr;
     }
 
+    /// Returns whether any live function body intersects one inclusive address range.
+    /// @param start First address in the proposed range.
+    /// @param end Inclusive final address in the proposed range.
+    /// @return True if a body range already claims any byte in the proposed range.
+    /// @remarks The body-page index limits inspection to pages touched by the new function, not all project functions.
+    [[nodiscard]] bool function_body_overlaps_range(Address start, Address end) const noexcept {
+        if (start > end)
+            return false;
+        const std::uint64_t first_page = start >> 12U;
+        const std::uint64_t last_page = end >> 12U;
+        for (std::uint64_t page = first_page;; ++page) {
+            const auto owners = function_body_page_owners_.find(page);
+            if (owners != function_body_page_owners_.end()) {
+                for (const Function* function : owners->second) {
+                    if (function == nullptr)
+                        continue;
+                    if (std::ranges::any_of(function->body_ranges, [start, end](const AddressRange& range) {
+                            return range.start <= end && start <= range.end;
+                        }))
+                        return true;
+                }
+            }
+            if (page == last_page)
+                break;
+        }
+        return false;
+    }
+
     /// Returns the function at an exact entry address, if any.
     [[nodiscard]] const Function* function_at(Address address) const noexcept {
         // std::map node addresses survive insertions, so the side index returns the authoritative object without a
@@ -8542,7 +9624,7 @@ public:
 
     /// Returns a mapped executable region containing an address.
     [[nodiscard]] std::optional<pe::MemoryRegion> executable_region(Address address) const noexcept {
-        const auto region = image_.find_memory_region(address);
+        const auto region = image_->find_memory_region(address);
         if (!region || !region->executable) {
             return std::nullopt;
         }
