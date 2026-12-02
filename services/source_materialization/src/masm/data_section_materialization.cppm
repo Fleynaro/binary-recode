@@ -481,25 +481,12 @@ struct StreamSummary final {
     bool compile_ready{};
 };
 
-/// Builds the small top-level assembler file that inserts every independently rendered include part.
-[[nodiscard]] inline core::Result<std::string> make_section_root_assembly(std::string_view section_name,
-                                                                          std::uint32_t part_count,
-                                                                          std::uint32_t retire_parts_through = 0U) {
-    if (section_name.empty() || section_name.size() > 128U || part_count == 0U || part_count > 16'384U)
-        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                 "MASM section root has an invalid name or part count"));
+/// Returns the physical path for one independently generated section-chain part.
+[[nodiscard]] inline std::string section_part_relative_path(std::string_view section_name, std::uint32_t part_index) {
     const auto safe_section = safe_section_file_stem(section_name);
-    std::string result;
-    result.reserve(static_cast<std::size_t>(part_count) * (safe_section.size() + 40U) + 128U);
-    result.append("; Generated data section.\n; Parts: ").append(std::to_string(part_count)).append("\n");
-    if (retire_parts_through > part_count)
-        result.append("; RetireThrough: ").append(std::to_string(retire_parts_through)).append("\n");
-    for (std::uint32_t part_index{1U}; part_index <= part_count; ++part_index) {
-        result.append("INCLUDE asm\\").append(safe_section).append("_part_").append(std::to_string(part_index))
-            .append(".inc\n");
-    }
-    result.append("\nEND\n");
-    return result;
+    if (part_index == 1U)
+        return "asm/" + safe_section + ".asm";
+    return "asm/" + safe_section + "_part_" + std::to_string(part_index) + ".inc";
 }
 
 /// Database-free deterministic generator for standalone data-section MASM objects.
@@ -568,8 +555,7 @@ public:
             (part && (part->part_index == 0U || part->part_index > part_count)) || (!part && part_count != 1U))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "MASM output part has an invalid range or index"));
-        output.relative_path = part ? "asm/" + safe_section + "_part_" +
-                                          std::to_string(part->part_index) + ".inc"
+        output.relative_path = part ? section_part_relative_path(input.section_name, part->part_index)
                                     : "asm/" + safe_section + ".asm";
         std::map<std::uint64_t, std::vector<const Symbol*>> symbols_at;
         std::map<std::uint64_t, std::vector<const DataObjectRoot*>> data_objects_at;
@@ -1025,7 +1011,7 @@ public:
             relocations_at.erase(offset);
         const auto section_start_label = section_address_anchor(input.section_name, input.section_file_backed);
         const auto section_end_label = "recode_" + safe_section + "_end";
-        const auto offset_macro = part ? "CHECK_OFFSET_" + std::to_string(part->part_index) : "CHECK_OFFSET";
+        const auto offset_macro = "CHECK_OFFSET";
         if (part && part->begin_offset != 0U)
             external_names.try_emplace(section_start_label, SymbolKind::global);
         for (const auto& [offset, relocation] : relocations_at) {
@@ -1043,8 +1029,10 @@ public:
             !assembly.append_hex(input.start.offset + render_begin) ||
             !assembly.append("; size: ") || !assembly.append_hex(render_end - render_begin) ||
             !assembly.append(".\nOPTION CASEMAP:NONE\n\n") ||
-            !assembly.append(offset_macro) || !assembly.append(" MACRO base_label, expected_offset\n") ||
-            !assembly.append("    .ERRNZ (($ - base_label) - expected_offset)\n") || !assembly.append("ENDM\n\n"))
+            ((!part || part->part_index == 1U) &&
+             (!assembly.append("CHECK_OFFSET MACRO base_label, expected_offset\n") ||
+              !assembly.append("    .ERRNZ (($ - base_label) - expected_offset)\n") ||
+              !assembly.append("ENDM\n\n"))))
             return output_limit_error();
         for (const auto& [name, kind] : external_names) {
             if (!assembly.append("EXTERN ") || !assembly.append(name) ||
@@ -1451,8 +1439,14 @@ public:
              (!assembly.append(section_end_label) || !assembly.append(" LABEL BYTE\n"))) ||
             !assembly.append("recode_") || !assembly.append(safe_section) || !assembly.append(" ENDS\n"))
             return assembly.error_or_output_limit();
-        if (!part && !assembly.append("\nEND\n"))
+        if (part && part->part_index < part_count) {
+            if (!assembly.append("\nINCLUDE asm\\") || !assembly.append(safe_section) ||
+                !assembly.append("_part_") || !assembly.append_decimal(part->part_index + 1U) ||
+                !assembly.append(".inc\n"))
+                return assembly.error_or_output_limit();
+        } else if (!assembly.append("\nEND\n")) {
             return assembly.error_or_output_limit();
+        }
         if (!assembly.finish())
             return assembly.error_or_output_limit();
         if (part)

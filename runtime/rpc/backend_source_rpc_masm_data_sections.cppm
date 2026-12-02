@@ -82,107 +82,34 @@ BackendSourceRpcService::regenerate_masm_data_section(
     if (finalizing) {
         if (!publication_gate)
             return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                          "MASM root finalization requires its current-plan gate"),
-                        "validate_root_publication_gate");
+                                          "MASM section-chain cleanup requires its current-plan gate"),
+                        "validate_chain_cleanup_gate");
         const auto current_plan = publication_gate();
         if (!current_plan)
-            return fail(current_plan.error(), "validate_root_publication_gate");
+            return fail(current_plan.error(), "validate_chain_cleanup_gate");
         if (!*current_plan) {
-            span.result("root_plan_superseded_before_publication");
+            span.result("chain_cleanup_superseded_before_run");
             return std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
         }
         const auto safe_section = data_sections::safe_section_file_stem(artifact_name);
-        const auto root_path = "asm/" + safe_section + ".asm";
-        constexpr std::uint32_t maximum_parts{16'384U};
         source_materialization::ProjectSourceMaterializationFileIndexProvider source_index_provider{
             context_.project_state.facade->source_materialization_file_index_provider()};
-        std::uint32_t retire_through{};
-        const auto previous_root = artifact_provider.read_bounded(root_path, 2U * 1024U * 1024U);
-        if (!previous_root)
-            return fail(previous_root.error(), "read_previous_masm_section_root");
-        if (previous_root->has_value()) {
-            const auto root_text = std::string_view{previous_root->value()};
-            for (std::size_t line_start{}; line_start < root_text.size();) {
-                const auto line_end = root_text.find('\n', line_start);
-                const auto line = root_text.substr(
-                    line_start, (line_end == std::string_view::npos ? root_text.size() : line_end) - line_start);
-                for (const auto prefix : {std::string_view{"; Parts: "}, std::string_view{"; RetireThrough: "}}) {
-                    if (!line.starts_with(prefix))
-                        continue;
-                    std::uint32_t count{};
-                    const auto digits = line.substr(prefix.size());
-                    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), count);
-                    if (error == std::errc{} && end == digits.data() + digits.size() && count <= maximum_parts)
-                        retire_through = std::max(retire_through, count);
-                }
-                if (line_end == std::string_view::npos)
-                    break;
-                line_start = line_end + 1U;
-            }
-        }
-        const auto staged_root = data_sections::make_section_root_assembly(artifact_name, part_count, retire_through);
-        if (!staged_root)
-            return fail(staged_root.error(), "build_masm_section_root");
-        const auto root_published = artifact_provider.publish_stream(
-            root_path,
-            [&](std::ostream& output) {
-                output.write(staged_root->data(), static_cast<std::streamsize>(staged_root->size()));
-            },
-            publication_gate);
-        if (!root_published)
-            return fail(root_published.error(), "publish_masm_section_root");
-        const auto root_plan_still_current = publication_gate();
-        if (!root_plan_still_current)
-            return fail(root_plan_still_current.error(), "revalidate_root_publication_gate");
-        if (!*root_plan_still_current) {
-            span.result("root_plan_superseded_after_publication");
+        const auto cleanup_plan_current = publication_gate();
+        if (!cleanup_plan_current)
+            return fail(cleanup_plan_current.error(), "revalidate_section_chain_cleanup_gate");
+        if (!*cleanup_plan_current) {
+            span.result("chain_cleanup_superseded");
             return std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
         }
+        // Part one used to be a same-level include. Remove that obsolete physical path after
+        // its stable source identity has been republished at <section>.asm.
+        const auto obsolete_first_part = artifact_provider.remove("asm/" + safe_section + "_part_1.inc");
+        if (!obsolete_first_part)
+            return fail(obsolete_first_part.error(), "remove_obsolete_first_section_part");
         span.attribute("recode.source.masm.section.part_count", static_cast<std::int64_t>(part_count));
-        if (retire_through > part_count) {
-            for (std::uint32_t stale_index = part_count + 1U; stale_index <= retire_through; ++stale_index) {
-                const auto cleanup_plan_current = publication_gate();
-                if (!cleanup_plan_current)
-                    return fail(cleanup_plan_current.error(), "revalidate_stale_part_cleanup_gate");
-                if (!*cleanup_plan_current) {
-                    span.result("stale_part_cleanup_superseded");
-                    return std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
-                }
-                const auto removed = artifact_provider.remove(
-                    "asm/" + safe_section + "_part_" + std::to_string(stale_index) + ".inc");
-                if (!removed)
-                    return fail(removed.error(), "remove_stale_masm_section_part");
-                const auto source_identity = data_sections::section_part_source_identity(region.id.value(), stale_index);
-                if (!source_identity)
-                    return fail(source_identity.error(), "build_stale_part_source_identity");
-                if (source_index_provider.available()) {
-                    const auto removed_index = source_index_provider.remove_file(*source_identity);
-                    if (!removed_index)
-                        return fail(removed_index.error(), "remove_stale_masm_section_part_index");
-                }
-            }
-            const auto clean_root = data_sections::make_section_root_assembly(artifact_name, part_count);
-            if (!clean_root)
-                return fail(clean_root.error(), "build_clean_masm_section_root");
-            const auto republished = artifact_provider.publish_stream(
-                root_path,
-                [&](std::ostream& output) {
-                    output.write(clean_root->data(), static_cast<std::streamsize>(clean_root->size()));
-                },
-                publication_gate);
-            if (!republished)
-                return fail(republished.error(), "clear_masm_section_retirement_marker");
-            const auto clean_root_current = publication_gate();
-            if (!clean_root_current)
-                return fail(clean_root_current.error(), "revalidate_clean_root_publication_gate");
-            if (!*clean_root_current) {
-                span.result("clean_root_publication_superseded");
-                return std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
-            }
-        }
         if (!source_index_provider.available())
             return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                          "MASM root finalization has no source dependency index"),
+                                          "MASM chain cleanup has no source dependency index"),
                         "resolve_stale_part_index");
         const auto stale_records = source_index_provider.source_file_records_for_artifact_owner_after_part(
             region.id.value(), part_count);
@@ -203,8 +130,8 @@ BackendSourceRpcService::regenerate_masm_data_section(
             if (!metadata || metadata->kind != "masm_data_section_part" ||
                 metadata->owner_id != region.id.value() || metadata->artifact_name != artifact_name ||
                 metadata->part_index <= part_count || metadata->part_count < metadata->part_index ||
-                stale_record.relative_path != "asm/" + safe_section + "_part_" +
-                                                 std::to_string(metadata->part_index) + ".inc")
+                stale_record.relative_path != data_sections::section_part_relative_path(
+                                                  artifact_name, metadata->part_index))
                 return fail(core::Error::make(core::DiagnosticCode::projection_failure,
                                               "Indexed stale MASM part metadata does not match its owner path"),
                             "validate_stale_section_part_record");
@@ -232,7 +159,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
             if (!removed_index)
                 return fail(removed_index.error(), "remove_stale_masm_section_part_index_batch");
         }
-        span.result("root_published");
+        span.result("section_chain_cleaned");
         return std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
     }
 
@@ -922,8 +849,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
 
     telemetry::Span publication_span{"source.masm_data_section.publish", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
-    const auto output_relative_path = std::string{"asm/"} + data_sections::safe_section_file_stem(artifact_name) +
-                                      "_part_" + std::to_string(part_index) + ".inc";
+    const auto output_relative_path = data_sections::section_part_relative_path(artifact_name, part_index);
     const auto source_identity = data_sections::section_part_source_identity(region.id.value(), part_index);
     if (!source_identity)
         return fail(source_identity.error(), "build_source_file_identity");

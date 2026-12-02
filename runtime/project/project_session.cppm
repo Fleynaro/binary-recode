@@ -1385,8 +1385,8 @@ struct RegenerateMasmDataSectionTask final {
     std::vector<std::uint32_t> requested_part_indices;
     /// Exact child parts admitted by the current plan; persisted so a targeted coordinator waits only on its children.
     std::vector<std::uint32_t> planned_part_indices;
-    /// Whether this plan must publish the root include file after its selected parts complete.
-    bool finalize_root{};
+    /// Whether the coordinator must validate the full chain and clean up stale parts after selected children complete.
+    bool finalize_chain{};
 };
 
 /// Carries one renamed symbol address to the bounded background section-dependency fan-out task.
@@ -2192,10 +2192,34 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
             std::to_string(part_index)};
 }
 
-/// Identifies a semantic MASM data-section part row without treating root `.asm` aggregators as entity sources.
+/// Identifies one semantic MASM data-section chain part, including part one's `.asm` file.
 [[nodiscard]] bool is_masm_data_section_part_source_file(
     const recode::core::SourceFileIdentity& identity) noexcept {
     return identity.id.starts_with("masm-data-section-part-v1:");
+}
+
+/// Returns the generated peer-file path associated with one stable section-part identity.
+[[nodiscard]] std::string masm_data_section_part_relative_path(std::string_view artifact_name,
+                                                               std::uint32_t part_index) {
+    if (artifact_name.starts_with('.'))
+        artifact_name.remove_prefix(1U);
+    std::string stem;
+    stem.reserve(artifact_name.size());
+    for (const auto character : artifact_name)
+        if ((character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z') ||
+            (character >= '0' && character <= '9') || character == '_')
+            stem.push_back(character);
+        else if (stem.empty() || stem.back() != '_')
+            stem.push_back('_');
+    while (!stem.empty() && stem.back() == '_')
+        stem.pop_back();
+    if (stem.empty())
+        stem = "section";
+    if (stem.front() >= '0' && stem.front() <= '9')
+        stem.insert(0U, "s_");
+    if (part_index == 1U)
+        return "asm/" + stem + ".asm";
+    return "asm/" + stem + "_part_" + std::to_string(part_index) + ".inc";
 }
 
 /// Fingerprints one file generation against its project and overlay inputs; forced native refreshes may add a run token.
@@ -2356,7 +2380,7 @@ parse_regenerate_masm_companion_task(std::string_view payload) {
     nlohmann::json range = nullptr;
     if (task.part_range)
         range = nlohmann::json{{"begin", task.part_range->first}, {"end", task.part_range->second}};
-    const nlohmann::json payload{{"schemaVersion", 5},
+    const nlohmann::json payload{{"schemaVersion", 6},
                                  {"regionId", region.id.value()},
                                  {"name", region.name},
                                  {"artifactName", task.artifact_name.empty() ? region.name : task.artifact_name},
@@ -2381,19 +2405,19 @@ parse_regenerate_masm_companion_task(std::string_view payload) {
                                  {"planId", task.plan_id},
                                  {"requestedPartIndices", task.requested_part_indices},
                                  {"plannedPartIndices", task.planned_part_indices},
-                                 {"finalizeRoot", task.finalize_root}};
-    return "regenerate-masm-data-section-v5;" + payload.dump();
+                                 {"finalizeChain", task.finalize_chain}};
+    return "regenerate-masm-data-section-v6;" + payload.dump();
 }
 
 /// Parses one versioned mapped-section identity after checking its address and object-store bounds.
 [[nodiscard]] std::optional<RegenerateMasmDataSectionTask>
 parse_regenerate_masm_data_section_task(std::string_view payload_text) {
-    constexpr std::string_view prefix{"regenerate-masm-data-section-v5;"};
+    constexpr std::string_view prefix{"regenerate-masm-data-section-v6;"};
     if (!payload_text.starts_with(prefix))
         return std::nullopt;
     const auto json = nlohmann::json::parse(payload_text.substr(prefix.size()), nullptr, false);
     if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
-        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 5 ||
+        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 6 ||
         !json.contains("regionId") || !json["regionId"].is_string() || json["regionId"].get<std::string>().empty() ||
         !json.contains("name") || !json["name"].is_string() || json["name"].get<std::string>().empty() ||
         !json.contains("artifactName") || !json["artifactName"].is_string() ||
@@ -2412,7 +2436,7 @@ parse_regenerate_masm_data_section_task(std::string_view payload_text) {
         !json.contains("planId") || !json["planId"].is_string() ||
         !json.contains("requestedPartIndices") || !json["requestedPartIndices"].is_array() ||
         !json.contains("plannedPartIndices") || !json["plannedPartIndices"].is_array() ||
-        !json.contains("finalizeRoot") || !json["finalizeRoot"].is_boolean())
+        !json.contains("finalizeChain") || !json["finalizeChain"].is_boolean())
         return std::nullopt;
 
     const auto read_bool = [&json](std::string_view key) -> std::optional<bool> {
@@ -2509,7 +2533,7 @@ parse_regenerate_masm_data_section_task(std::string_view payload_text) {
     return RegenerateMasmDataSectionTask{std::move(region), json["artifactName"].get<std::string>(),
                                          json["sourceOverlayRevision"].get<std::uint64_t>(), part_range, part_index,
                                          part_count, planned_revision, plan_id, std::move(requested_part_indices),
-                                         std::move(planned_part_indices), json["finalizeRoot"].get<bool>()};
+                                         std::move(planned_part_indices), json["finalizeChain"].get<bool>()};
 }
 
 /// Creates a stable one-region task input; exact bytes are loaded on demand by the source-layer worker.
@@ -7213,7 +7237,10 @@ private:
                     metadata->range_begin_offset >= metadata->range_end_offset ||
                     identity.id != project_session_detail::masm_data_section_part_source_identity(
                                        metadata->owner_id, metadata->part_index).id ||
-                    (record != records_by_identity.end() && !record->second.relative_path.ends_with(".inc"))) {
+                    (record != records_by_identity.end() &&
+                     record->second.relative_path !=
+                         project_session_detail::masm_data_section_part_relative_path(metadata->artifact_name,
+                                                                                     metadata->part_index))) {
                     ++invalid_section_file_count;
                     continue;
                 }
@@ -8224,7 +8251,7 @@ private:
         const auto current_task = project_session_detail::RegenerateMasmDataSectionTask{
             current_region->value(), parsed->artifact_name, parsed->source_overlay_revision, parsed->part_range,
             parsed->part_index, parsed->part_count, parsed->planned_revision, parsed->plan_id,
-            parsed->requested_part_indices, parsed->planned_part_indices, parsed->finalize_root};
+            parsed->requested_part_indices, parsed->planned_part_indices, parsed->finalize_chain};
         const auto current_request = project_session_detail::make_regenerate_masm_data_section_task_request(
             current_task, live_query->current_revision().value, part_task ? task.parent_task_id : std::nullopt);
 
@@ -8343,7 +8370,8 @@ private:
                     const auto expected_identity = project_session_detail::masm_data_section_part_source_identity(
                         current_region->value().id.value(), metadata->part_index);
                     if (expected_identity.id != record.identity.id ||
-                        !record.relative_path.starts_with("asm/") || !record.relative_path.ends_with(".inc") ||
+                        record.relative_path != project_session_detail::masm_data_section_part_relative_path(
+                                                    metadata->artifact_name, metadata->part_index) ||
                         !previous_parts.emplace(metadata->part_index, *metadata).second) {
                         rebuild_all_parts = true;
                         continue;
@@ -8391,7 +8419,7 @@ private:
             waiting.planned_revision = live_revision;
             waiting.plan_id = plan_id;
             waiting.planned_part_indices.assign(selected_part_indices.begin(), selected_part_indices.end());
-            waiting.finalize_root = rebuild_all_parts;
+            waiting.finalize_chain = rebuild_all_parts;
             const auto planned_payload = project_session_detail::serialize_regenerate_masm_data_section_task(waiting);
             const auto persisted_plan = task_queue_->update_running_task_payload(
                 task.task_id, task.active_run_id, task.lease_owner, planned_payload);
@@ -8417,7 +8445,7 @@ private:
                 child.plan_id = plan_id;
                 child.requested_part_indices.clear();
                 child.planned_part_indices.clear();
-                child.finalize_root = false;
+                child.finalize_chain = false;
                 requests.push_back(project_session_detail::make_regenerate_masm_data_section_task_request(
                     child, live_query->current_revision().value, task.task_id));
                 if (requests.size() < enqueue_page_size)
@@ -8477,13 +8505,13 @@ private:
         if (child_counts->cancelled != 0U || child_counts->superseded != 0U)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure,
-                "One or more MASM data-section part tasks were cancelled or superseded before root publication"));
+                "One or more MASM data-section part tasks were cancelled or superseded before chain cleanup"));
         if (child_counts->failed != 0U) {
-            bool committed_complete_part_set = parsed->finalize_root &&
+            bool committed_complete_part_set = parsed->finalize_chain &&
                                                parsed->planned_part_indices.size() == parsed->part_count;
             std::string part_set_validation_failure;
-            if (!parsed->finalize_root)
-                part_set_validation_failure = "root finalization was not requested";
+            if (!parsed->finalize_chain)
+                part_set_validation_failure = "chain cleanup was not requested";
             else if (parsed->planned_part_indices.size() != parsed->part_count)
                 part_set_validation_failure = "planned part count does not match the section part count";
             std::vector<core::SourceFileIdentity> expected_part_identities;
@@ -8536,7 +8564,9 @@ private:
                     }
                     const auto& record = *found->second;
                     const auto& metadata = record.artifact_metadata;
-                    if (record.pending || record.content_digest.empty() || !record.relative_path.ends_with(".inc") ||
+                    if (record.pending || record.content_digest.empty() ||
+                        record.relative_path != project_session_detail::masm_data_section_part_relative_path(
+                                                    parsed->artifact_name, part_index) ||
                         !metadata ||
                         metadata->kind != "masm_data_section_part" ||
                         metadata->owner_id != current_region->value().id.value() ||
@@ -8566,11 +8596,11 @@ private:
                     parsed->source_overlay_revision, std::nullopt, task.active_run_id);
                 const auto current_plan = publication_gate();
                 if (!current_plan) {
-                    span.fail(current_plan.error(), "validate_masm_section_root_plan");
+                    span.fail(current_plan.error(), "validate_masm_section_chain_plan");
                     return std::unexpected(current_plan.error());
                 }
                 if (!*current_plan) {
-                    span.result("root_plan_superseded_before_publication");
+                    span.result("chain_plan_superseded_before_cleanup");
                     return task_queue::TaskHandlerResult{"masm_data_section_plan_superseded", false};
                 }
                 const auto finalized = publisher(
@@ -8578,13 +8608,13 @@ private:
                     current_request.input_fingerprint, 0U, parsed->part_count, std::nullopt, publication_gate, stop);
                 if (!finalized)
                     return std::unexpected(finalized.error());
-                span.attribute("recode.source.masm.section.root_published_with_part_diagnostics", true);
-                span.result("root_published_with_part_diagnostics");
-                return task_queue::TaskHandlerResult{"masm_data_section_root_published_with_part_diagnostics", false};
+                span.attribute("recode.source.masm.section.chain_cleaned_with_part_diagnostics", true);
+                span.result("chain_cleaned_with_part_diagnostics");
+                return task_queue::TaskHandlerResult{"masm_data_section_chain_cleaned_with_part_diagnostics", false};
             }
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure,
-                "One or more MASM data-section part tasks failed before a complete indexed root could be published: " +
+                "One or more MASM data-section part tasks failed before a complete indexed chain could be cleaned: " +
                     part_set_validation_failure + " (verified_end=" + std::to_string(verified_range_end) +
                     ", section_size=" + std::to_string(section_size) + ")"));
         }
@@ -8597,24 +8627,24 @@ private:
             return task_queue::TaskHandlerResult{"waiting_for_masm_data_section_parts", true, true};
         }
 
-        if (parsed->finalize_root) {
+        if (parsed->finalize_chain) {
             const auto publication_gate = make_plan_publication_gate(
                 task.task_id, parsed->plan_id, parsed->part_count, parsed->planned_revision,
                 parsed->source_overlay_revision, std::nullopt, task.active_run_id);
             const auto current_plan = publication_gate();
             if (!current_plan) {
-                span.fail(current_plan.error(), "validate_masm_section_root_plan");
+                span.fail(current_plan.error(), "validate_masm_section_chain_plan");
                 return std::unexpected(current_plan.error());
             }
             if (!*current_plan) {
-                span.result("root_plan_superseded_before_publication");
+                span.result("chain_plan_superseded_before_cleanup");
                 return task_queue::TaskHandlerResult{"masm_data_section_plan_superseded", false};
             }
             const auto finalized = publisher(current_region->value(), parsed->artifact_name,
                                              live_query->current_revision().value, current_request.input_fingerprint,
                                              0U, parsed->part_count, std::nullopt, publication_gate, stop);
             if (!finalized) {
-                span.fail(finalized.error(), "publish_masm_data_section_root");
+                span.fail(finalized.error(), "clean_masm_data_section_chain");
                 return std::unexpected(finalized.error());
             }
         }
@@ -8623,9 +8653,9 @@ private:
                        static_cast<std::int64_t>(live_query->current_revision().value));
         span.attribute("recode.task_queue.section_name", parsed->artifact_name);
         span.attribute("recode.source.masm.section.part_count", static_cast<std::int64_t>(parsed->part_count));
-        span.result(parsed->finalize_root ? "root_published" : "affected_parts_published");
-        return task_queue::TaskHandlerResult{parsed->finalize_root ? "masm_data_section_regenerated"
-                                                                   : "masm_data_section_affected_parts_regenerated",
+        span.result(parsed->finalize_chain ? "chain_cleaned" : "affected_parts_published");
+        return task_queue::TaskHandlerResult{parsed->finalize_chain ? "masm_data_section_regenerated"
+                                                                    : "masm_data_section_affected_parts_regenerated",
                                              false};
     }
 

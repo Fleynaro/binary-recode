@@ -1067,7 +1067,7 @@ TEST(MasmDataSectionChunking, DerivesGlobalObjectAndRelocationExtentsFromRendere
     }
 }
 
-TEST(MasmDataSectionChunking, RendersIndependentIncludesAndRootWithExactByteCoverage) {
+TEST(MasmDataSectionChunking, RendersIndependentChainPartsWithExactByteCoverage) {
     data_sections::Input input;
     input.section_name = ".rdata";
     input.kind = data_sections::SectionKind::read_only;
@@ -1115,15 +1115,26 @@ TEST(MasmDataSectionChunking, RendersIndependentIncludesAndRootWithExactByteCove
         const auto rendered = data_sections::MaterializationService{}.materialize_to(
             input, read_bytes, write_text, range, static_cast<std::uint32_t>(plan->size()));
         ASSERT_TRUE(rendered) << rendered.error().message;
-        EXPECT_EQ(rendered->relative_path,
-                  "asm/rdata_part_" + std::to_string(range.part_index) + ".inc");
+        EXPECT_EQ(rendered->relative_path, data_sections::section_part_relative_path(".rdata", range.part_index));
         EXPECT_EQ(rendered->raw_byte_count, range.end_offset - range.begin_offset);
-        EXPECT_EQ(part_text.find("\nEND\n"), std::string::npos);
-        EXPECT_NE(part_text.find("CHECK_OFFSET_" + std::to_string(range.part_index) + " MACRO"), std::string::npos);
-        if (range.part_index == 1U)
+        if (range.part_index == plan->size()) {
+            EXPECT_NE(part_text.find("\nEND\n"), std::string::npos);
+            EXPECT_EQ(part_text.find("\nINCLUDE asm\\rdata_part_"), std::string::npos);
+        } else {
+            EXPECT_EQ(part_text.find("\nEND\n"), std::string::npos);
+            EXPECT_NE(part_text.find("\nINCLUDE asm\\rdata_part_" + std::to_string(range.part_index + 1U) +
+                                    ".inc\n"), std::string::npos);
+        }
+        if (range.part_index == 1U) {
+            EXPECT_NE(part_text.find("CHECK_OFFSET MACRO base_label, expected_offset\n"
+                                     "    .ERRNZ (($ - base_label) - expected_offset)\nENDM\n"),
+                      std::string::npos);
             EXPECT_NE(part_text.find("PUBLIC recode_rdata_start"), std::string::npos);
-        else
+        } else {
+            EXPECT_EQ(part_text.find("CHECK_OFFSET MACRO"), std::string::npos);
+            EXPECT_EQ(part_text.find("CHECK_OFFSET_"), std::string::npos);
             EXPECT_EQ(part_text.find("PUBLIC recode_rdata_start"), std::string::npos);
+        }
         if (range.begin_offset <= 8190U && 8198U <= range.end_offset) {
             EXPECT_NE(part_text.find("EXTERN g_other_part:BYTE"), std::string::npos);
             EXPECT_NE(part_text.find("EXTERN outside_global:BYTE"), std::string::npos);
@@ -1135,17 +1146,14 @@ TEST(MasmDataSectionChunking, RendersIndependentIncludesAndRootWithExactByteCove
         part_texts.push_back(std::move(part_text));
     }
 
-    const auto root = data_sections::make_section_root_assembly(input.section_name,
-                                                                 static_cast<std::uint32_t>(plan->size()));
-    ASSERT_TRUE(root);
     EXPECT_EQ(raw_bytes, input.original_bytes.size());
     EXPECT_TRUE(std::ranges::all_of(byte_reads, [](std::uint8_t count) { return count <= 1U; }));
-    EXPECT_NE(root->find("INCLUDE asm\\rdata_part_1.inc"), std::string::npos);
-    EXPECT_NE(root->find("INCLUDE asm\\rdata_part_" + std::to_string(plan->size()) + ".inc"), std::string::npos);
-    ASSERT_NE(root->find("\nEND\n"), std::string::npos);
-    EXPECT_EQ(root->find("\nEND\n"), root->rfind("\nEND\n"));
-    for (const auto& part : part_texts)
-        EXPECT_EQ(part.find("\nEND\n"), std::string::npos);
+    EXPECT_EQ(std::ranges::count_if(part_texts, [](const auto& part) {
+                  return part.find("CHECK_OFFSET MACRO base_label, expected_offset") != std::string::npos;
+              }), 1);
+    EXPECT_EQ(std::ranges::count_if(part_texts, [](const auto& part) {
+                  return part.find("\nEND\n") != std::string::npos;
+              }), 1);
 }
 
 } // namespace recode::services::source_materialization::tests

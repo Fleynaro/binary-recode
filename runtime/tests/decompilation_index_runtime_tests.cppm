@@ -2342,7 +2342,7 @@ TEST(RuntimeDependencyIndex, MasmSectionPartsUseUnifiedSourceFileEntityEdgesAndM
     core::SourceMaterializedFile part;
     part.file_id = "masm-data-section-part-v1:fixture:1";
     part.source_identity = {part.file_id};
-    part.relative_path = "asm/rdata_part_1.inc";
+    part.relative_path = "asm/rdata.asm";
     part.file_kind = core::GeneratedSourceFileKind::implementation;
     part.generation = 1U;
     part.project_revision = 17U;
@@ -2379,16 +2379,16 @@ TEST(RuntimeDependencyIndex, MasmSectionPartsUseUnifiedSourceFileEntityEdgesAndM
     ASSERT_TRUE(records) << (records ? "" : records.error().message);
     ASSERT_EQ(records->size(), 1U);
     ASSERT_TRUE(records->front().artifact_metadata.has_value());
-    EXPECT_EQ(records->front().relative_path, "asm/rdata_part_1.inc");
+    EXPECT_EQ(records->front().relative_path, "asm/rdata.asm");
     EXPECT_EQ(records->front().artifact_metadata->owner_id, "region:rdata");
     EXPECT_EQ(records->front().artifact_metadata->range_begin_offset, 0U);
     EXPECT_EQ(records->front().artifact_metadata->range_end_offset, 0x1800U);
     EXPECT_EQ(records->front().artifact_metadata->part_index, 1U);
     EXPECT_EQ(records->front().artifact_metadata->part_count, 2U);
 
-    const auto root_owners = (*opened)->source_file_identities_by_path("asm/rdata.asm");
-    ASSERT_TRUE(root_owners) << (root_owners ? "" : root_owners.error().message);
-    EXPECT_TRUE(root_owners->empty()) << "The root .asm is an include aggregator, not a semantic file owner";
+    const auto first_part_owners = (*opened)->source_file_identities_by_path("asm/rdata.asm");
+    ASSERT_TRUE(first_part_owners) << (first_part_owners ? "" : first_part_owners.error().message);
+    EXPECT_EQ(*first_part_owners, (std::vector<core::SourceFileIdentity>{part.source_identity}));
 
     auto later_part = part;
     later_part.file_id = "masm-data-section-part-v1:fixture:2";
