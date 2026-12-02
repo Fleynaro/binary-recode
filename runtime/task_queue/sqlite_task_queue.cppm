@@ -1240,6 +1240,12 @@ public:
         const auto kind = candidates->front()[1];
         const auto candidate_count = static_cast<std::uint32_t>(candidates->size());
         const auto work_unit_budget = task_work_unit_budget(kind);
+        // Independently generated MASM section parts must occupy separate dispatcher slots. The ordinary
+        // same-kind batch path executes members serially on one worker, which would otherwise collapse a whole
+        // section's part fan-out back into sequential work despite the queue's configured concurrency.
+        const auto maximum_tasks_for_batch = kind == "regenerate_masm_data_section_part"
+                                                 ? 1U
+                                                 : maximum_claim_task_count;
         std::vector<std::int64_t> task_ids;
         std::vector<std::int64_t> current_run_ids;
         task_ids.reserve(std::min<std::size_t>(work_unit_budget, candidates->size()));
@@ -1267,6 +1273,8 @@ public:
             task_ids.push_back(*candidate_id);
             current_run_ids.push_back(*current_run_id);
             total_work_units += *work_units;
+            if (task_ids.size() >= maximum_tasks_for_batch)
+                break;
             if (total_work_units >= work_unit_budget)
                 break;
         }

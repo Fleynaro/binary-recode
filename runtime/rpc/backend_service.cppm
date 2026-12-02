@@ -3113,8 +3113,10 @@ private:
             });
         project_state_.facade->set_generated_masm_data_section_task_publisher(
             [this](const core::MemoryRegion& region, std::string_view artifact_name, auto revision,
-                   std::string_view fingerprint, std::stop_token stop) {
-                return source_rpc_.regenerate_masm_data_section(region, artifact_name, revision, fingerprint, stop);
+                   std::string_view fingerprint, std::uint32_t part_index, std::uint32_t part_count,
+                   std::optional<std::pair<std::uint64_t, std::uint64_t>> part_range, std::stop_token stop) {
+                return source_rpc_.regenerate_masm_data_section(region, artifact_name, revision, fingerprint,
+                                                                part_index, part_count, part_range, stop);
             });
         project_state_.facade->set_generated_source_function_layout_preparer(
             [this](std::span<const core::FunctionSnapshot> functions, core::Revision expected_revision) {

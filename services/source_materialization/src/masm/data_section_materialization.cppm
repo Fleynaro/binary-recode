@@ -15,6 +15,78 @@ namespace cpp_materialization = recode::services::source_materialization;
 
 /// Maximum captured bytes in one independently materialized PE data region.
 inline constexpr std::size_t maximum_section_bytes{64U * 1024U * 1024U};
+inline constexpr std::size_t preferred_data_chunk_bytes{4U * 1024U};
+
+/// One half-open section-relative extent that a generated part must keep intact.
+struct SectionChunkBoundary final {
+    std::uint64_t begin_offset{};
+    std::uint64_t end_offset{};
+};
+
+/// One non-empty, half-open section-relative chunk. Part indices are one-based for stable file names.
+struct SectionChunkRange final {
+    std::uint32_t part_index{};
+    std::uint64_t begin_offset{};
+    std::uint64_t end_offset{};
+};
+
+/// Splits a bounded section near the preferred byte target without cutting through protected entity extents.
+/// Overlapping extents are merged; adjacent half-open extents remain independently cuttable.
+[[nodiscard]] inline core::Result<std::vector<SectionChunkRange>>
+plan_section_chunks(std::uint64_t section_size, std::span<const SectionChunkBoundary> boundaries,
+                    std::size_t preferred_chunk_bytes = preferred_data_chunk_bytes) {
+    if (section_size == 0U || section_size > maximum_section_bytes || preferred_chunk_bytes == 0U ||
+        preferred_chunk_bytes > maximum_section_bytes)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "MASM section chunk plan has an invalid section or target size"));
+
+    std::vector<SectionChunkBoundary> protected_extents;
+    protected_extents.reserve(boundaries.size());
+    for (const auto& boundary : boundaries) {
+        if (boundary.begin_offset >= boundary.end_offset || boundary.end_offset > section_size)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "MASM section chunk boundary is outside the section"));
+        protected_extents.push_back(boundary);
+    }
+    std::ranges::sort(protected_extents, [](const auto& left, const auto& right) {
+        return std::tie(left.begin_offset, left.end_offset) < std::tie(right.begin_offset, right.end_offset);
+    });
+    std::vector<SectionChunkBoundary> merged;
+    merged.reserve(protected_extents.size());
+    for (const auto& extent : protected_extents) {
+        if (!merged.empty() && extent.begin_offset < merged.back().end_offset)
+            merged.back().end_offset = std::max(merged.back().end_offset, extent.end_offset);
+        else
+            merged.push_back(extent);
+    }
+
+    std::vector<SectionChunkRange> parts;
+    const auto maximum_parts = (section_size + preferred_chunk_bytes - 1U) / preferred_chunk_bytes;
+    parts.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(maximum_parts, 16'384U)));
+    std::uint64_t cursor{};
+    while (cursor < section_size) {
+        const auto remaining = section_size - cursor;
+        auto cut = cursor + std::min<std::uint64_t>(preferred_chunk_bytes, remaining);
+        if (cut < section_size) {
+            for (const auto& extent : merged) {
+                if (extent.begin_offset >= cut)
+                    break;
+                if (extent.begin_offset < cut && cut < extent.end_offset) {
+                    const auto previous = extent.begin_offset;
+                    const auto following = extent.end_offset;
+                    cut = previous <= cursor || following - cut <= cut - previous ? following : previous;
+                    break;
+                }
+            }
+        }
+        if (cut <= cursor || cut > section_size || parts.size() >= std::numeric_limits<std::uint32_t>::max())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "MASM section chunk plan could not advance safely"));
+        parts.push_back({static_cast<std::uint32_t>(parts.size() + 1U), cursor, cut});
+        cursor = cut;
+    }
+    return parts;
+}
 
 /// Whether one initialized, readable, non-code memory region can be emitted with a section-address anchor.
 /// File-backed storage is not required: generated data-section artifacts also contain initialized virtual tails.
@@ -286,6 +358,77 @@ struct Input final {
     std::size_t maximum_import_slots{131'072U};
 };
 
+/// Builds protected extents from the renderer's global, typed-object, and encoded-field facts.
+[[nodiscard]] inline core::Result<std::vector<SectionChunkRange>>
+plan_input_chunks(const Input& input, std::span<const SectionChunkBoundary> additional_boundaries = {}) {
+    const auto section_size = input.section_size == 0U ? input.original_bytes.size() : input.section_size;
+    if (section_size == 0U || section_size > input.maximum_section_bytes)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "MASM chunk planner received an invalid input section size"));
+    const auto extent = static_cast<std::uint64_t>(section_size);
+    std::map<std::string_view, const core::DataTypeDescriptor*, std::less<>> types_by_id;
+    for (const auto& type : input.data_types)
+        types_by_id.try_emplace(type.id, std::addressof(type));
+    const auto type_size = [&types_by_id](std::string_view identity) {
+        const core::DataTypeDescriptor* type{};
+        if (const auto found = types_by_id.find(identity); found != types_by_id.end())
+            type = found->second;
+        for (std::size_t depth{}; type && type->kind == core::DataTypeKind::typedef_type && depth < 16U; ++depth) {
+            if (type->size != 0U)
+                return static_cast<std::uint64_t>(type->size);
+            const auto next = types_by_id.find(type->element_type);
+            type = next == types_by_id.end() ? nullptr : next->second;
+        }
+        return type ? static_cast<std::uint64_t>(type->size) : 0U;
+    };
+    std::vector<std::uint64_t> global_offsets;
+    for (const auto& symbol : input.symbols)
+        if (symbol.kind == SymbolKind::global && symbol.offset < extent)
+            global_offsets.push_back(symbol.offset);
+    std::ranges::sort(global_offsets);
+    global_offsets.erase(std::unique(global_offsets.begin(), global_offsets.end()), global_offsets.end());
+
+    std::vector<SectionChunkBoundary> boundaries;
+    boundaries.reserve(input.symbols.size() + input.data_objects.size() + input.relocations.size() +
+                       input.import_slots.size() + input.unresolved_reference_fields.size() +
+                       additional_boundaries.size());
+    const auto append_extent = [&](std::uint64_t offset, std::uint64_t size) {
+        if (offset >= extent || size == 0U)
+            return;
+        const auto bounded = std::min(size, extent - offset);
+        boundaries.push_back({offset, offset + bounded});
+    };
+    for (const auto& symbol : input.symbols) {
+        if (symbol.kind != SymbolKind::global || symbol.offset >= extent)
+            continue;
+        auto size = type_size(symbol.data_type_id);
+        if (size == 0U)
+            size = symbol.data_size;
+        if (size == 0U) {
+            const auto next = std::ranges::upper_bound(global_offsets, symbol.offset);
+            if (next != global_offsets.end())
+                size = *next - symbol.offset;
+        }
+        append_extent(symbol.offset, size);
+    }
+    for (const auto& object : input.data_objects) {
+        if (object.offset >= extent)
+            continue;
+        auto size = object.string_value ? std::uint64_t{} : type_size(object.data_type_id);
+        if (size == 0U)
+            size = object.data_size;
+        append_extent(object.offset, size);
+    }
+    for (const auto& relocation : input.relocations)
+        append_extent(relocation.offset, relocation.width);
+    for (const auto& slot : input.import_slots)
+        append_extent(slot.offset, slot.width);
+    for (const auto& reference : input.unresolved_reference_fields)
+        append_extent(reference.offset, reference.width);
+    boundaries.insert(boundaries.end(), additional_boundaries.begin(), additional_boundaries.end());
+    return plan_section_chunks(extent, boundaries);
+}
+
 /// Fills one caller-owned fixed-size byte window from an absolute section-relative offset.
 using ByteReader = std::function<core::Result<void>(std::uint64_t, std::span<std::uint8_t>)>;
 
@@ -311,6 +454,27 @@ struct StreamSummary final {
     std::size_t output_byte_count{};
     bool compile_ready{};
 };
+
+/// Builds the small top-level assembler file that inserts every independently rendered include part.
+[[nodiscard]] inline core::Result<std::string> make_section_root_assembly(std::string_view section_name,
+                                                                          std::uint32_t part_count,
+                                                                          std::uint32_t retire_parts_through = 0U) {
+    if (section_name.empty() || section_name.size() > 128U || part_count == 0U || part_count > 16'384U)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "MASM section root has an invalid name or part count"));
+    const auto safe_section = safe_section_file_stem(section_name);
+    std::string result;
+    result.reserve(static_cast<std::size_t>(part_count) * (safe_section.size() + 40U) + 128U);
+    result.append("; Generated data section.\n; Parts: ").append(std::to_string(part_count)).append("\n");
+    if (retire_parts_through > part_count)
+        result.append("; RetireThrough: ").append(std::to_string(retire_parts_through)).append("\n");
+    for (std::uint32_t part_index{1U}; part_index <= part_count; ++part_index) {
+        result.append("INCLUDE asm\\").append(safe_section).append("_part_").append(std::to_string(part_index))
+            .append(".inc\n");
+    }
+    result.append("\nEND\n");
+    return result;
+}
 
 /// Database-free deterministic generator for standalone data-section MASM objects.
 class MaterializationService final {
@@ -353,8 +517,9 @@ public:
     /// @param read_bytes Indexed immutable-memory reader; each request is at most 64 KiB.
     /// @param write_text Staged-file writer; it receives buffered fragments rather than per-byte callbacks.
     /// @return Counts and concise diagnostics without retaining the full input bytes or output text.
-    [[nodiscard]] core::Result<StreamSummary> materialize_to(const Input& input, const ByteReader& read_bytes,
-                                                             const TextSink& write_text) const {
+    [[nodiscard]] core::Result<StreamSummary> materialize_to(
+        const Input& input, const ByteReader& read_bytes, const TextSink& write_text,
+        std::optional<SectionChunkRange> part = std::nullopt, std::uint32_t part_count = 1U) const {
         const auto section_size = input.section_size == 0U ? input.original_bytes.size() : input.section_size;
         if (input.section_name.empty() || input.section_name.size() > 128U || input.start.space.empty() ||
             section_size == 0U || section_size > input.maximum_section_bytes || !read_bytes || !write_text ||
@@ -370,10 +535,19 @@ public:
 
         StreamSummary output;
         const auto safe_section = safe_section_file_stem(input.section_name);
-        output.relative_path = "asm/" + safe_section + ".asm";
         const auto extent = static_cast<std::uint64_t>(section_size);
+        const auto render_begin = part ? part->begin_offset : 0U;
+        const auto render_end = part ? part->end_offset : extent;
+        if (render_begin >= render_end || render_end > extent || part_count == 0U ||
+            (part && (part->part_index == 0U || part->part_index > part_count)) || (!part && part_count != 1U))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "MASM output part has an invalid range or index"));
+        output.relative_path = part ? "asm/" + safe_section + "_part_" +
+                                          std::to_string(part->part_index) + ".inc"
+                                    : "asm/" + safe_section + ".asm";
         std::map<std::uint64_t, std::vector<const Symbol*>> symbols_at;
         std::map<std::uint64_t, std::vector<const DataObjectRoot*>> data_objects_at;
+        std::map<std::string, std::uint64_t, std::less<>> section_defined_names;
         std::map<std::string, std::uint64_t, std::less<>> defined_names;
         std::map<std::uint64_t, const Relocation*> relocations_at;
         std::map<std::uint64_t, const ImportSlot*> imports_at;
@@ -386,15 +560,19 @@ public:
                 return std::unexpected(
                     core::Error::make(core::DiagnosticCode::invalid_argument,
                                       "MASM section symbol has an invalid name or lies outside the section"));
-            if (const auto existing = defined_names.find(symbol.link_name); existing != defined_names.end()) {
+            if (const auto existing = section_defined_names.find(symbol.link_name);
+                existing != section_defined_names.end()) {
                 if (existing->second != symbol.offset)
                     return std::unexpected(
                         core::Error::make(core::DiagnosticCode::invalid_argument,
                                           "One MASM linker symbol is assigned to multiple section offsets"));
                 continue;
             }
-            defined_names.emplace(symbol.link_name, symbol.offset);
-            symbols_at[symbol.offset].push_back(std::addressof(symbol));
+            section_defined_names.emplace(symbol.link_name, symbol.offset);
+            if (symbol.offset >= render_begin && symbol.offset < render_end) {
+                defined_names.emplace(symbol.link_name, symbol.offset);
+                symbols_at[symbol.offset].push_back(std::addressof(symbol));
+            }
         }
         for (auto& [offset, labels] : symbols_at) {
             static_cast<void>(offset);
@@ -406,7 +584,15 @@ public:
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::invalid_argument,
                     "MASM data-object root has an invalid section offset or oversized string comment"));
-            data_objects_at[data_object.offset].push_back(std::addressof(data_object));
+            if (data_object.offset >= render_begin && data_object.offset < render_end) {
+                const auto declared = data_object.data_size;
+                if (part && declared != 0U &&
+                    (declared > extent - data_object.offset || data_object.offset + declared > render_end))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "MASM chunk range splits a typed or string data-object root"));
+                data_objects_at[data_object.offset].push_back(std::addressof(data_object));
+            }
         }
         for (auto& [offset, roots] : data_objects_at) {
             static_cast<void>(offset);
@@ -418,10 +604,13 @@ public:
             });
         }
         std::vector<std::uint64_t> global_symbol_offsets;
-        global_symbol_offsets.reserve(symbols_at.size());
-        for (const auto& [offset, labels] : symbols_at)
-            if (std::ranges::any_of(labels, [](const Symbol* symbol) { return symbol->kind == SymbolKind::global; }))
-                global_symbol_offsets.push_back(offset);
+        global_symbol_offsets.reserve(input.symbols.size());
+        for (const auto& symbol : input.symbols)
+            if (symbol.kind == SymbolKind::global)
+                global_symbol_offsets.push_back(symbol.offset);
+        std::ranges::sort(global_symbol_offsets);
+        global_symbol_offsets.erase(std::unique(global_symbol_offsets.begin(), global_symbol_offsets.end()),
+                                    global_symbol_offsets.end());
         const auto inferred_global_span = [&global_symbol_offsets](std::uint64_t offset) {
             const auto next = std::ranges::upper_bound(global_symbol_offsets, offset);
             return next == global_symbol_offsets.end() ? std::uint64_t{} : *next - offset;
@@ -508,9 +697,12 @@ public:
         std::vector<LayoutRoot> layout_roots;
         layout_roots.reserve(input.symbols.size() + input.data_objects.size());
         for (const auto& symbol : input.symbols)
-            if (symbol.kind == SymbolKind::global && symbol.offset < extent && !symbol.data_type_id.empty())
+            if (symbol.kind == SymbolKind::global && symbol.offset >= render_begin && symbol.offset < render_end &&
+                !symbol.data_type_id.empty())
                 layout_roots.push_back({symbol.offset, global_declared_size(symbol), symbol.data_type_id});
         for (const auto& data_object : input.data_objects) {
+            if (data_object.offset < render_begin || data_object.offset >= render_end)
+                continue;
             const auto labels = symbols_at.find(data_object.offset);
             if (labels != symbols_at.end() &&
                 std::ranges::any_of(labels->second,
@@ -674,17 +866,25 @@ public:
                 const auto declared_size = global_declared_size(*symbol);
                 const auto effective_size = declared_size != 0U ? declared_size : inferred_global_span(offset);
                 const auto bounded_size = std::min<std::uint64_t>(effective_size, extent - offset);
+                if (part && bounded_size != 0U && offset + bounded_size > render_end)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument, "MASM chunk range splits a global data object"));
                 if (bounded_size != 0U)
                     typed_root_ends.emplace(offset + bounded_size);
             }
         }
         for (const auto& data_object : input.data_objects) {
+            if (data_object.offset < render_begin || data_object.offset >= render_end)
+                continue;
             const auto labels = symbols_at.find(data_object.offset);
             if (labels != symbols_at.end() &&
                 std::ranges::any_of(labels->second,
                                     [](const Symbol* symbol) { return symbol->kind == SymbolKind::global; }))
                 continue;
             const auto bounded_size = data_object_declared_size(data_object);
+            if (part && bounded_size != 0U && data_object.offset + bounded_size > render_end)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument, "MASM chunk range splits a typed data-object root"));
             if (bounded_size != 0U)
                 typed_root_ends.emplace(data_object.offset + bounded_size);
         }
@@ -702,6 +902,12 @@ public:
                                              hex(relocation.offset) + "; original bytes retained.");
                 continue;
             }
+            if (part && relocation.offset < render_end && relocation.offset + width > render_begin &&
+                (relocation.offset < render_begin || relocation.offset + width > render_end))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument, "MASM chunk range splits a relocation field"));
+            if (relocation.offset < render_begin || relocation.offset >= render_end)
+                continue;
             ordered_relocations.push_back(std::addressof(relocation));
         }
         std::ranges::sort(ordered_relocations, {}, [](const Relocation* relocation) {
@@ -727,6 +933,12 @@ public:
                                              "; original bytes retained without annotation.");
                 continue;
             }
+            if (part && slot.offset < render_end && slot.offset + width > render_begin &&
+                (slot.offset < render_begin || slot.offset + width > render_end))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "MASM chunk range splits an import slot"));
+            if (slot.offset < render_begin || slot.offset >= render_end)
+                continue;
             imports_at.try_emplace(slot.offset, std::addressof(slot));
         }
 
@@ -738,6 +950,12 @@ public:
                                              hex(reference.offset) + "; original bytes retained.");
                 continue;
             }
+            if (part && reference.offset < render_end && reference.offset + width > render_begin &&
+                (reference.offset < render_begin || reference.offset + width > render_end))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument, "MASM chunk range splits an unresolved reference field"));
+            if (reference.offset < render_begin || reference.offset >= render_end)
+                continue;
             unresolved_references_at.try_emplace(reference.offset, std::addressof(reference));
         }
 
@@ -781,6 +999,9 @@ public:
             relocations_at.erase(offset);
         const auto section_start_label = section_address_anchor(input.section_name, input.section_file_backed);
         const auto section_end_label = "recode_" + safe_section + "_end";
+        const auto offset_macro = part ? "CHECK_OFFSET_" + std::to_string(part->part_index) : "CHECK_OFFSET";
+        if (part && part->begin_offset != 0U)
+            external_names.try_emplace(section_start_label, SymbolKind::global);
         for (const auto& [offset, relocation] : relocations_at) {
             static_cast<void>(offset);
             if (!defined_names.contains(relocation->target_link_name) &&
@@ -790,10 +1011,13 @@ public:
 
         TextBuilder assembly{input.maximum_output_bytes, write_text};
         if (!assembly.append("; Generated data section ") || !assembly.append(safe_comment(input.section_name)) ||
-            !assembly.append(".\n; Original start: ") || !assembly.append_hex(input.start.offset) ||
-            !assembly.append("; size: ") || !assembly.append_hex(extent) ||
+            !assembly.append(part ? " part " : ".\n; Original start: ") ||
+            (part && (!assembly.append_decimal(part->part_index) || !assembly.append(" of ") ||
+                      !assembly.append_decimal(part_count) || !assembly.append(".\n; Original start: "))) ||
+            !assembly.append_hex(input.start.offset + render_begin) ||
+            !assembly.append("; size: ") || !assembly.append_hex(render_end - render_begin) ||
             !assembly.append(".\nOPTION CASEMAP:NONE\n\n") ||
-            !assembly.append("CHECK_OFFSET MACRO base_label, expected_offset\n") ||
+            !assembly.append(offset_macro) || !assembly.append(" MACRO base_label, expected_offset\n") ||
             !assembly.append("    .ERRNZ (($ - base_label) - expected_offset)\n") || !assembly.append("ENDM\n\n"))
             return output_limit_error();
         for (const auto& [name, kind] : external_names) {
@@ -809,10 +1033,11 @@ public:
                                                                         : "READ WRITE ALIAS(\".data\") 'DATA'\n");
         if (!assembly.append(segment_name))
             return output_limit_error();
-        if (!assembly.append("PUBLIC ") || !assembly.append(section_start_label) || !assembly.append('\n') ||
-            !assembly.append(section_start_label) || !assembly.append(" LABEL BYTE\n"))
+        if (render_begin == 0U &&
+            (!assembly.append("PUBLIC ") || !assembly.append(section_start_label) || !assembly.append('\n') ||
+             !assembly.append(section_start_label) || !assembly.append(" LABEL BYTE\n")))
             return output_limit_error();
-        std::size_t cursor{};
+        std::size_t cursor{static_cast<std::size_t>(render_begin)};
         auto symbol_position = symbols_at.begin();
         auto import_position = import_comments.begin();
         auto relocation_position = relocations_at.begin();
@@ -831,7 +1056,7 @@ public:
                 return true;
             byte_window_start = offset;
             byte_window_size =
-                std::min<std::size_t>(byte_window.size(), section_size - static_cast<std::size_t>(offset));
+                std::min<std::size_t>(byte_window.size(), static_cast<std::size_t>(render_end - offset));
             auto result = read_bytes(offset, std::span<std::uint8_t>{byte_window}.first(byte_window_size));
             if (!result) {
                 byte_read_error = result.error();
@@ -850,7 +1075,7 @@ public:
         };
         std::optional<std::uint64_t> last_checked_offset;
         const auto append_offset_check = [&](std::uint64_t offset, std::size_t indentation = 0U) {
-            const bool appended = append_tabs(indentation) && assembly.append("CHECK_OFFSET ") &&
+            const bool appended = append_tabs(indentation) && assembly.append(offset_macro) && assembly.append(' ') &&
                                   assembly.append(section_start_label) && assembly.append(", ") &&
                                   assembly.append_hex_literal(offset) && assembly.append("h\n");
             if (appended)
@@ -882,7 +1107,7 @@ public:
                    assembly.append(" (") && assembly.append_decimal(display_size) && assembly.append(" bytes)\n");
         };
         bool separator_before_next_block{};
-        while (cursor < section_size) {
+        while (cursor < render_end) {
             const auto offset = static_cast<std::uint64_t>(cursor);
             std::erase_if(active_layout_ranges, [offset](const auto& range) { return range.first <= offset; });
             const bool symbol_starts_here = symbol_position != symbols_at.end() && symbol_position->first == offset;
@@ -1054,7 +1279,7 @@ public:
                 }
                 if (!append_trailing_address_comment(offset) || !assembly.append('\n') ||
                     !append_offset_check(offset + item.width, layout_depth) ||
-                    (cursor + item.width < section_size && !assembly.append('\n')))
+                    (cursor + item.width < render_end && !assembly.append('\n')))
                     return output_limit_error();
                 cursor += item.width;
                 // One COFF relocation is indivisible. Analysis annotations can begin or end in its interior;
@@ -1069,7 +1294,7 @@ public:
                 while (unresolved_reference_position != unresolved_references_at.end() &&
                        unresolved_reference_position->first < cursor)
                     ++unresolved_reference_position;
-                separator_before_next_block = cursor < section_size;
+                separator_before_next_block = cursor < render_end;
                 ++output.relocation_count;
                 ++relocation_position;
                 continue;
@@ -1102,7 +1327,7 @@ public:
                     }
                     if (!append_trailing_address_comment(offset) || !assembly.append('\n') ||
                         !append_offset_check(*unresolved_reference_end, layout_depth) ||
-                        (*unresolved_reference_end < section_size && !assembly.append('\n')))
+                        (*unresolved_reference_end < render_end && !assembly.append('\n')))
                         return output_limit_error();
                     cursor = static_cast<std::size_t>(*unresolved_reference_end);
                     while (typed_root_end_position != typed_root_ends.end() && *typed_root_end_position < cursor)
@@ -1111,12 +1336,12 @@ public:
                         ++data_object_position;
                     while (layout_position != layout_comments_at.end() && layout_position->first < cursor)
                         ++layout_position;
-                    separator_before_next_block = cursor < section_size;
+                    separator_before_next_block = cursor < render_end;
                     continue;
                 }
             }
 
-            std::size_t end = std::min(cursor + 64U, section_size);
+            std::size_t end = std::min(cursor + 64U, static_cast<std::size_t>(render_end));
             if (symbol_position != symbols_at.end())
                 end = std::min(end, static_cast<std::size_t>(symbol_position->first));
             if (relocation_position != relocations_at.end())
@@ -1188,22 +1413,24 @@ public:
             output.raw_byte_count += end - cursor;
             cursor = end;
         }
-        if (typed_root_end_position != typed_root_ends.end() && *typed_root_end_position == section_size) {
-            if ((!last_checked_offset || *last_checked_offset != section_size) && !append_offset_check(section_size))
+        if (typed_root_end_position != typed_root_ends.end() && *typed_root_end_position == render_end) {
+            if ((!last_checked_offset || *last_checked_offset != render_end) && !append_offset_check(render_end))
                 return output_limit_error();
             if (!separator_before_next_block && !assembly.append('\n'))
                 return output_limit_error();
         }
-        if ((!last_checked_offset || *last_checked_offset != section_size) && !append_offset_check(section_size))
+        if ((!last_checked_offset || *last_checked_offset != render_end) && !append_offset_check(render_end))
             return output_limit_error();
-        if (!assembly.append(section_end_label) ||
-            !assembly.append(" LABEL BYTE\nrecode_") || !assembly.append(safe_section) ||
-            !assembly.append(" ENDS\n"))
+        if ((render_end == extent &&
+             (!assembly.append(section_end_label) || !assembly.append(" LABEL BYTE\n"))) ||
+            !assembly.append("recode_") || !assembly.append(safe_section) || !assembly.append(" ENDS\n"))
             return assembly.error_or_output_limit();
-        if (!assembly.append("\nEND\n"))
+        if (!part && !assembly.append("\nEND\n"))
             return assembly.error_or_output_limit();
         if (!assembly.finish())
             return assembly.error_or_output_limit();
+        if (part)
+            output.raw_byte_count = static_cast<std::size_t>(render_end - render_begin);
         output.output_byte_count = assembly.size();
         output.compile_ready = !has_unresolved_reference_error;
         return output;

@@ -469,13 +469,13 @@ public:
     /// Persists currentness manifests after every shared header was generated through a durable file task.
     [[nodiscard]] core::Result<void> finalize_queued_project_headers(std::uint64_t expected_project_revision);
 
-    /// Streams one initialized non-code region into its standalone MASM section artifact.
-    /// Reads only the selected region's bytes and indexed symbols/references from one pinned project revision.
-    [[nodiscard]] core::Result<void> regenerate_masm_data_section(const core::MemoryRegion& region,
-                                                                  std::string_view artifact_name,
-                                                                  std::uint64_t requested_revision,
-                                                                  std::string_view input_fingerprint,
-                                                                  std::stop_token stop);
+    /// Plans, publishes one part, or finalizes the root for an initialized non-code section.
+    /// A zero part index and zero part count requests the complete-boundary plan; a positive index publishes one part;
+    /// a zero index and positive count publishes the root after all child tasks complete.
+    [[nodiscard]] core::Result<std::vector<std::pair<std::uint64_t, std::uint64_t>>> regenerate_masm_data_section(
+        const core::MemoryRegion& region, std::string_view artifact_name, std::uint64_t requested_revision,
+        std::string_view input_fingerprint, std::uint32_t part_index, std::uint32_t part_count,
+        std::optional<std::pair<std::uint64_t, std::uint64_t>> part_range, std::stop_token stop);
 
     /// Returns a bounded source-tree summary without enumerating model entities for large projects.
     /// @param type_count Exact count of canonical data-type records used to bound initial source inventory work.

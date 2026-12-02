@@ -990,4 +990,162 @@ TEST(MasmDataSectionMaterialization, StreamsThroughBoundedWindowsAndCompressesRe
     EXPECT_NE(streamed_text.find("DB 0FFh,10h ; Address: 0x140090040"), std::string::npos);
 }
 
+TEST(MasmDataSectionChunking, PlansContiguousRangesAroundCompleteOverlappingEntities) {
+    constexpr std::uint64_t section_size{12U * 1024U};
+    const std::array boundaries{data_sections::SectionChunkBoundary{4088U, 4104U},
+                                data_sections::SectionChunkBoundary{4098U, 4112U},
+                                data_sections::SectionChunkBoundary{8190U, 8198U}};
+
+    const auto plan = data_sections::plan_section_chunks(section_size, boundaries);
+
+    ASSERT_TRUE(plan);
+    ASSERT_GE(plan->size(), 3U);
+    EXPECT_EQ(plan->front().begin_offset, 0U);
+    EXPECT_EQ(plan->back().end_offset, section_size);
+    std::uint64_t covered{};
+    for (std::size_t index{}; index < plan->size(); ++index) {
+        const auto& range = (*plan)[index];
+        EXPECT_EQ(range.part_index, index + 1U);
+        EXPECT_EQ(range.begin_offset, covered);
+        EXPECT_LT(range.begin_offset, range.end_offset);
+        for (const auto& boundary : boundaries)
+            EXPECT_FALSE(boundary.begin_offset < range.end_offset && range.end_offset < boundary.end_offset);
+        covered = range.end_offset;
+    }
+    EXPECT_EQ(covered, section_size);
+    EXPECT_EQ((*plan)[0].end_offset, 4088U); // The nearest safe boundary is before the overlapping entities.
+}
+
+TEST(MasmDataSectionChunking, HandlesExactTargetAndOversizedSingleEntities) {
+    const auto exact = data_sections::plan_section_chunks(4096U, {});
+    const auto one_over = data_sections::plan_section_chunks(4097U, {});
+    const std::array large_entity{data_sections::SectionChunkBoundary{3000U, 9000U}};
+    const auto oversized = data_sections::plan_section_chunks(10'000U, large_entity);
+
+    ASSERT_TRUE(exact);
+    ASSERT_TRUE(one_over);
+    ASSERT_TRUE(oversized);
+    EXPECT_EQ(exact->size(), 1U);
+    ASSERT_EQ(one_over->size(), 2U);
+    EXPECT_EQ((*one_over)[0].end_offset, 4096U);
+    EXPECT_EQ((*one_over)[1].begin_offset, 4096U);
+    EXPECT_EQ((*one_over)[1].end_offset, 4097U);
+    EXPECT_EQ((*oversized)[1].begin_offset, 3000U);
+    EXPECT_EQ((*oversized)[1].end_offset, 9000U);
+    EXPECT_EQ((*oversized)[1].end_offset - (*oversized)[1].begin_offset, 6000U);
+}
+
+TEST(MasmDataSectionChunking, RejectsInvalidAndOutOfSectionBoundaryExtents) {
+    const std::array empty_extent{data_sections::SectionChunkBoundary{16U, 16U}};
+    const std::array overflowing_extent{data_sections::SectionChunkBoundary{16U, 65U}};
+
+    EXPECT_FALSE(data_sections::plan_section_chunks(64U, empty_extent));
+    EXPECT_FALSE(data_sections::plan_section_chunks(64U, overflowing_extent));
+    EXPECT_FALSE(data_sections::plan_section_chunks(0U, {}));
+    EXPECT_FALSE(data_sections::plan_section_chunks(64U, {}, 0U));
+}
+
+TEST(MasmDataSectionChunking, DerivesGlobalObjectAndRelocationExtentsFromRendererFacts) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.section_size = 12U * 1024U;
+    input.symbols = {{4088U, "g_inferred", data_sections::SymbolKind::global, {}, {}, 0U},
+                     {4112U, "g_next", data_sections::SymbolKind::global, {}, {}, 8U}};
+    input.data_objects.push_back({8190U, 20U, {}, {}, false, false, {}});
+    input.relocations.push_back({10'230U, 8U, data_sections::RelocationEncoding::pointer, "target",
+                                 data_sections::SymbolKind::global, "target", 0});
+    const std::array reference_boundary{data_sections::SectionChunkBoundary{12'286U, 12'288U}};
+
+    const auto plan = data_sections::plan_input_chunks(input, reference_boundary);
+
+    ASSERT_TRUE(plan);
+    for (const auto& range : *plan) {
+        EXPECT_FALSE(4088U < range.end_offset && range.end_offset < 4112U);
+        EXPECT_FALSE(8190U < range.end_offset && range.end_offset < 8210U);
+        EXPECT_FALSE(10'230U < range.end_offset && range.end_offset < 10'238U);
+        EXPECT_FALSE(12'286U < range.end_offset && range.end_offset < 12'288U);
+    }
+}
+
+TEST(MasmDataSectionChunking, RendersIndependentIncludesAndRootWithExactByteCoverage) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x1400A0000U};
+    input.original_bytes.resize(10'000U);
+    for (std::size_t index{}; index < input.original_bytes.size(); ++index)
+        input.original_bytes[index] = static_cast<std::uint8_t>((index * 37U + 11U) % 251U);
+    input.symbols.push_back({4094U, "?g_boundary@@3HA", data_sections::SymbolKind::global, "g_boundary", {}, 8U});
+    input.symbols.push_back({5000U, "g_other_part", data_sections::SymbolKind::global, "g_other_part", {}, 4U});
+    input.data_objects.push_back({8000U, 100U, {}, {}, false, false, {}});
+    input.relocations.push_back({8190U, 8U, data_sections::RelocationEncoding::pointer, "g_other_part",
+                                 data_sections::SymbolKind::global, "g_other_part", 0});
+    input.relocations.push_back({9000U, 8U, data_sections::RelocationEncoding::pointer, "outside_global",
+                                 data_sections::SymbolKind::global, "outside_global", 0});
+    const std::array boundaries{data_sections::SectionChunkBoundary{4094U, 4102U},
+                                data_sections::SectionChunkBoundary{5000U, 5004U},
+                                data_sections::SectionChunkBoundary{8000U, 8100U},
+                                data_sections::SectionChunkBoundary{8190U, 8198U},
+                                data_sections::SectionChunkBoundary{9000U, 9008U}};
+    const auto plan = data_sections::plan_section_chunks(input.original_bytes.size(), boundaries);
+    ASSERT_TRUE(plan);
+
+    std::vector<std::uint8_t> byte_reads(input.original_bytes.size(), 0U);
+    std::vector<std::string> part_texts;
+    std::size_t raw_bytes{};
+    for (const auto& range : *plan) {
+        std::string part_text;
+        const data_sections::ByteReader read_bytes = [&](std::uint64_t offset,
+                                                         std::span<std::uint8_t> destination) -> core::Result<void> {
+            if (offset < range.begin_offset || offset > range.end_offset ||
+                destination.size() > range.end_offset - offset)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "part read escaped its planned range"));
+            for (std::size_t index{}; index < destination.size(); ++index)
+                ++byte_reads[static_cast<std::size_t>(offset) + index];
+            std::ranges::copy(std::span<const std::uint8_t>{input.original_bytes}.subspan(
+                                  static_cast<std::size_t>(offset), destination.size()),
+                              destination.begin());
+            return {};
+        };
+        const data_sections::TextSink write_text = [&](std::string_view fragment) {
+            part_text.append(fragment);
+            return true;
+        };
+        const auto rendered = data_sections::MaterializationService{}.materialize_to(
+            input, read_bytes, write_text, range, static_cast<std::uint32_t>(plan->size()));
+        ASSERT_TRUE(rendered) << rendered.error().message;
+        EXPECT_EQ(rendered->relative_path,
+                  "asm/rdata_part_" + std::to_string(range.part_index) + ".inc");
+        EXPECT_EQ(rendered->raw_byte_count, range.end_offset - range.begin_offset);
+        EXPECT_EQ(part_text.find("\nEND\n"), std::string::npos);
+        EXPECT_NE(part_text.find("CHECK_OFFSET_" + std::to_string(range.part_index) + " MACRO"), std::string::npos);
+        if (range.part_index == 1U)
+            EXPECT_NE(part_text.find("PUBLIC recode_rdata_start"), std::string::npos);
+        else
+            EXPECT_EQ(part_text.find("PUBLIC recode_rdata_start"), std::string::npos);
+        if (range.begin_offset <= 8190U && 8198U <= range.end_offset) {
+            EXPECT_NE(part_text.find("EXTERN g_other_part:BYTE"), std::string::npos);
+            EXPECT_NE(part_text.find("EXTERN outside_global:BYTE"), std::string::npos);
+        } else {
+            EXPECT_EQ(part_text.find("EXTERN g_other_part:BYTE"), std::string::npos);
+            EXPECT_EQ(part_text.find("EXTERN outside_global:BYTE"), std::string::npos);
+        }
+        raw_bytes += rendered->raw_byte_count;
+        part_texts.push_back(std::move(part_text));
+    }
+
+    const auto root = data_sections::make_section_root_assembly(input.section_name,
+                                                                 static_cast<std::uint32_t>(plan->size()));
+    ASSERT_TRUE(root);
+    EXPECT_EQ(raw_bytes, input.original_bytes.size());
+    EXPECT_TRUE(std::ranges::all_of(byte_reads, [](std::uint8_t count) { return count <= 1U; }));
+    EXPECT_NE(root->find("INCLUDE asm\\rdata_part_1.inc"), std::string::npos);
+    EXPECT_NE(root->find("INCLUDE asm\\rdata_part_" + std::to_string(plan->size()) + ".inc"), std::string::npos);
+    ASSERT_NE(root->find("\nEND\n"), std::string::npos);
+    EXPECT_EQ(root->find("\nEND\n"), root->rfind("\nEND\n"));
+    for (const auto& part : part_texts)
+        EXPECT_EQ(part.find("\nEND\n"), std::string::npos);
+}
+
 } // namespace recode::services::source_materialization::tests

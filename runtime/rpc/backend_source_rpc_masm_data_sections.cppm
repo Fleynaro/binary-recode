@@ -15,17 +15,18 @@ constexpr std::size_t maximum_masm_data_section_symbols{131'072U};
 constexpr std::size_t maximum_masm_data_section_type_descriptors{16'384U};
 
 } // namespace
-core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const core::MemoryRegion& region,
-                                                                         std::string_view artifact_name,
-                                                                         std::uint64_t requested_revision,
-                                                                         std::string_view input_fingerprint,
-                                                                         std::stop_token stop) {
+core::Result<std::vector<std::pair<std::uint64_t, std::uint64_t>>>
+BackendSourceRpcService::regenerate_masm_data_section(
+    const core::MemoryRegion& region, std::string_view artifact_name, std::uint64_t requested_revision,
+    std::string_view input_fingerprint, std::uint32_t part_index, std::uint32_t part_count,
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> part_range, std::stop_token stop) {
     telemetry::Span span{"source.masm_data_section", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                          "source"};
     span.attribute("recode.program.id", context_.project_state.descriptor.id);
     span.attribute("recode.source.masm.section", artifact_name);
     span.attribute("recode.project.revision", static_cast<std::int64_t>(requested_revision));
-    const auto fail = [&span](core::Error error, std::string_view stage) -> core::Result<void> {
+    const auto fail = [&span](core::Error error, std::string_view stage)
+        -> core::Result<std::vector<std::pair<std::uint64_t, std::uint64_t>>> {
         span.fail(error, stage);
         return std::unexpected(std::move(error));
     };
@@ -38,6 +39,69 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
         return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
                                       "MASM data-section generation requires a valid x64 project section"),
                     "validate_input");
+
+    const bool planning = part_index == 0U && part_count == 0U && !part_range;
+    const bool finalizing = part_index == 0U && part_count != 0U && !part_range;
+    const bool rendering_part = part_index != 0U && part_count != 0U && part_index <= part_count && part_range;
+    if ((!planning && !finalizing && !rendering_part) || part_count > 16'384U)
+        return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                      "MASM section task has an invalid part phase or range"),
+                    "validate_part_phase");
+
+    const source_materialization::ProjectGeneratedArtifactProvider artifact_provider{
+        context_.project_state.descriptor.rootPath};
+    if (finalizing) {
+        const auto safe_section = data_sections::safe_section_file_stem(artifact_name);
+        const auto root_path = "asm/" + safe_section + ".asm";
+        constexpr std::uint32_t maximum_parts{16'384U};
+        std::uint32_t retire_through{};
+        const auto previous_root = artifact_provider.read_bounded(root_path, 2U * 1024U * 1024U);
+        if (!previous_root)
+            return fail(previous_root.error(), "read_previous_masm_section_root");
+        if (previous_root->has_value()) {
+            const auto root_text = std::string_view{previous_root->value()};
+            for (std::size_t line_start{}; line_start < root_text.size();) {
+                const auto line_end = root_text.find('\n', line_start);
+                const auto line = root_text.substr(
+                    line_start, (line_end == std::string_view::npos ? root_text.size() : line_end) - line_start);
+                for (const auto prefix : {std::string_view{"; Parts: "}, std::string_view{"; RetireThrough: "}}) {
+                    if (!line.starts_with(prefix))
+                        continue;
+                    std::uint32_t count{};
+                    const auto digits = line.substr(prefix.size());
+                    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), count);
+                    if (error == std::errc{} && end == digits.data() + digits.size() && count <= maximum_parts)
+                        retire_through = std::max(retire_through, count);
+                }
+                if (line_end == std::string_view::npos)
+                    break;
+                line_start = line_end + 1U;
+            }
+        }
+        const auto staged_root = data_sections::make_section_root_assembly(artifact_name, part_count, retire_through);
+        if (!staged_root)
+            return fail(staged_root.error(), "build_masm_section_root");
+        const auto root_published = artifact_provider.publish(root_path, *staged_root);
+        if (!root_published)
+            return fail(root_published.error(), "publish_masm_section_root");
+        span.attribute("recode.source.masm.section.part_count", static_cast<std::int64_t>(part_count));
+        if (retire_through > part_count) {
+            for (std::uint32_t stale_index = part_count + 1U; stale_index <= retire_through; ++stale_index) {
+                const auto removed = artifact_provider.remove(
+                    "asm/" + safe_section + "_part_" + std::to_string(stale_index) + ".inc");
+                if (!removed)
+                    return fail(removed.error(), "remove_stale_masm_section_part");
+            }
+            const auto clean_root = data_sections::make_section_root_assembly(artifact_name, part_count);
+            if (!clean_root)
+                return fail(clean_root.error(), "build_clean_masm_section_root");
+            const auto republished = artifact_provider.publish(root_path, *clean_root);
+            if (!republished)
+                return fail(republished.error(), "clear_masm_section_retirement_marker");
+        }
+        span.result("root_published");
+        return std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
+    }
 
     const auto live_query = context_.project_state.facade->query();
     const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
@@ -69,6 +133,16 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
                                       "MASM data section exceeds its 64 MiB working-set limit"),
                     "validate_section_size");
     const auto section_size = static_cast<std::size_t>(section_size_u64);
+    if (rendering_part && (part_range->first >= part_range->second || part_range->second > section_size_u64))
+        return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                      "MASM section part range is outside its original section"),
+                    "validate_part_range");
+    const core::AddressRange capture_range{
+        core::Address{region.range.start.space,
+                      region.range.start.offset + (rendering_part ? part_range->first : 0U)},
+        core::Address{region.range.start.space,
+                      region.range.start.offset +
+                          (rendering_part ? part_range->second - 1U : section_size_u64 - 1U)}};
     span.attribute("recode.source.masm.section.file_backed", region.file_backed);
 
     data_sections::Input input;
@@ -83,9 +157,13 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     telemetry::Span data_object_span{"source.masm_data_section.capture_data_objects", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
     const auto object_capture = project_provider.capture_masm_data_objects(
-        region.range, stop, [&](const core::DataObject& object, std::uint64_t annotation_end) -> core::Result<void> {
+        capture_range, stop, [&](const core::DataObject& object, std::uint64_t annotation_end) -> core::Result<void> {
             // The indexed query promises only that a root starts in this region. A recovered type can run past the
             // mapped boundary; clamp its annotation, not the independently streamed section bytes.
+            if (rendering_part && annotation_end > capture_range.end.offset)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "MASM part boundary splits a captured typed or string data object"));
             data_sections::DataObjectRoot root;
             root.offset = object.range.start.offset - region.range.start.offset;
             root.data_size = annotation_end - object.range.start.offset + 1U;
@@ -115,7 +193,7 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
 
     telemetry::Span symbol_span{"source.masm_data_section.capture_symbols", telemetry::current_operation_id(),
                                 telemetry::SpanKind::internal, "source"};
-    auto symbol_capture = project_provider.capture_masm_section_symbols(region.range, stop);
+    auto symbol_capture = project_provider.capture_masm_section_symbols(capture_range, stop);
     if (!symbol_capture)
         return fail(symbol_capture.error(), "capture_section_symbols");
     auto section_symbols = std::move(symbol_capture->symbols_by_identity);
@@ -136,9 +214,8 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     telemetry::Span reference_span{"source.masm_data_section.capture_references", telemetry::current_operation_id(),
                                    telemetry::SpanKind::internal, "source"};
     std::vector<masm::DataSectionReferenceCandidate> reference_candidates;
-    const core::AddressRange reference_range{region.range.start, region.range.end};
     const auto reference_capture = project_provider.capture_masm_references_in_range(
-        reference_range, stop, [&](const core::Reference& reference) -> core::Result<void> {
+        capture_range, stop, [&](const core::Reference& reference) -> core::Result<void> {
             const auto kind = core::effective_reference_kind(reference);
             if (reference.source_reference ||
                 kind == core::ReferenceKind::fallthrough || kind == core::ReferenceKind::scalar ||
@@ -302,7 +379,7 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     unresolved_global_targets.reserve(global_targets.size());
     for (const auto& target : global_targets) {
         if (target.space != region.range.start.space || locally_owned_global_addresses.empty() ||
-            target.offset < locally_owned_global_addresses.front().offset || target.offset > region.range.end.offset)
+            target.offset < locally_owned_global_addresses.front().offset || target.offset > capture_range.end.offset)
             unresolved_global_targets.push_back(target);
     }
     constexpr std::size_t maximum_nearest_global_request{16'384U};
@@ -484,7 +561,7 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
             {id, linkage->second.link_name, linkage->second.qualified_name,
              core::Address{core::AddressSpaceId{global.space}, global.address}, global.size});
         if (core::Address{core::AddressSpaceId{global.space}, global.address}.space == region.range.start.space &&
-            global.address >= region.range.start.offset && global.address <= region.range.end.offset) {
+            global.address >= capture_range.start.offset && global.address <= capture_range.end.offset) {
             input.symbols.push_back({global.address - region.range.start.offset,
                                      data_sections::assembler_link_name(linkage->second.link_name),
                                      data_sections::SymbolKind::global, linkage->second.qualified_name,
@@ -495,6 +572,30 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
         return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                       "MASM data section exceeds its 131072 emitted-label limit"),
                     "bound_emitted_symbols");
+    if (planning) {
+        std::vector<data_sections::SectionChunkBoundary> reference_boundaries;
+        reference_boundaries.reserve(reference_candidates.size());
+        for (const auto& candidate : reference_candidates) {
+            if (candidate.source_offset >= section_size_u64)
+                continue;
+            const auto width = std::min<std::uint64_t>(input.pointer_size,
+                                                       section_size_u64 - candidate.source_offset);
+            if (width != 0U)
+                reference_boundaries.push_back({candidate.source_offset, candidate.source_offset + width});
+        }
+        const auto plan = data_sections::plan_input_chunks(input, reference_boundaries);
+        if (!plan)
+            return fail(plan.error(), "plan_safe_masm_section_chunks");
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        ranges.reserve(plan->size());
+        for (const auto& range : *plan)
+            ranges.emplace_back(range.begin_offset, range.end_offset);
+        span.attribute("recode.source.masm.section.part_count", static_cast<std::int64_t>(ranges.size()));
+        span.attribute("recode.source.masm.section.planned_boundary_count",
+                       static_cast<std::int64_t>(reference_boundaries.size()));
+        span.result("chunks_planned");
+        return ranges;
+    }
     std::map<std::string, core::Symbol, std::less<>> external_symbols;
     for (std::size_t offset{}; offset < external_symbol_ids.size();
          offset += core::contracts::maximum_project_model_symbol_descriptor_lookup_count) {
@@ -573,10 +674,8 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
 
     telemetry::Span publication_span{"source.masm_data_section.publish", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
-    const source_materialization::ProjectGeneratedArtifactProvider artifact_provider{
-        context_.project_state.descriptor.rootPath};
-    const auto output_relative_path = std::string{"asm/"} +
-                                      data_sections::safe_section_file_stem(artifact_name) + ".asm";
+    const auto output_relative_path = std::string{"asm/"} + data_sections::safe_section_file_stem(artifact_name) +
+                                      "_part_" + std::to_string(part_index) + ".inc";
     std::optional<core::Error> render_error;
     std::optional<data_sections::StreamSummary> summary;
     try {
@@ -608,7 +707,9 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
                     output.write(fragment.data(), static_cast<std::streamsize>(fragment.size()));
                     return output.good();
                 };
-                auto rendered = data_sections::MaterializationService{}.materialize_to(input, read_bytes, write_text);
+                const data_sections::SectionChunkRange chunk{part_index, part_range->first, part_range->second};
+                auto rendered = data_sections::MaterializationService{}.materialize_to(
+                    input, read_bytes, write_text, chunk, part_count);
                 if (!rendered) {
                     render_error = rendered.error();
                     throw RpcError{-32001, rendered.error().message};
@@ -650,7 +751,7 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     span.attribute("recode.source.masm.section.input_fingerprint_bytes",
                    static_cast<std::int64_t>(input_fingerprint.size()));
     span.result("compile_ready");
-    return {};
+    return std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
 }
 
 } // namespace recode::runtime::rpc::service
