@@ -18,6 +18,11 @@ namespace source_materialization = recode::runtime::source_materialization;
 constexpr std::size_t maximum_masm_data_section_symbols{131'072U};
 constexpr std::size_t maximum_masm_data_section_type_descriptors{16'384U};
 
+/// Builds the address-backed global identity exposed by Global Search for reverse source-dependency lookup.
+[[nodiscard]] std::string global_symbol_dependency_id(std::string_view space, std::uint64_t offset) {
+    return "global." + std::string{space} + ".0x" + std::format("{:X}", offset);
+}
+
 [[nodiscard]] std::string digest_hex(std::span<const unsigned char> bytes) {
     constexpr std::string_view digits{"0123456789abcdef"};
     std::string result;
@@ -760,6 +765,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
         target_kinds.insert_or_assign(id, core::SourceDependencyEntityKind::other);
         target_namespaces.insert_or_assign(id, symbol.namespace_id);
     }
+    std::unordered_set<std::string_view> address_backed_globals_added;
     const auto add_target_dependency = [&](std::string_view id) {
         if (id.empty())
             return;
@@ -770,6 +776,11 @@ BackendSourceRpcService::regenerate_masm_data_section(
             return;
         }
         add_dependency(kind->second, id);
+        if (kind->second == core::SourceDependencyEntityKind::global_symbol)
+            if (address_backed_globals_added.emplace(id).second)
+                if (const auto global = globals_by_id.find(id); global != globals_by_id.end())
+                    add_dependency(kind->second,
+                                   global_symbol_dependency_id(global->second.space, global->second.address));
         if (const auto name_space = target_namespaces.find(id); name_space != target_namespaces.end())
             add_namespace_dependency(name_space->second);
     };

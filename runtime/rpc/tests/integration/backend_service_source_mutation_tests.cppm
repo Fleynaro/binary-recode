@@ -1593,7 +1593,19 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     EXPECT_TRUE(std::ranges::any_of(source_dependents.at("sourceFiles").array(), [&](const auto& file) {
         return file.at("relativePath").string() == global_file->at("relativePath").string();
     })) << source_dependents.stringify();
+    EXPECT_TRUE(std::ranges::any_of(source_dependents.at("sourceFiles").array(), [](const auto& file) {
+        return file.at("relativePath").string().starts_with("asm/");
+    })) << "The address-backed global dependency identity must include its MASM section part: "
+        << source_dependents.stringify();
     EXPECT_EQ(source_dependents.at("pendingSourceFiles").integer(), 0);
+    const auto section_function_dependents = service().handle(
+        "source/dependents",
+        object({{"entityKind", "function"}, {"entityId", function_id_for_export("filler_engine_a")},
+                {"limit", std::int64_t{100}}}));
+    EXPECT_TRUE(std::ranges::any_of(section_function_dependents.at("sourceFiles").array(), [](const auto& file) {
+        return file.at("relativePath").string().starts_with("asm/");
+    })) << "Function entities used by a section must resolve to its indexed part: "
+        << section_function_dependents.stringify();
     std::ifstream initial_global_header(global_file->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(initial_global_header);
     const std::string initial_global_contents((std::istreambuf_iterator<char>(initial_global_header)),
@@ -1618,6 +1630,12 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     ASSERT_NE(global_type_entry, global_entries.end());
     original_type_id = global_type_entry->at("typeId").string();
     ASSERT_FALSE(original_type_id.empty()) << global_type_entry->stringify() << "\n" << initial_global_contents;
+    const auto section_type_dependents = service().handle(
+        "source/dependents",
+        object({{"entityKind", "dataType"}, {"entityId", original_type_id}, {"limit", std::int64_t{100}}}));
+    EXPECT_TRUE(std::ranges::any_of(section_type_dependents.at("sourceFiles").array(), [](const auto& file) {
+        return file.at("relativePath").string().starts_with("asm/");
+    })) << "Data types used by a section must resolve to its indexed part: " << section_type_dependents.stringify();
     const auto name_range = global_name_entry->at("range");
     const auto resolved_global_name =
         service().handle("source/resolveSymbol", object({{"documentPath", global_header_path},

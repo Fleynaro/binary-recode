@@ -2555,7 +2555,7 @@ make_regenerate_masm_data_section_task_request(const RegenerateMasmDataSectionTa
         resource = section_resource;
     // Completed outputs from the former ownership/cursor rules must not coalesce with a requested regeneration.
     const auto fingerprint = recode::core::sha256_digest_hex(
-        "masm-data-section-input-v4;" + resource + ";" + std::to_string(project_revision) + ";" +
+        "masm-data-section-input-v5;" + resource + ";" + std::to_string(project_revision) + ";" +
         std::to_string(task.source_overlay_revision) + ";" +
         task.region.content_object_id + ";" + task.artifact_name + ";" +
         std::to_string(task.region.range.start.offset) + ";" +
@@ -2565,6 +2565,8 @@ make_regenerate_masm_data_section_task_request(const RegenerateMasmDataSectionTa
                                std::to_string(task.part_range->second)
                          : std::string{}) +
         (impact_identity.empty() ? std::string{} : ";impact=" + recode::core::sha256_digest_hex(impact_identity)));
+    const auto section_file_path = masm_data_section_part_relative_path(
+        task.artifact_name, task.part_index == 0U ? 1U : task.part_index);
     return {.queue_name = "masm_generation",
             .task_kind = task.part_index == 0U ? "regenerate_masm_data_section"
                                                : "regenerate_masm_data_section_part",
@@ -2582,10 +2584,9 @@ make_regenerate_masm_data_section_task_request(const RegenerateMasmDataSectionTa
             .restart_payload_json = serialized,
             .task_name = task.part_index == 0U
                              ? task.requested_part_indices.empty()
-                                   ? "Regenerate MASM data section: " + task.region.name
-                                   : "Refresh affected MASM data parts: " + task.region.name
-                             : "Regenerate MASM data section part: " + task.region.name + " #" +
-                                   std::to_string(task.part_index)};
+                                   ? "Regenerate MASM data section: " + section_file_path
+                                   : "Refresh affected MASM data parts: " + section_file_path
+                             : "Regenerate MASM data section part: " + section_file_path};
 }
 
 /// Serializes one symbol address without embedding any project entities or reference rows.

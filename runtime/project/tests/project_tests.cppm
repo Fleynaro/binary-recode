@@ -2073,9 +2073,14 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
     std::string task_diagnostics;
     for (const auto& task : tasks) {
         if (task.task_kind == "regenerate_masm_data_section" ||
-            task.task_kind == "regenerate_masm_data_section_part")
+            task.task_kind == "regenerate_masm_data_section_part") {
             task_diagnostics += std::format("{}#{} status={} error={}; ", task.task_kind,
                                             task.function_identity, task.status, task.last_error);
+            EXPECT_NE(task.task_name.find("asm/"), std::string::npos) << task.task_name;
+            if (task.task_kind == "regenerate_masm_data_section_part")
+                EXPECT_TRUE(task.task_name.ends_with(".asm") || task.task_name.ends_with(".inc"))
+                    << task.task_name;
+        }
     }
     EXPECT_TRUE(std::ranges::all_of(coordinators, [](const auto& task) { return task.status == "completed"; }))
         << task_diagnostics;
