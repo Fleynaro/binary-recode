@@ -88,16 +88,6 @@ inline constexpr std::size_t maximum_section_bytes{64U * 1024U * 1024U};
     return std::format("recode_masm_{:016X}", hash);
 }
 
-/// Identifies one mapped region independently of its name, ordinal, and artifact filename.
-/// @param start Exact region start and address space shared by capture and companion generation.
-/// @return COFF label for recovering a section-relative address without inventing a data object.
-[[nodiscard]] inline std::string section_address_anchor(const core::Address& start) {
-    auto identity = std::format("recode_section_{:x}_", start.offset);
-    for (const unsigned char character : start.space.name())
-        std::format_to(std::back_inserter(identity), "{:02x}", static_cast<unsigned>(character));
-    return assembler_link_name(identity);
-}
-
 enum class SectionKind : std::uint8_t { writable, read_only };
 enum class SymbolKind : std::uint8_t { global, function };
 enum class RelocationEncoding : std::uint8_t { pointer, image_relative };
@@ -151,6 +141,13 @@ match_reference_field_encoding(std::span<const std::uint8_t> bytes, std::uint64_
     if (result.front() >= '0' && result.front() <= '9')
         result.insert(0U, "s_");
     return result;
+}
+
+/// Creates the readable COFF anchor for a mapped PE section's beginning.
+/// @param section_name Original PE section name, such as `.rdata` or `.data`.
+/// @return The same `recode_<section>_start` label emitted by that section's artifact.
+[[nodiscard]] inline std::string section_address_anchor(std::string_view section_name, bool file_backed = true) {
+    return "recode_" + safe_section_file_stem(section_name) + (file_backed ? "_start" : "_virtual_start");
 }
 
 /// One current link-visible symbol whose address lies in the captured section.
@@ -263,11 +260,18 @@ struct UnresolvedReferenceField final {
     std::string description;
 };
 
+/// A tiny, verified code body emitted in this object to give an otherwise ownerless code address a real symbol.
+struct CodeReferenceFallback final {
+    std::string link_name;
+    std::uint64_t return_target_offset{};
+};
+
 /// All bounded facts required to render one initialized data-like region.
 struct Input final {
     std::string section_name;
     SectionKind kind{SectionKind::writable};
     core::Address start;
+    bool section_file_backed{true};
     /// Full section byte count; stream-only callers leave original_bytes empty and supply a ByteReader.
     std::size_t section_size{};
     std::vector<std::uint8_t> original_bytes;
@@ -279,6 +283,7 @@ struct Input final {
     std::vector<Relocation> relocations;
     std::vector<ImportSlot> import_slots;
     std::vector<UnresolvedReferenceField> unresolved_reference_fields;
+    std::vector<CodeReferenceFallback> code_reference_fallbacks;
     std::uint8_t pointer_size{8U};
     std::size_t maximum_section_bytes{64U * 1024U * 1024U};
     std::size_t maximum_output_bytes{256U * 1024U * 1024U};
@@ -381,6 +386,7 @@ public:
         std::map<std::uint64_t, const ImportSlot*> imports_at;
         std::map<std::uint64_t, const UnresolvedReferenceField*> unresolved_references_at;
         std::map<std::string, SymbolKind, std::less<>> external_names;
+        std::set<std::string, std::less<>> code_fallback_names;
 
         for (const auto& symbol : input.symbols) {
             if (!valid_masm_identifier(symbol.link_name) || symbol.offset >= extent)
@@ -396,6 +402,14 @@ public:
             }
             defined_names.emplace(symbol.link_name, symbol.offset);
             symbols_at[symbol.offset].push_back(std::addressof(symbol));
+        }
+        for (const auto& fallback : input.code_reference_fallbacks) {
+            if (!valid_masm_identifier(fallback.link_name) || fallback.return_target_offset >= extent ||
+                defined_names.contains(fallback.link_name) ||
+                !code_fallback_names.emplace(fallback.link_name).second)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "A MASM code-reference fallback has an invalid, conflicting, or out-of-section target"));
         }
         for (auto& [offset, labels] : symbols_at) {
             static_cast<void>(offset);
@@ -780,14 +794,16 @@ public:
         }
         for (const auto offset : relocations_with_interior_labels)
             relocations_at.erase(offset);
+        const auto section_start_label = section_address_anchor(input.section_name, input.section_file_backed);
+        const auto section_end_label = "recode_" + safe_section + "_end";
         for (const auto& [offset, relocation] : relocations_at) {
             static_cast<void>(offset);
-            if (!defined_names.contains(relocation->target_link_name))
+            if (!defined_names.contains(relocation->target_link_name) &&
+                !code_fallback_names.contains(relocation->target_link_name) &&
+                relocation->target_link_name != section_start_label)
                 external_names.try_emplace(relocation->target_link_name, relocation->target_kind);
         }
 
-        const auto section_start_label = "recode_" + safe_section + "_start";
-        const auto section_end_label = "recode_" + safe_section + "_end";
         TextBuilder assembly{input.maximum_output_bytes, write_text};
         if (!assembly.append("; Generated data section ") || !assembly.append(safe_comment(input.section_name)) ||
             !assembly.append(".\n; Original start: ") || !assembly.append_hex(input.start.offset) ||
@@ -809,12 +825,7 @@ public:
                                                                         : "READ WRITE ALIAS(\".data\") 'DATA'\n");
         if (!assembly.append(segment_name))
             return output_limit_error();
-        // The original name label supports readable offset checks. The address identity also distinguishes
-        // sections with multiple captured extents or the same sanitized artifact name.
-        const auto section_address_label = section_address_anchor(input.start);
-        if (!assembly.append("PUBLIC ") || !assembly.append(section_address_label) || !assembly.append('\n') ||
-            !assembly.append(section_address_label) || !assembly.append(" LABEL BYTE\n") ||
-            !assembly.append("PUBLIC ") || !assembly.append(section_start_label) || !assembly.append('\n') ||
+        if (!assembly.append("PUBLIC ") || !assembly.append(section_start_label) || !assembly.append('\n') ||
             !assembly.append(section_start_label) || !assembly.append(" LABEL BYTE\n"))
             return output_limit_error();
         std::size_t cursor{};
@@ -905,8 +916,22 @@ public:
                     labels != symbols_at.end() &&
                     std::ranges::any_of(labels->second,
                                         [](const Symbol* symbol) { return symbol->kind == SymbolKind::global; });
+                // A proven symbolic relocation owns the complete storage field. Suppress only clipped
+                // Listing annotations whose declared extent is smaller than that field; larger typed roots
+                // (for example an IMAGE_RUNTIME_FUNCTION_ENTRY) still describe meaningful surrounding data.
+                const auto* starting_relocation = relocation_position != relocations_at.end() &&
+                                                          relocation_position->first == offset
+                                                      ? relocation_position->second
+                                                      : nullptr;
+                const auto unresolved_reference = unresolved_references_at.find(offset);
                 for (const auto* root : data_object_position->second) {
                     if (has_global_label && !root->string_value)
+                        continue;
+                    if (starting_relocation != nullptr && root->data_size != 0U &&
+                        root->data_size < starting_relocation->width)
+                        continue;
+                    if (unresolved_reference != unresolved_references_at.end() && root->data_size != 0U &&
+                        root->data_size < unresolved_reference->second->width)
                         continue;
                     if (!separator_before_next_block && offset != 0U && !assembly.append('\n'))
                         return output_limit_error();
@@ -1077,6 +1102,33 @@ public:
                 separator_before_next_block = false;
                 unresolved_reference_end = offset + reference.width;
                 ++unresolved_reference_position;
+                const auto interior_symbol = symbols_at.upper_bound(offset);
+                if (interior_symbol == symbols_at.end() || interior_symbol->first >= *unresolved_reference_end) {
+                    if (!assembly.append("DB "))
+                        return output_limit_error();
+                    for (auto byte_offset = offset; byte_offset < *unresolved_reference_end; ++byte_offset) {
+                        if (!ensure_byte_window(byte_offset))
+                            return std::unexpected(*byte_read_error);
+                        if ((byte_offset != offset && !assembly.append(',')) ||
+                            !assembly.append_byte_hex(byte_window[static_cast<std::size_t>(byte_offset -
+                                                                                          byte_window_start)]) ||
+                            !assembly.append('h'))
+                            return output_limit_error();
+                    }
+                    if (!append_trailing_address_comment(offset) || !assembly.append('\n') ||
+                        !append_offset_check(*unresolved_reference_end, layout_depth) ||
+                        (*unresolved_reference_end < section_size && !assembly.append('\n')))
+                        return output_limit_error();
+                    cursor = static_cast<std::size_t>(*unresolved_reference_end);
+                    while (typed_root_end_position != typed_root_ends.end() && *typed_root_end_position < cursor)
+                        ++typed_root_end_position;
+                    while (data_object_position != data_objects_at.end() && data_object_position->first < cursor)
+                        ++data_object_position;
+                    while (layout_position != layout_comments_at.end() && layout_position->first < cursor)
+                        ++layout_position;
+                    separator_before_next_block = cursor < section_size;
+                    continue;
+                }
             }
 
             std::size_t end = std::min(cursor + 64U, section_size);
@@ -1161,7 +1213,22 @@ public:
             return output_limit_error();
         if (!assembly.append(section_end_label) ||
             !assembly.append(" LABEL BYTE\nrecode_") || !assembly.append(safe_section) ||
-            !assembly.append(" ENDS\n\nEND\n"))
+            !assembly.append(" ENDS\n"))
+            return assembly.error_or_output_limit();
+        if (!input.code_reference_fallbacks.empty()) {
+            if (!assembly.append("\n.code\n"))
+                return assembly.error_or_output_limit();
+            for (const auto& fallback : input.code_reference_fallbacks) {
+                if (!assembly.append("PUBLIC ") || !assembly.append(fallback.link_name) ||
+                    !assembly.append('\n') || !assembly.append(fallback.link_name) ||
+                    !assembly.append(" PROC\n    LEA RAX, [") || !assembly.append(section_start_label) ||
+                    !assembly.append(" + ") || !assembly.append_hex_literal(fallback.return_target_offset) ||
+                    !assembly.append("h]\n    RET\n") || !assembly.append(fallback.link_name) ||
+                    !assembly.append(" ENDP\n"))
+                    return assembly.error_or_output_limit();
+            }
+        }
+        if (!assembly.append("\nEND\n"))
             return assembly.error_or_output_limit();
         if (!assembly.finish())
             return assembly.error_or_output_limit();

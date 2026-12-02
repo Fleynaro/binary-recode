@@ -739,6 +739,98 @@ TEST(MasmDataSectionMaterialization, AdvancesPastAnnotationsInsideRelocationStor
     EXPECT_EQ(output->content.find("interior annotation"), std::string::npos);
 }
 
+TEST(MasmDataSectionMaterialization, RelocationReplacesOverlappingOneByteTypedRootComment) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x14000c368U};
+    input.original_bytes.resize(8U, 0xCCU);
+    input.relocations.push_back({0U, 8U, data_sections::RelocationEncoding::pointer, "?target@@YAXXZ",
+                                 data_sections::SymbolKind::function, "target", 0});
+    data_sections::DataObjectRoot root;
+    root.offset = 0U;
+    root.data_size = 1U;
+    root.display_type_name = "void*";
+    input.data_objects.push_back(root);
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("; Reference: target\nDQ OFFSET ?target@@YAXXZ ; Address: 0x14000C368\n"
+                                   "CHECK_OFFSET recode_rdata_start, 8h\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("void*"), std::string::npos);
+    EXPECT_EQ(output->content.find("DB 0CCh ; Address: 0x14000C368"), std::string::npos);
+    EXPECT_EQ(output->relocation_count, 1U);
+}
+
+TEST(MasmDataSectionMaterialization, EmitsVerifiedCodeReferenceFallbackInTheOwningObject) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x14000c000U};
+    input.original_bytes.resize(0x400U, 0U);
+    input.relocations.push_back({0U, 8U, data_sections::RelocationEncoding::pointer,
+                                 "recode_code_ref_ram_1400020b0", data_sections::SymbolKind::function,
+                                 "ram:0x1400020B0", 0});
+    input.code_reference_fallbacks.push_back({"recode_code_ref_ram_1400020b0", 0x370U});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("DQ OFFSET recode_code_ref_ram_1400020b0"), std::string::npos);
+    EXPECT_EQ(output->content.find("EXTERN recode_code_ref_ram_1400020b0"), std::string::npos);
+    EXPECT_NE(output->content.find("PUBLIC recode_code_ref_ram_1400020b0\n"
+                                   "recode_code_ref_ram_1400020b0 PROC\n"
+                                   "    LEA RAX, [recode_rdata_start + 370h]\n"
+                                   "    RET\n"
+                                   "recode_code_ref_ram_1400020b0 ENDP"), std::string::npos);
+    EXPECT_TRUE(output->compile_ready);
+}
+
+TEST(MasmDataSectionMaterialization, KeepsLargerTypedRootCommentAtRelocationStart) {
+    data_sections::Input input;
+    input.section_name = ".pdata";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140019000U};
+    input.original_bytes.resize(12U, 0U);
+    input.relocations.push_back({0U, 4U, data_sections::RelocationEncoding::image_relative, "?target@@YAXXZ",
+                                 data_sections::SymbolKind::function, "target", 0});
+    data_sections::DataObjectRoot root;
+    root.offset = 0U;
+    root.data_size = 12U;
+    root.display_type_name = "PE::IMAGE::RUNTIME_FUNCTION_ENTRY";
+    input.data_objects.push_back(root);
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("; PE::IMAGE::RUNTIME_FUNCTION_ENTRY (12 bytes)"), std::string::npos);
+    EXPECT_NE(output->content.find("DD IMAGEREL ?target@@YAXXZ"), std::string::npos);
+    EXPECT_EQ(output->relocation_count, 1U);
+}
+
+TEST(MasmDataSectionMaterialization, KeepsUnresolvedReferenceAsOneFullWidthField) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.start = {core::AddressSpaceId{"ram"}, 0x14000c368U};
+    input.original_bytes = {0xB0U, 0x20U, 0x00U, 0x40U, 0x01U, 0x00U, 0x00U, 0x00U};
+    input.unresolved_reference_fields.push_back({0U, 8U, "Reference: ram:0x1400020B0"});
+    data_sections::DataObjectRoot clipped_root;
+    clipped_root.offset = 0U;
+    clipped_root.data_size = 1U;
+    clipped_root.display_type_name = "void*";
+    input.data_objects.push_back(clipped_root);
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("; Reference: ram:0x1400020B0; original bytes retained.\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("DB 0B0h,20h,0h,40h,1h,0h,0h,0h ; Address: 0x14000C368\n"),
+              std::string::npos);
+    EXPECT_EQ(output->content.find("DB 0B0h ; Address: 0x14000C368"), std::string::npos);
+    EXPECT_EQ(output->content.find("void*"), std::string::npos);
+}
+
 /// Section relocations and function companions must use the same portable spelling for a decorated name
 /// beyond MASM's identifier budget; ordinary C++ or DLL symbols keep their original identity.
 TEST(MasmDataSectionMaterialization, NormalizesLongLinkNamesWithoutChangingShortSymbols) {
@@ -761,10 +853,31 @@ TEST(MasmDataSectionMaterialization, ExportsOneAnchorForTheExactMappedAddress) {
 
     const auto output = data_sections::MaterializationService{}.materialize(input);
     ASSERT_TRUE(output) << output.error().message;
-    const auto anchor = data_sections::section_address_anchor(input.start);
-    EXPECT_EQ(anchor, "recode_section_140017c00_72616d");
+    const auto anchor = data_sections::section_address_anchor(input.section_name);
+    EXPECT_EQ(anchor, "recode_data_start");
+    EXPECT_EQ(output->content.find("EXTERN " + anchor), std::string::npos);
     EXPECT_NE(output->content.find("PUBLIC " + anchor + '\n' + anchor + " LABEL BYTE\n"), std::string::npos);
-    EXPECT_NE(anchor, data_sections::section_address_anchor({core::AddressSpaceId{"other"}, input.start.offset}));
+    EXPECT_NE(data_sections::section_address_anchor(".rdata"), anchor);
+    EXPECT_EQ(data_sections::section_address_anchor(".data", false), "recode_data_virtual_start");
+}
+
+TEST(MasmDataSectionMaterialization, UsesItsSectionNameAnchorWithoutSelfExtern) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140017c00U};
+    input.original_bytes.resize(16U);
+    input.relocations.push_back({0U, 8U, data_sections::RelocationEncoding::pointer,
+                                 "recode_rdata_start", data_sections::SymbolKind::global,
+                                 "rdata section address", 8});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("DQ OFFSET recode_rdata_start + 8h"), std::string::npos) << output->content;
+    EXPECT_NE(output->content.find("PUBLIC recode_rdata_start\nrecode_rdata_start LABEL BYTE"),
+              std::string::npos);
+    EXPECT_EQ(output->content.find("EXTERN recode_rdata_start"), std::string::npos);
+    EXPECT_EQ(output->content.find("PUBLIC recode_rdata_start", output->content.find("PUBLIC recode_rdata_start") + 1U),
+              std::string::npos);
 }
 
 TEST(MasmDataSectionMaterialization, RenderingIsDeterministicForUnorderedEquivalentFacts) {

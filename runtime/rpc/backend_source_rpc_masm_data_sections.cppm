@@ -72,7 +72,8 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     span.attribute("recode.source.masm.section.file_backed", region.file_backed);
 
     data_sections::Input input;
-    input.section_name = std::string{artifact_name};
+    input.section_name = region.name;
+    input.section_file_backed = region.file_backed;
     input.kind =
         region.permissions.writable ? data_sections::SectionKind::writable : data_sections::SectionKind::read_only;
     input.start = region.range.start;
@@ -211,6 +212,54 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
             for (const auto& prototype : *prototypes)
                 functions_by_entry.insert_or_assign(prototype.entry, prototype);
         }
+    }
+
+    // Exact function-entry lookup does not cover pointers into a function body. Resolve only the bounded
+    // addresses actually referenced by this section, and accept an interior owner only when containment is
+    // unambiguous and that function already has a generated linker identity.
+    std::map<core::Address, std::vector<core::FunctionSnapshot>> containing_functions_by_target;
+    std::vector<core::Address> interior_function_targets;
+    for (const auto& target : reference_targets)
+        if (!functions_by_entry.contains(target))
+            interior_function_targets.push_back(target);
+    constexpr std::size_t function_containment_batch_size{512U};
+    for (std::size_t offset{}; offset < interior_function_targets.size();
+         offset += function_containment_batch_size) {
+        const auto count = std::min(function_containment_batch_size, interior_function_targets.size() - offset);
+        const auto batch = std::span<const core::Address>{interior_function_targets}.subspan(offset, count);
+        const auto owners = project_provider.function_candidates_containing_batch(batch);
+        if (!owners)
+            return fail(owners.error(), "resolve_interior_function_pointer_targets");
+        for (const auto& owner : *owners) {
+            if (owner.address_index >= batch.size() || owner.function.external)
+                continue;
+            auto& candidates = containing_functions_by_target[batch[owner.address_index]];
+            if (std::ranges::none_of(candidates, [&](const auto& candidate) {
+                    return candidate.key.entity == owner.function.key.entity;
+                }))
+                candidates.push_back(owner.function);
+        }
+    }
+    std::vector<std::string> interior_function_ids;
+    for (const auto& [target, owners] : containing_functions_by_target) {
+        static_cast<void>(target);
+        if (owners.size() == 1U)
+            interior_function_ids.push_back(owners.front().key.entity.value());
+    }
+    std::ranges::sort(interior_function_ids);
+    interior_function_ids.erase(std::unique(interior_function_ids.begin(), interior_function_ids.end()),
+                                interior_function_ids.end());
+    std::map<std::string, core::SourceMaterializationFunctionLinkage, std::less<>> interior_function_linkages;
+    constexpr std::size_t interior_linkage_batch_size{500U};
+    for (std::size_t offset{}; offset < interior_function_ids.size(); offset += interior_linkage_batch_size) {
+        const auto count = std::min(interior_linkage_batch_size, interior_function_ids.size() - offset);
+        const auto linkages = project_provider.source_function_linkages(
+            std::span<const std::string>{interior_function_ids}.subspan(offset, count));
+        if (!linkages)
+            return fail(linkages.error(), "resolve_interior_function_linkages");
+        for (const auto& linkage : *linkages)
+            if (!linkage.link_name.empty())
+                interior_function_linkages.insert_or_assign(linkage.function_id, linkage);
     }
     std::vector<core::Address> global_targets;
     global_targets.reserve(reference_targets.size());
@@ -375,6 +424,18 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
                                               source_text_context.source_namespace_name);
         function_targets.push_back({entry, prototype.external, prototype.namespace_name, {}, qualified_name});
     }
+    for (const auto& [target, owners] : containing_functions_by_target) {
+        if (owners.size() != 1U)
+            continue;
+        const auto& owner = owners.front();
+        const auto linkage = interior_function_linkages.find(owner.key.entity.value());
+        if (linkage == interior_function_linkages.end() || target.space != owner.key.entry.space ||
+            target.offset < owner.key.entry.offset)
+            continue;
+        function_targets.push_back({target, false, owner.namespace_name, linkage->second.link_name,
+                                    linkage->second.qualified_name, target.offset - owner.key.entry.offset});
+    }
+    std::ranges::sort(function_targets, {}, &masm::DataSectionFunctionTarget::entry);
     std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> type_cache;
     recode::services::source_materialization::TypeDependencyClosureOptions type_closure_options;
     type_closure_options.maximum_type_count = maximum_masm_data_section_type_descriptors;
@@ -452,9 +513,122 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
         external_targets.push_back({id, symbol.kind == core::SymbolKind::external, symbol.namespace_name,
                                     symbol.name, symbol.external_identity});
 
+    std::map<core::Address, core::MemoryRegion> target_memory_regions;
+    std::map<core::AddressSpaceId, std::vector<core::Address>> target_regions_by_space;
+    for (const auto& target : reference_targets)
+        target_regions_by_space[target.space].push_back(target);
+    constexpr std::size_t target_region_batch_size{256U};
+    for (const auto& [space, targets] : target_regions_by_space) {
+        static_cast<void>(space);
+        for (std::size_t offset{}; offset < targets.size(); offset += target_region_batch_size) {
+            const auto count = std::min(target_region_batch_size, targets.size() - offset);
+            const auto batch = std::span<const core::Address>{targets}.subspan(offset, count);
+            const auto regions = project_provider.memory_regions_in_range(
+                core::AddressRange{batch.front(), batch.back()}, target_region_batch_size);
+            if (!regions)
+                return fail(regions.error(), "resolve_reference_target_regions");
+            for (const auto& target : batch) {
+                const auto region = std::ranges::find_if(*regions, [&](const core::MemoryRegion& candidate) {
+                    return candidate.range.contains(target);
+                });
+                if (region != regions->end())
+                    target_memory_regions.emplace(target, *region);
+            }
+        }
+    }
+
+    // Unknown code pointers can still be resolved when Listing proves a tiny address-returning leaf body.
+    // Capture only referenced executable targets, grouped into bounded 16 KiB Listing windows; no function
+    // catalog walk or per-reference Listing query is needed.
+    std::vector<core::Address> leaf_code_targets;
+    for (const auto& target : reference_targets) {
+        const auto mapped = target_memory_regions.find(target);
+        // An exact Listing instruction at the referenced address is the executable-code proof. Region
+        // permission metadata can be absent or incomplete for imported/analyzed regions, so do not make
+        // it a prerequisite for the bounded Listing check below.
+        if (mapped != target_memory_regions.end() && !functions_by_entry.contains(target) &&
+            !containing_functions_by_target.contains(target))
+            leaf_code_targets.push_back(target);
+    }
+    constexpr std::uint64_t listing_scope_size{16U * 1024U};
+    constexpr std::size_t maximum_leaf_code_targets{512U};
+    if (leaf_code_targets.size() > maximum_leaf_code_targets)
+        leaf_code_targets.resize(maximum_leaf_code_targets);
+    std::map<std::uint64_t, std::vector<core::Address>> leaf_targets_by_scope;
+    for (const auto& target : leaf_code_targets)
+        leaf_targets_by_scope[target.offset & ~(listing_scope_size - 1U)].push_back(target);
+    std::map<core::Address, core::Instruction> leaf_instructions;
+    constexpr std::size_t maximum_listing_scope_pages{32U};
+    for (const auto& [scope_start, targets] : leaf_targets_by_scope) {
+        const auto code_region = target_memory_regions.find(targets.front());
+        if (code_region == target_memory_regions.end())
+            continue;
+        const auto scope_begin = std::max(scope_start, code_region->second.range.start.offset);
+        const auto scope_end = std::min(scope_start + listing_scope_size - 1U,
+                                        code_region->second.range.end.offset);
+        std::size_t page_offset{};
+        std::optional<std::size_t> expected_total;
+        for (std::size_t page_index{}; page_index < maximum_listing_scope_pages; ++page_index) {
+            const auto page = project_provider.listing_range_page(core::contracts::ListingQueryRange{
+                targets.front().space, scope_begin, scope_end, page_offset,
+                core::contracts::maximum_listing_query_page_size,
+                core::contracts::ListingQueryDirection::forward, false}, stop,
+                core::contracts::QueryAccessPattern::bounded_transient);
+            if (!page)
+                return fail(page.error(), "capture_unowned_code_listing");
+            if (expected_total && page->total_count != *expected_total)
+                return fail(core::Error::make(core::DiagnosticCode::conflict,
+                                              "Code Listing changed during MASM section capture"),
+                            "validate_unowned_code_listing");
+            expected_total = page->total_count;
+            for (const auto& record : page->records) {
+                const auto target = std::ranges::upper_bound(targets, record.instruction.key.address);
+                if (target == targets.begin())
+                    continue;
+                const auto candidate = *std::prev(target);
+                if (record.instruction.key.address.offset >= candidate.offset &&
+                    record.instruction.key.address.offset - candidate.offset <= 15U)
+                    leaf_instructions.insert_or_assign(record.instruction.key.address, record.instruction);
+            }
+            page_offset += page->records.size();
+            if (!page->has_more)
+                break;
+            if (page->records.empty() || page_index + 1U == maximum_listing_scope_pages)
+                return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                              "Code Listing scope exceeded the bounded leaf-fallback page budget"),
+                            "bound_unowned_code_listing");
+        }
+    }
+    std::size_t synthesized_leaf_function_count{};
+    for (const auto& target : leaf_code_targets) {
+        const auto first = leaf_instructions.find(target);
+        if (first == leaf_instructions.end() || first->second.mnemonic != "LEA" ||
+            first->second.operands.size() != 2U || first->second.operands.front().text != "RAX" ||
+            first->second.length == 0U || first->second.length > 15U)
+            continue;
+        const auto return_target = masm::references::resolve_static_memory_operand_target(
+            first->second.assembly, target.space, region, context_.query_state.preferred_image_base);
+        if (!return_target)
+            continue;
+        const core::Address return_address{target.space, target.offset + first->second.length};
+        const auto terminal = leaf_instructions.find(return_address);
+        if (terminal == leaf_instructions.end() || terminal->second.mnemonic != "RET" ||
+            terminal->second.length != 1U)
+            continue;
+        const auto symbol = std::format("recode_code_ref_{}_{:x}_{:x}", target.space.name(),
+                                        region.range.start.offset, target.offset);
+        const auto display_name = std::format("{}:0x{:X}", target.space.name(), target.offset);
+        function_targets.push_back({target, false, {}, symbol, display_name, 0U,
+                                    return_target->offset - region.range.start.offset});
+        ++synthesized_leaf_function_count;
+    }
+    span.attribute("recode.source.masm.section.synthesized_leaf_code_targets",
+                   static_cast<std::int64_t>(synthesized_leaf_function_count));
+    std::ranges::sort(function_targets, {}, &masm::DataSectionFunctionTarget::entry);
+
     const auto overlays = masm::plan_data_section_reference_overlays(
-        reference_candidates, function_targets, external_targets, std::move(global_owner_candidates), section_size,
-        input.pointer_size, context_.query_state.preferred_image_base,
+        reference_candidates, function_targets, external_targets, std::move(global_owner_candidates),
+        target_memory_regions, section_size, input.pointer_size, context_.query_state.preferred_image_base,
         [&](std::uint64_t offset, std::span<std::uint8_t> destination) -> core::Result<void> {
             if (stop.stop_requested())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
@@ -479,6 +653,7 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     input.relocations = std::move(overlays->relocations);
     input.import_slots = std::move(overlays->import_slots);
     input.unresolved_reference_fields = std::move(overlays->unresolved_fields);
+    input.code_reference_fallbacks = std::move(overlays->code_fallbacks);
 
     if (input.relocations.size() > input.maximum_relocations ||
         input.import_slots.size() > maximum_masm_data_section_symbols)

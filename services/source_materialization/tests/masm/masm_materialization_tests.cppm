@@ -285,7 +285,7 @@ TEST(MasmMaterialization, UsesSectionAnchorOnlyForTheExactBracketedAddress) {
     auto input = mixed_input();
     auto& instructions = input.functions.front().instructions;
     const masm::ResolvedReference pointer_slot{{core::AddressSpaceId{"ram"}, 0x14001a0a0U},
-        masm::ReferenceKind::section_offset, "pointer slot", "recode_section_14001a000_72616d", 0xa0U};
+        masm::ReferenceKind::section_offset, "pointer slot", "recode_rdata_start", 0xa0U};
     instructions[2U].assembly = "MOV R10, qword ptr [0x14001a0a0]";
     instructions[2U].references = {pointer_slot};
     instructions[3U].assembly = "MOV RAX, 0x14001a0a0";
@@ -295,8 +295,8 @@ TEST(MasmMaterialization, UsesSectionAnchorOnlyForTheExactBracketedAddress) {
 
     const auto output = masm::MaterializationService{}.materialize(input);
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_NE(output->content.find("EXTERN recode_section_14001a000_72616d:BYTE\n"), std::string::npos);
-    EXPECT_NE(output->content.find("MOV R10, qword ptr [recode_section_14001a000_72616d + 0a0h]"), std::string::npos);
+    EXPECT_NE(output->content.find("EXTERN recode_rdata_start:BYTE\n"), std::string::npos);
+    EXPECT_NE(output->content.find("MOV R10, qword ptr [recode_rdata_start + 0a0h]"), std::string::npos);
     EXPECT_NE(output->content.find("MOV RAX, 14001A0A0h"), std::string::npos);
     EXPECT_NE(output->content.find("MOV RAX, qword ptr [RBX + 14001A0A0h]"), std::string::npos);
 }
@@ -386,7 +386,7 @@ TEST(MasmMaterialization, PreservesCopiedArrayExtentAndRelocatesEmbeddedAddressF
          {core::Address{ram, 0x140005000U}, masm::ReferenceKind::function, "target function", "?target@@YAXXZ"}},
         {12U, 4U, masm::MemoryRelocationEncoding::section_relative,
          {core::Address{ram, 0x140006020U}, masm::ReferenceKind::section_offset,
-          "mapped section target", "recode_section_140006000_72616d", 0x20U}},
+          "mapped section target", "recode_text_start", 0x20U}},
     };
     input.read_only_data.push_back(std::move(array));
 
@@ -399,7 +399,7 @@ TEST(MasmMaterialization, PreservesCopiedArrayExtentAndRelocatesEmbeddedAddressF
                                    "DQ OFFSET ?g_target@@3HA + 04h\n"
                                    "DD IMAGEREL ?target@@YAXXZ\n"
                                    "; Warning: No generated global was found; using the mapped section start plus offset.\n"
-                                   "DD SECTIONREL recode_section_140006000_72616d + 020h\n"
+                                   "DD SECTIONREL recode_text_start + 020h\n"
                                    "DB 0A0h,0A1h,0A2h,0A3h,0A4h,0A5h,0A6h,0A7h\n"),
               std::string::npos);
     EXPECT_EQ(output->content.find("DQ 0h,0h"), std::string::npos);
@@ -469,7 +469,7 @@ TEST(MasmMaterialization, UsesMappedSectionStartWhenNoGeneratedGlobalOwnsAddress
     const core::Address target{instruction.address.space, 0x140003420U};
     instruction.assembly = "MOV DWORD PTR [140003420h], EAX";
     instruction.references = {{target, masm::ReferenceKind::section_offset, "mapped data",
-                               "recode_section_140003000_72616d", 0x420U}};
+                               "recode_rdata_start", 0x420U}};
     auto& address_only = input.functions.front().instructions[4U];
     address_only.assembly = "LEA RAX, [140003420h]";
     address_only.references = instruction.references;
@@ -480,10 +480,10 @@ TEST(MasmMaterialization, UsesMappedSectionStartWhenNoGeneratedGlobalOwnsAddress
     EXPECT_TRUE(output->compile_ready);
     EXPECT_NE(output->content.find("; Warning: No generated global was found; using the mapped section start plus offset."),
               std::string::npos);
-    EXPECT_NE(output->content.find("MOV DWORD PTR [recode_section_140003000_72616d + 420h], EAX"),
+    EXPECT_NE(output->content.find("MOV DWORD PTR [recode_rdata_start + 420h], EAX"),
               std::string::npos);
-    EXPECT_NE(output->content.find("LEA RAX, [recode_section_140003000_72616d + 420h]"), std::string::npos);
-    EXPECT_NE(output->content.find("EXTERN recode_section_140003000_72616d:BYTE"), std::string::npos);
+    EXPECT_NE(output->content.find("LEA RAX, [recode_rdata_start + 420h]"), std::string::npos);
+    EXPECT_NE(output->content.find("EXTERN recode_rdata_start:BYTE"), std::string::npos);
 }
 
 TEST(MasmMaterialization, WarnsWhenAddressOnlyFallbackUsesSectionStart) {
@@ -492,14 +492,14 @@ TEST(MasmMaterialization, WarnsWhenAddressOnlyFallbackUsesSectionStart) {
     const core::Address section_start{instruction.address.space, 0x140003000U};
     instruction.assembly = "LEA RAX, [140003000h]";
     instruction.references = {{section_start, masm::ReferenceKind::section_offset, "mapped section start",
-                               "recode_section_140003000_72616d", 0U}};
+                               "recode_rdata_start", 0U}};
 
     const auto output = masm::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
     const auto warning = output->content.find(
         "; Warning: No generated global was found; using the mapped section start plus offset.");
-    const auto lea = output->content.find("LEA RAX, [recode_section_140003000_72616d]");
+    const auto lea = output->content.find("LEA RAX, [recode_rdata_start]");
     ASSERT_NE(warning, std::string::npos) << output->content;
     ASSERT_NE(lea, std::string::npos) << output->content;
     EXPECT_LT(warning, lea);
@@ -1922,39 +1922,35 @@ TEST(MasmCapturePolicy, CopiesOnlyTypedReadsFromInitializedReadOnlyData) {
 TEST(MasmCapturePolicy, ResolvesExactAndInteriorGeneratedGlobalOwnersWithinStorage) {
     const core::Address owner{core::AddressSpaceId{"ram"}, 0x140001000U};
     const core::Address target{owner.space, 0x140001018U};
-    const masm::DataGlobalOwnerResolver resolver{{{"global.rdata", "?global@@3HA", "global::rdata", owner,
-                                                    0x40U}}};
+    const masm::GlobalOwnerResolver resolver{{{"global.rdata", owner, 0x40U}}};
 
     const auto match = resolver.resolve(target);
     ASSERT_TRUE(match.owner);
-    EXPECT_EQ(match.owner->entity_id, "global.rdata");
-    EXPECT_EQ(match.owner->link_name, "?global@@3HA");
-    EXPECT_EQ(match.owner->display_name, "global::rdata");
-    EXPECT_EQ(match.addend, 0x18U);
-    EXPECT_EQ(match.kind, masm::DataGlobalOwnerMatchKind::interior);
+    EXPECT_EQ(match.owner->first, "global.rdata");
+    EXPECT_EQ(match.owner->second, 0x18U);
+    EXPECT_EQ(match.kind, masm::GlobalOwnerMatchKind::interior);
 
     const auto exact = resolver.resolve(owner);
     ASSERT_TRUE(exact.owner);
-    EXPECT_EQ(exact.addend, 0U);
-    EXPECT_EQ(exact.kind, masm::DataGlobalOwnerMatchKind::exact);
+    ASSERT_TRUE(exact.owner);
+    EXPECT_EQ(exact.owner->second, 0U);
+    EXPECT_EQ(exact.kind, masm::GlobalOwnerMatchKind::exact);
 }
 
 TEST(MasmCapturePolicy, RejectsOutOfExtentInteriorAndKeepsExactAddressAliasesDeterministic) {
     const core::Address owner{core::AddressSpaceId{"ram"}, 0x140001000U};
-    const masm::DataGlobalOwnerResolver aliases{{{"global.alpha", "?alpha@@3HA", "global::alpha", owner, 0x40U},
-                                                 {"global.beta", "?beta@@3HA", "global::beta", owner, 0x40U}}};
+    const masm::GlobalOwnerResolver aliases{{{"global.alpha", owner, 0x40U},
+                                             {"global.beta", owner, 0x40U}}};
     const auto exact = aliases.resolve(owner);
     ASSERT_TRUE(exact.owner);
-    EXPECT_EQ(exact.owner->entity_id, "global.beta");
-    EXPECT_EQ(exact.owner->link_name, "?beta@@3HA");
-    EXPECT_EQ(exact.kind, masm::DataGlobalOwnerMatchKind::exact);
+    EXPECT_EQ(exact.owner->first, "global.beta");
+    EXPECT_EQ(exact.kind, masm::GlobalOwnerMatchKind::exact);
 
     const core::Address target{owner.space, 0x140001010U};
-    const masm::DataGlobalOwnerResolver bounded{{{"global.rdata", "?rdata@@3HA", "global::rdata", owner,
-                                                   0x10U}}};
+    const masm::GlobalOwnerResolver bounded{{{"global.rdata", owner, 0x10U}}};
     const auto outside = bounded.resolve(target);
     EXPECT_FALSE(outside.owner);
-    EXPECT_EQ(outside.kind, masm::DataGlobalOwnerMatchKind::outside_storage);
+    EXPECT_EQ(outside.kind, masm::GlobalOwnerMatchKind::outside_storage);
 
     const core::Address other_space{core::AddressSpaceId{"other"}, target.offset};
     EXPECT_FALSE(bounded.resolve(other_space).owner);
@@ -1963,24 +1959,26 @@ TEST(MasmCapturePolicy, RejectsOutOfExtentInteriorAndKeepsExactAddressAliasesDet
 TEST(MasmCapturePolicy, UsesAStorageCoveringAliasForInteriorGlobalRelocations) {
     const core::Address owner{core::AddressSpaceId{"ram"}, 0x140001000U};
     const core::Address target{owner.space, 0x140001018U};
-    const masm::DataGlobalOwnerResolver aliases{{{"global.alpha", "?alpha@@3HA", "global::alpha", owner, 0x40U},
-                                                 {"global.beta", "?beta@@3HA", "global::beta", owner, 0x10U}}};
+    const masm::GlobalOwnerResolver aliases{{{"global.alpha", owner, 0x40U},
+                                             {"global.beta", owner, 0x10U}}};
 
     const auto match = aliases.resolve(target);
     ASSERT_TRUE(match.owner);
-    EXPECT_EQ(match.owner->entity_id, "global.alpha");
-    EXPECT_EQ(match.owner->link_name, "?alpha@@3HA");
-    EXPECT_EQ(match.addend, 0x18U);
-    EXPECT_EQ(match.kind, masm::DataGlobalOwnerMatchKind::interior);
+    EXPECT_EQ(match.owner->first, "global.alpha");
+    EXPECT_EQ(match.owner->second, 0x18U);
+    EXPECT_EQ(match.kind, masm::GlobalOwnerMatchKind::interior);
 }
 
 TEST(MasmCapturePolicy, PlansDataSectionRelocationsImportsAndUnresolvedFieldsFromBoundedFacts) {
     constexpr std::uint64_t image_base{0x140000000U};
     const core::Address function_entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const core::Address interior_function_target{function_entry.space, 0x140001008U};
     const core::Address unresolved_function_entry{function_entry.space, 0x140001100U};
     const core::Address global_target{function_entry.space, 0x140002010U};
     const core::Address external_function_entry{function_entry.space, 0x140004000U};
-    std::vector<std::uint8_t> section_bytes(64U);
+    const core::Address unowned_target{function_entry.space, 0x1400030B0U};
+    const core::Address unowned_rva_target{function_entry.space, 0x1400030C0U};
+    std::vector<std::uint8_t> section_bytes(80U);
     const auto write_little_endian = [&section_bytes](std::size_t offset, std::uint64_t value, std::size_t width) {
         for (std::size_t byte{}; byte < width; ++byte)
             section_bytes[offset + byte] = static_cast<std::uint8_t>((value >> (byte * 8U)) & 0xFFU);
@@ -1988,6 +1986,10 @@ TEST(MasmCapturePolicy, PlansDataSectionRelocationsImportsAndUnresolvedFieldsFro
     write_little_endian(0U, function_entry.offset, 8U);
     write_little_endian(8U, global_target.offset - image_base, 4U);
     write_little_endian(32U, unresolved_function_entry.offset, 8U);
+    write_little_endian(48U, unowned_target.offset, 8U);
+    write_little_endian(56U, unowned_rva_target.offset - image_base, 4U);
+    write_little_endian(64U, image_base, 8U);
+    write_little_endian(72U, interior_function_target.offset, 8U);
 
     const std::vector<masm::DataSectionReferenceCandidate> references{
         {0U, function_entry, {}, {}, false},
@@ -1997,9 +1999,14 @@ TEST(MasmCapturePolicy, PlansDataSectionRelocationsImportsAndUnresolvedFieldsFro
         {24U, global_target, {}, {}, false},
         {32U, unresolved_function_entry, {}, {}, false},
         {40U, external_function_entry, {}, {}, false},
+        {48U, unowned_target, {}, {}, false},
+        {56U, unowned_rva_target, {}, {}, false},
+        {64U, core::Address{function_entry.space, image_base}, {}, {}, false},
+        {72U, interior_function_target, {}, {}, false},
     };
     const std::vector<masm::DataSectionFunctionTarget> functions{
         {function_entry, false, {}, "?mapped@@YAXXZ", "mapped"},
+        {interior_function_target, false, {}, "?mapped@@YAXXZ", "mapped", 8U},
         {unresolved_function_entry, false, {}, {}, "unmapped::target"},
         {external_function_entry, true, "ucrt", {}, "ucrt::external_call"},
     };
@@ -2009,6 +2016,14 @@ TEST(MasmCapturePolicy, PlansDataSectionRelocationsImportsAndUnresolvedFieldsFro
     std::vector<masm::DataGlobalOwnerCandidate> globals{
         {"global.owner", "?owner@@3HA", "owner", core::Address{function_entry.space, 0x140002000U}, 0x40U},
     };
+    core::MemoryRegion unowned_target_region;
+    unowned_target_region.id = core::EntityId{"region.unowned.target"};
+    unowned_target_region.name = ".rdata";
+    unowned_target_region.range = {{function_entry.space, 0x140003000U}, {function_entry.space, 0x140003FFFU}};
+    unowned_target_region.initialized = true;
+    unowned_target_region.permissions.readable = true;
+    const std::map<core::Address, core::MemoryRegion> target_regions{
+        {unowned_target, unowned_target_region}, {unowned_rva_target, unowned_target_region}};
     const auto reader = [&section_bytes](std::uint64_t offset,
                                          std::span<std::uint8_t> destination) -> core::Result<void> {
         if (offset > section_bytes.size() || destination.size() > section_bytes.size() - offset)
@@ -2020,15 +2035,32 @@ TEST(MasmCapturePolicy, PlansDataSectionRelocationsImportsAndUnresolvedFieldsFro
     };
 
     const auto plan = masm::plan_data_section_reference_overlays(
-        references, functions, external_targets, std::move(globals), section_bytes.size(), 8U, image_base, reader);
+        references, functions, external_targets, std::move(globals), target_regions, section_bytes.size(), 8U,
+        image_base, reader);
     ASSERT_TRUE(plan) << plan.error().message;
-    ASSERT_EQ(plan->relocations.size(), 2U);
+    ASSERT_EQ(plan->relocations.size(), 6U);
     EXPECT_EQ(plan->relocations[0].offset, 0U);
     EXPECT_EQ(plan->relocations[0].target_link_name, "?mapped@@YAXXZ");
     EXPECT_EQ(plan->relocations[1].offset, 8U);
     EXPECT_EQ(plan->relocations[1].encoding, recode::source_materialization::masm::data_sections::RelocationEncoding::image_relative);
     EXPECT_EQ(plan->relocations[1].target_link_name, "?owner@@3HA");
     EXPECT_EQ(plan->relocations[1].addend, 0x10);
+    EXPECT_EQ(plan->relocations[2].offset, 48U);
+    EXPECT_EQ(plan->relocations[2].encoding,
+              recode::source_materialization::masm::data_sections::RelocationEncoding::pointer);
+    EXPECT_EQ(plan->relocations[2].target_link_name,
+              recode::source_materialization::masm::data_sections::section_address_anchor(
+                  unowned_target_region.name, unowned_target_region.file_backed));
+    EXPECT_EQ(plan->relocations[2].addend, 0xB0);
+    EXPECT_EQ(plan->relocations[3].offset, 56U);
+    EXPECT_EQ(plan->relocations[3].encoding,
+              recode::source_materialization::masm::data_sections::RelocationEncoding::image_relative);
+    EXPECT_EQ(plan->relocations[3].addend, 0xC0);
+    EXPECT_EQ(plan->relocations[4].offset, 64U);
+    EXPECT_EQ(plan->relocations[4].target_link_name, "__ImageBase");
+    EXPECT_EQ(plan->relocations[5].offset, 72U);
+    EXPECT_EQ(plan->relocations[5].target_link_name, "?mapped@@YAXXZ");
+    EXPECT_EQ(plan->relocations[5].addend, 8);
     ASSERT_EQ(plan->import_slots.size(), 2U);
     EXPECT_EQ(plan->import_slots[0].offset, 16U);
     EXPECT_EQ(plan->import_slots[0].library_name, "kernelbase");
@@ -2040,6 +2072,27 @@ TEST(MasmCapturePolicy, PlansDataSectionRelocationsImportsAndUnresolvedFieldsFro
     EXPECT_EQ(plan->unresolved_fields.front().offset, 32U);
     EXPECT_NE(plan->unresolved_fields.front().description.find("unmapped::target"), std::string::npos);
     EXPECT_EQ(plan->interior_global_owner_matches, 1U);
+}
+
+TEST(MasmReferenceResolver, ResolvesStaticVaAndRvaOperandsWithinMappedRegion) {
+    const core::AddressSpaceId space{"ram"};
+    core::MemoryRegion region;
+    region.range = {{space, 0x14000C000U}, {space, 0x14000CFFFU}};
+
+    const auto va = masm::references::resolve_static_memory_operand_target(
+        "LEA RAX, [0x14000C328]", space, region, 0x140000000U);
+    ASSERT_TRUE(va);
+    EXPECT_EQ(va->offset, 0x14000C328U);
+
+    const auto rva = masm::references::resolve_static_memory_operand_target(
+        "LEA RAX, [0C328h]", space, region, 0x140000000U);
+    ASSERT_TRUE(rva);
+    EXPECT_EQ(rva->offset, 0x14000C328U);
+
+    EXPECT_FALSE(masm::references::resolve_static_memory_operand_target(
+        "LEA RAX, [RIP + 0x1234]", space, region, 0x140000000U));
+    EXPECT_FALSE(masm::references::resolve_static_memory_operand_target(
+        "LEA RAX, [0x140010000]", space, region, 0x140000000U));
 }
 
 TEST(MasmCapturePolicy, ResolvesFunctionGlobalOwnersAcrossAdjacentSectionRegions) {

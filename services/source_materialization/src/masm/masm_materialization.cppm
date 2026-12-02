@@ -4,6 +4,7 @@ export module recode.source_materialization.masm;
 
 import std;
 import recode.source_materialization.masm.data_sections;
+export import recode.source_materialization.masm.reference_resolver;
 import recode.core.address;
 import recode.core.diagnostics;
 import recode.core.memory_region;
@@ -13,370 +14,6 @@ import recode.core.function;
 import recode.core.contracts.project_query;
 
 export namespace recode::source_materialization::masm {
-
-/// Defines how a captured target can appear in an assembler operand and external declaration.
-enum class ReferenceKind : std::uint8_t {
-    function,       ///< A code symbol with a real function or local implementation owner.
-    global,         ///< A named data object with a known storage owner.
-    import_pointer, ///< An IAT slot defined by the matching DLL import library.
-    external,      ///< A generic link-time dependency with no more specific operand type.
-    local_label,   ///< An instruction label in the current assembly object.
-    local_data,    ///< A private copied data blob or a local table owned by this object.
-    section_offset ///< An exact mapped address without an owning data symbol; usable only in brackets.
-};
-
-/// One already-resolved project reference used for MASM declarations and readable address annotations.
-struct ResolvedReference final {
-    core::Address target;
-    ReferenceKind kind{ReferenceKind::external};
-    std::string display_name;
-    /// Exact COFF identity or local label. Empty references remain visible as diagnostics.
-    std::string link_name;
-    /// Byte offset from the proven global or mapped-section start.
-    std::uint64_t addend{};
-};
-
-/// One generated C++ global with a valid linker identity, offered as an owner for captured data addresses.
-struct DataGlobalOwnerCandidate final {
-    std::string entity_id;
-    std::string link_name;
-    std::string display_name;
-    core::Address address;
-    std::uint32_t storage_size{};
-};
-
-/// Describes why the nearest preceding generated global could or could not own a data address.
-enum class DataGlobalOwnerMatchKind : std::uint8_t {
-    none,
-    exact,
-    interior,
-    outside_storage
-};
-
-/// Result of resolving one address against the bounded set of generated globals captured for a source file.
-struct DataGlobalOwnerMatch final {
-    /// Points into the resolver's immutable candidate storage; valid while that resolver remains alive.
-    const DataGlobalOwnerCandidate* owner{};
-    std::uint64_t addend{};
-    DataGlobalOwnerMatchKind kind{DataGlobalOwnerMatchKind::none};
-};
-
-/// Applies the shared MASM policy for mapping captured data addresses to generated global linker identities.
-/// Candidates are runtime-selected and file-scoped; an interior address is owned only while it remains inside the
-/// nearest preceding global's known storage extent.
-class DataGlobalOwnerResolver final {
-public:
-    explicit DataGlobalOwnerResolver(std::vector<DataGlobalOwnerCandidate> candidates)
-        : candidates_(std::move(candidates)) {
-        std::ranges::sort(candidates_, [](const auto& left, const auto& right) {
-            if (left.address.space != right.address.space)
-                return left.address.space < right.address.space;
-            if (left.address.offset != right.address.offset)
-                return left.address.offset < right.address.offset;
-            return left.entity_id < right.entity_id;
-        });
-        candidates_.erase(std::unique(candidates_.begin(), candidates_.end(), [](const auto& left, const auto& right) {
-            return left.entity_id == right.entity_id;
-        }), candidates_.end());
-    }
-
-    /// Resolves a target using the same deterministic nearest-start order as the emitted global aliases.
-    [[nodiscard]] DataGlobalOwnerMatch resolve(const core::Address& target) const {
-        const auto after = std::upper_bound(candidates_.begin(), candidates_.end(),
-            std::pair{target.space.name(), target.offset}, [](const auto& key, const auto& candidate) {
-                return key.first < candidate.address.space.name() ||
-                       (key.first == candidate.address.space.name() && key.second < candidate.address.offset);
-            });
-        if (after == candidates_.begin())
-            return {};
-
-        const auto nearest = std::prev(after);
-        if (nearest->address.space != target.space)
-            return {};
-
-        const auto offset = target.offset - nearest->address.offset;
-        if (offset == 0U)
-            return {std::addressof(*nearest), offset, DataGlobalOwnerMatchKind::exact};
-        // Several generated identities may describe the same exact storage start while carrying different
-        // declarations/sizes. Keep the historical stable-ID preference where possible, but do not reject an
-        // interior relocation merely because the preferred alias has a smaller extent than another alias.
-        auto alias = nearest;
-        for (;;) {
-            if (alias->storage_size != 0U && offset < alias->storage_size)
-                return {std::addressof(*alias), offset, DataGlobalOwnerMatchKind::interior};
-            if (alias == candidates_.begin())
-                break;
-            const auto previous = std::prev(alias);
-            if (previous->address.space != nearest->address.space ||
-                previous->address.offset != nearest->address.offset)
-                break;
-            alias = previous;
-        }
-        return {nullptr, 0U, DataGlobalOwnerMatchKind::outside_storage};
-    }
-
-private:
-    std::vector<DataGlobalOwnerCandidate> candidates_;
-};
-
-/// One indexed reference captured from a data section before its storage encoding is proven.
-struct DataSectionReferenceCandidate final {
-    std::uint64_t source_offset{};
-    std::optional<core::Address> target;
-    std::string target_entity;
-    std::string location_name;
-    bool external{};
-};
-
-/// Function facts needed to select a generated relocation target without querying project state.
-struct DataSectionFunctionTarget final {
-    core::Address entry;
-    bool external{};
-    std::string library_name;
-    std::string link_name;
-    std::string display_name;
-};
-
-/// Indexed symbol facts used to construct an import slot for a data-section reference.
-struct DataSectionExternalTarget final {
-    std::string entity_id;
-    bool external{};
-    std::string library_name;
-    std::string api_name;
-    std::string external_identity;
-};
-
-/// Service-selected relocation overlays and owner-resolution diagnostics for one captured section.
-struct DataSectionReferencePlan final {
-    std::vector<data_sections::Relocation> relocations;
-    std::vector<data_sections::ImportSlot> import_slots;
-    std::vector<data_sections::UnresolvedReferenceField> unresolved_fields;
-    std::size_t exact_global_owner_matches{};
-    std::size_t interior_global_owner_matches{};
-    std::size_t outside_global_owner_extents{};
-};
-
-/// Resolves captured data-section references into relocations, import slots, or explicit unresolved fields.
-/// Runtime supplies only bounded indexed facts and a byte reader; this policy owns conflict handling, storage
-/// encoding proof, linker-target precedence, and generated-global extent checks.
-[[nodiscard]] inline core::Result<DataSectionReferencePlan> plan_data_section_reference_overlays(
-    std::span<const DataSectionReferenceCandidate> references,
-    std::span<const DataSectionFunctionTarget> functions,
-    std::span<const DataSectionExternalTarget> external_targets,
-    std::vector<DataGlobalOwnerCandidate> global_owners, std::size_t section_size, std::uint8_t pointer_size,
-    std::uint64_t preferred_image_base, const data_sections::ByteReader& read_bytes) {
-    if (section_size == 0U || read_bytes == nullptr || (pointer_size != 4U && pointer_size != 8U))
-        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                 "MASM data-section reference planning requires a bounded section reader"));
-    if (!std::ranges::is_sorted(references, {}, &DataSectionReferenceCandidate::source_offset) ||
-        !std::ranges::is_sorted(functions, {}, &DataSectionFunctionTarget::entry) ||
-        !std::ranges::is_sorted(external_targets, {}, &DataSectionExternalTarget::entity_id))
-        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                 "MASM data-section facts must be ordered before planning"));
-
-    DataGlobalOwnerResolver global_owner_resolver{std::move(global_owners)};
-    DataSectionReferencePlan plan;
-    constexpr std::size_t byte_window_limit{64U * 1024U};
-    std::vector<std::uint8_t> byte_window;
-    std::uint64_t byte_window_start{std::numeric_limits<std::uint64_t>::max()};
-    const auto find_function = [functions](const core::Address& address) -> const DataSectionFunctionTarget* {
-        const auto found = std::ranges::lower_bound(functions, address, {}, &DataSectionFunctionTarget::entry);
-        return found != functions.end() && found->entry == address ? std::addressof(*found) : nullptr;
-    };
-    const auto find_external = [external_targets](std::string_view id) -> const DataSectionExternalTarget* {
-        const auto found = std::ranges::lower_bound(external_targets, std::string{id}, {},
-                                                    &DataSectionExternalTarget::entity_id);
-        return found != external_targets.end() && found->entity_id == id ? std::addressof(*found) : nullptr;
-    };
-    const auto read_encoding = [&](std::size_t candidate_index, std::uint64_t target_address)
-        -> core::Result<std::optional<data_sections::ReferenceFieldEncoding>> {
-        const auto source_offset = references[candidate_index].source_offset;
-        if (source_offset > section_size || section_size - static_cast<std::size_t>(source_offset) < 4U)
-            return std::optional<data_sections::ReferenceFieldEncoding>{};
-        const auto cached = byte_window_start != std::numeric_limits<std::uint64_t>::max() &&
-                            source_offset >= byte_window_start &&
-                            source_offset - byte_window_start <= byte_window.size() &&
-                            std::min<std::size_t>(8U, section_size - static_cast<std::size_t>(source_offset)) <=
-                                byte_window.size() - static_cast<std::size_t>(source_offset - byte_window_start);
-        if (!cached) {
-            const auto maximum_end = std::min<std::uint64_t>(section_size, source_offset + byte_window_limit);
-            auto read_end = std::min<std::uint64_t>(section_size, source_offset + 8U);
-            for (auto index = candidate_index; index < references.size(); ++index) {
-                const auto next_offset = references[index].source_offset;
-                if (next_offset < source_offset || next_offset > maximum_end ||
-                    next_offset - source_offset > byte_window_limit - 8U)
-                    break;
-                if (next_offset <= section_size && section_size - static_cast<std::size_t>(next_offset) >= 4U)
-                    read_end = std::max(read_end, std::min<std::uint64_t>(section_size, next_offset + 8U));
-            }
-            byte_window_start = source_offset;
-            byte_window.resize(static_cast<std::size_t>(read_end - source_offset));
-            const auto read_result = read_bytes(byte_window_start, byte_window);
-            if (!read_result)
-                return std::unexpected(read_result.error());
-        }
-        const auto byte_offset = static_cast<std::size_t>(source_offset - byte_window_start);
-        const auto encoding = data_sections::match_reference_field_encoding(
-            std::span<const std::uint8_t>{byte_window}.subspan(byte_offset), target_address,
-            preferred_image_base, pointer_size);
-        return encoding;
-    };
-
-    std::size_t cursor{};
-    while (cursor < references.size()) {
-        const auto source_offset = references[cursor].source_offset;
-        auto group_end = cursor + 1U;
-        while (group_end < references.size() && references[group_end].source_offset == source_offset)
-            ++group_end;
-        const auto& first = references[cursor];
-        const bool ambiguous = std::ranges::any_of(references.subspan(cursor + 1U, group_end - cursor - 1U),
-            [&first](const auto& current) {
-                return current.target != first.target || current.target_entity != first.target_entity ||
-                       current.external != first.external;
-            });
-        if (!ambiguous && source_offset <= section_size && 4U <= section_size - source_offset) {
-            const auto* external = find_external(first.target_entity);
-            const auto* function = first.target ? find_function(*first.target) : nullptr;
-            const bool imported_function = function != nullptr && function->external;
-            if (first.external || imported_function || (external != nullptr && external->external)) {
-                std::string library = external == nullptr ? std::string{"external"} : external->library_name;
-                std::string api = external == nullptr ? first.location_name : external->api_name;
-                if (imported_function) {
-                    library = function->library_name.empty() ? std::string{"external"} : function->library_name;
-                    api = function->display_name;
-                }
-                if (external != nullptr && !external->external_identity.empty()) {
-                    const auto split = external->external_identity.find('!');
-                    if (split != std::string::npos) {
-                        library = external->external_identity.substr(0U, split);
-                        api = external->external_identity.substr(split + 1U);
-                    }
-                }
-                if (api.empty())
-                    api = first.location_name.empty() ? first.target_entity : first.location_name;
-                if (pointer_size <= section_size - source_offset)
-                    plan.import_slots.push_back({source_offset, pointer_size, std::move(library), std::move(api)});
-            } else if (first.target && !first.external) {
-                const auto encoding = read_encoding(cursor, first.target->offset);
-                if (!encoding)
-                    return std::unexpected(encoding.error());
-                if (!encoding->has_value()) {
-                    cursor = group_end;
-                    continue;
-                }
-                if (function != nullptr && !function->external && !function->link_name.empty()) {
-                    plan.relocations.push_back({source_offset, encoding->value().width, encoding->value().encoding,
-                                                data_sections::assembler_link_name(function->link_name),
-                                                data_sections::SymbolKind::function, function->display_name, 0});
-                } else if (function != nullptr && !function->external) {
-                    plan.unresolved_fields.push_back(
-                        {source_offset, encoding->value().width,
-                         "Function pointer to " + function->display_name +
-                             "; source declaration is not materialized"});
-                } else {
-                    const auto owner_match = global_owner_resolver.resolve(*first.target);
-                    switch (owner_match.kind) {
-                        case DataGlobalOwnerMatchKind::exact:
-                            ++plan.exact_global_owner_matches;
-                            break;
-                        case DataGlobalOwnerMatchKind::interior:
-                            ++plan.interior_global_owner_matches;
-                            break;
-                        case DataGlobalOwnerMatchKind::outside_storage:
-                            ++plan.outside_global_owner_extents;
-                            break;
-                        case DataGlobalOwnerMatchKind::none:
-                            break;
-                    }
-                    if (owner_match.owner && owner_match.addend <=
-                                                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-                        plan.relocations.push_back(
-                            {source_offset, encoding->value().width, encoding->value().encoding,
-                             data_sections::assembler_link_name(owner_match.owner->link_name),
-                             data_sections::SymbolKind::global, owner_match.owner->display_name,
-                             static_cast<std::int64_t>(owner_match.addend)});
-                    }
-                }
-            }
-        }
-        cursor = group_end;
-    }
-    return plan;
-}
-
-/// One generated C++ global offered as an owner for copied or referenced addresses.
-struct GlobalOwnerCandidate final {
-    std::string entity_id;
-    core::Address address;
-};
-
-/// Reports the outcome of resolving a symbol owner against a captured PE section catalog.
-enum class GlobalOwnerMatchKind : std::uint8_t {
-    none,
-    exact,
-    interior,
-    ambiguous_alias,
-    cross_section
-};
-
-/// Result of resolving one address against runtime-captured global and memory-region candidates.
-struct GlobalOwnerMatch final {
-    std::optional<std::pair<std::string, std::uint64_t>> owner;
-    GlobalOwnerMatchKind kind{GlobalOwnerMatchKind::none};
-    bool crosses_split_regions{};
-};
-
-/// Resolves an address to an exact or interior global using captured address and PE-section catalogs.
-class GlobalOwnerResolver final {
-public:
-    explicit GlobalOwnerResolver(std::vector<GlobalOwnerCandidate> candidates) : candidates_(std::move(candidates)) {
-        std::ranges::sort(candidates_, [](const auto& left, const auto& right) {
-            if (left.address.space != right.address.space)
-                return left.address.space < right.address.space;
-            if (left.address.offset != right.address.offset)
-                return left.address.offset < right.address.offset;
-            return left.entity_id < right.entity_id;
-        });
-        candidates_.erase(std::unique(candidates_.begin(), candidates_.end(), [](const auto& left, const auto& right) {
-            return left.entity_id == right.entity_id;
-        }), candidates_.end());
-    }
-
-    [[nodiscard]] GlobalOwnerMatch resolve(
-        const core::Address& target,
-        const std::map<core::Address, core::MemoryRegion>& address_regions,
-        std::span<const core::MemoryRegion> section_regions) const {
-        const auto after = std::upper_bound(candidates_.begin(), candidates_.end(),
-            std::pair{target.space.name(), target.offset}, [](const auto& key, const auto& candidate) {
-                return key.first < candidate.address.space.name() ||
-                       (key.first == candidate.address.space.name() && key.second < candidate.address.offset);
-            });
-        if (after == candidates_.begin())
-            return {};
-        const auto nearest = std::prev(after);
-        if (nearest->address.space != target.space)
-            return {};
-        const auto target_region = address_regions.find(target);
-        const auto owner_region = address_regions.find(nearest->address);
-        if (target_region == address_regions.end() || owner_region == address_regions.end() ||
-            !data_sections::share_contiguous_pe_section(section_regions, nearest->address, target))
-            return {{}, GlobalOwnerMatchKind::cross_section, false};
-        const bool split_regions = target_region->second.id != owner_region->second.id;
-        if (target.offset == nearest->address.offset)
-            return {{std::pair{nearest->entity_id, std::uint64_t{0U}}}, GlobalOwnerMatchKind::exact, split_regions};
-        if (nearest != candidates_.begin()) {
-            const auto previous = std::prev(nearest);
-            if (previous->address.space == nearest->address.space &&
-                previous->address.offset == nearest->address.offset)
-                return {{}, GlobalOwnerMatchKind::ambiguous_alias, split_regions};
-        }
-        return {{std::pair{nearest->entity_id, target.offset - nearest->address.offset}},
-                GlobalOwnerMatchKind::interior, split_regions};
-    }
-
-private:
-    std::vector<GlobalOwnerCandidate> candidates_;
-};
 
 /// One captured instruction boundary. Assembly text is the source for MASM instruction emission; bytes validate
 /// the captured boundary and remain available for diagnostics, but are never emitted as instruction DB data.
@@ -398,21 +35,6 @@ struct Function final {
     bool public_definition{true};
 };
 
-/// How the linker must encode a proven embedded address in copied storage.
-enum class MemoryRelocationEncoding : std::uint8_t {
-    pointer,          ///< Full virtual address (`OFFSET`).
-    image_relative,   ///< RVA from the PE image base (`IMAGEREL`).
-    section_relative  ///< Offset from the beginning of the destination section (`SECTIONREL`).
-};
-
-/// One field in a private memory copy. An empty unresolved target reserves zero bytes instead of publishing a stale VA/RVA.
-struct MemoryRelocation final {
-    std::size_t offset{}; ///< Byte position in the copy, not an image offset.
-    std::size_t width{}; ///< Number of original bytes owned by this field, including an ambiguous overlapping span.
-    MemoryRelocationEncoding encoding{MemoryRelocationEncoding::pointer}; ///< Proven field representation.
-    ResolvedReference target; ///< Link identity or exact local address; unresolved fields are diagnosed.
-};
-
 /// One bounded private snapshot of image storage, including data read out of executable sections.
 struct ReadOnlyData final {
     core::Address source_address; ///< First byte in the imported image.
@@ -423,14 +45,6 @@ struct ReadOnlyData final {
     bool switch_table{}; ///< Proven DWORD dispatch table, rather than a byte-typed storage label.
     std::string global_alias_link_name; ///< Generated global identity when this range is only a private fallback.
     std::uint64_t global_alias_addend{}; ///< Offset from the generated global to this range's source address.
-};
-
-/// Service-selected relocation fields and the exact address identities required for later runtime resolution.
-struct MemoryCopyRelocationPlan final {
-    std::vector<MemoryRelocation> relocations;
-    std::vector<core::Address> target_addresses;
-    std::vector<std::string> target_entity_ids;
-    std::size_t overlapping_field_count{};
 };
 
 /// Exact numeric token that names a referenced memory base in decoded x86 operands.
@@ -557,12 +171,6 @@ struct MemoryOperand final {
     }
 }
 
-/// Reads a little-endian DWORD without depending on the host's alignment or byte order.
-[[nodiscard]] inline std::uint32_t read_little_endian_dword(std::span<const std::uint8_t> bytes) noexcept {
-    return static_cast<std::uint32_t>(bytes[0]) | (static_cast<std::uint32_t>(bytes[1]) << 8U) |
-           (static_cast<std::uint32_t>(bytes[2]) << 16U) | (static_cast<std::uint32_t>(bytes[3]) << 24U);
-}
-
 /// Describes the table base and preferred-image-base register proven by one x64 jump-table dispatch sequence.
 struct SwitchTableBase final {
     core::Address address;
@@ -600,7 +208,8 @@ struct SwitchTableBase final {
     if (!memory.starts_with(base_register + '+') && !memory.contains('+' + base_register + '+') &&
         !memory.ends_with('+' + base_register + ']'))
         return std::nullopt;
-    const auto rva = read_little_endian_dword(std::span<const std::uint8_t>{load.bytes}.last(4U));
+    const auto rva = read_little_endian_dword(
+        std::span<const std::uint8_t>{load.bytes}.last(4U));
     if (rva > std::numeric_limits<std::uint64_t>::max() - image_base)
         return std::nullopt;
     const core::Address address{load.address.space, image_base + rva};
@@ -929,118 +538,17 @@ public:
         return capture;
     }
 
-    /// Proves and coalesces relocations for one bounded private memory copy.
-    /// Runtime supplies captured bytes and indexed reference rows; this method owns field recognition,
-    /// clipping, conflicts, and overlap policy without reading project state.
+    /// Adapts the function companion's bounded inputs to the common reference-field planner.
     [[nodiscard]] core::Result<MemoryCopyRelocationPlan> plan_memory_copy_relocations(
         const ReadOnlyData& copy, core::Address capture_start, std::size_t halo_before,
         std::span<const std::uint8_t> captured_bytes, std::span<const core::Reference> references,
         std::span<const core::Address> switch_targets, std::uint64_t preferred_image_base,
         const InstructionLocationIndex& instruction_locations) const {
-        constexpr std::size_t maximum_reference_count{8192U};
-        constexpr std::size_t maximum_capture_bytes{capture_limits.read_only_data_bytes + 14U};
-        if (copy.bytes.empty() || copy.bytes.size() > capture_limits.read_only_data_bytes ||
-            references.size() > maximum_reference_count || captured_bytes.size() > maximum_capture_bytes ||
-            halo_before > 7U || copy.source_address.space != capture_start.space ||
-            capture_start.offset > copy.source_address.offset ||
-            copy.source_address.offset - capture_start.offset != halo_before ||
-            halo_before > captured_bytes.size() || copy.bytes.size() > captured_bytes.size() - halo_before ||
-            !std::ranges::equal(copy.bytes, captured_bytes.subspan(halo_before, copy.bytes.size())))
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::invalid_argument,
-                "MASM relocation planning requires a bounded, byte-matched memory copy and reference page"));
-        if ((!copy.switch_table && !switch_targets.empty()) ||
-            (copy.switch_table && switch_targets.size() > copy.bytes.size() / sizeof(std::uint32_t)))
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::invalid_argument,
-                "MASM switch-table targets do not fit their captured DWORD storage"));
-
-        std::map<std::size_t, MemoryRelocation> fields;
-        if (copy.switch_table)
-            for (std::size_t slot{}; slot < switch_targets.size(); ++slot) {
-                const auto& target = switch_targets[slot];
-                const auto kind = instruction_locations.contains(target) ? ReferenceKind::local_label
-                                                                           : ReferenceKind::external;
-                fields.emplace(slot * sizeof(std::uint32_t), MemoryRelocation{
-                    slot * sizeof(std::uint32_t), sizeof(std::uint32_t), MemoryRelocationEncoding::image_relative,
-                    {target, kind}});
-            }
-
-        MemoryCopyRelocationPlan plan;
-        for (const auto& edge : references) {
-            if (edge.source.space != capture_start.space || edge.source.offset < capture_start.offset ||
-                edge.source.offset - capture_start.offset >= captured_bytes.size())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::invalid_argument,
-                    "MASM relocation reference falls outside its captured byte window"));
-            if (!edge.target || edge.source_reference || edge.target->space != copy.source_address.space ||
-                edge.kind == core::ReferenceKind::fallthrough || edge.kind == core::ReferenceKind::scalar ||
-                edge.location_kind == core::ReferenceLocationKind::stack ||
-                edge.location_kind == core::ReferenceLocationKind::register_location)
-                continue;
-
-            const auto source_offset = static_cast<std::size_t>(edge.source.offset - capture_start.offset);
-            const auto field_bytes = captured_bytes.subspan(source_offset);
-            const auto encoding = data_sections::match_reference_field_encoding(
-                field_bytes, edge.target->offset, preferred_image_base, 8U);
-            auto width = encoding ? encoding->width : std::uint8_t{};
-            auto format = encoding && encoding->encoding == data_sections::RelocationEncoding::image_relative
-                              ? MemoryRelocationEncoding::image_relative
-                              : MemoryRelocationEncoding::pointer;
-            if (!encoding && edge.location_kind == core::ReferenceLocationKind::offset_memory && edge.offset &&
-                *edge.offset > 0 && field_bytes.size() >= sizeof(std::uint32_t) &&
-                read_little_endian_dword(field_bytes) == static_cast<std::uint64_t>(*edge.offset)) {
-                width = sizeof(std::uint32_t);
-                format = MemoryRelocationEncoding::section_relative;
-            }
-            if (width == 0U || source_offset + width <= halo_before)
-                continue;
-
-            const auto start = std::max(source_offset, halo_before) - halo_before;
-            const auto copy_end = halo_before + copy.bytes.size();
-            const auto end = std::min(source_offset + width, copy_end) - halo_before;
-            ResolvedReference target{*edge.target, ReferenceKind::external};
-            if (source_offset >= halo_before && end - start == width) {
-                target.link_name = edge.target_entity ? edge.target_entity->value() : std::string{};
-                plan.target_addresses.push_back(*edge.target);
-                if (edge.target_entity)
-                    plan.target_entity_ids.push_back(edge.target_entity->value());
-                // Runtime resolves this evidence against the destination section before emission.
-                if (format == MemoryRelocationEncoding::section_relative)
-                    target.addend = static_cast<std::uint64_t>(*edge.offset);
-            } else {
-                target.kind = ReferenceKind::local_data;
-            }
-            const auto [selected, inserted] = fields.try_emplace(start, MemoryRelocation{
-                start, end - start, format, std::move(target)});
-            if (!inserted && (selected->second.target.target != *edge.target ||
-                              selected->second.width != end - start || selected->second.encoding != format)) {
-                selected->second.width = std::max(selected->second.width, end - start);
-                selected->second.target = {*edge.target, ReferenceKind::local_data};
-            }
-        }
-
-        plan.relocations.reserve(fields.size());
-        for (auto& [offset, field] : fields) {
-            if (!plan.relocations.empty()) {
-                auto& previous = plan.relocations.back();
-                if (offset < previous.offset + previous.width) {
-                    previous.width = std::max(previous.offset + previous.width, offset + field.width) - previous.offset;
-                    previous.target.kind = ReferenceKind::local_data;
-                    previous.target.link_name.clear();
-                    ++plan.overlapping_field_count;
-                    continue;
-                }
-            }
-            plan.relocations.push_back(std::move(field));
-        }
-        std::ranges::sort(plan.target_addresses);
-        plan.target_addresses.erase(std::unique(plan.target_addresses.begin(), plan.target_addresses.end()),
-                                    plan.target_addresses.end());
-        std::ranges::sort(plan.target_entity_ids);
-        plan.target_entity_ids.erase(std::unique(plan.target_entity_ids.begin(), plan.target_entity_ids.end()),
-                                     plan.target_entity_ids.end());
-        return plan;
+        return recode::source_materialization::masm::plan_memory_copy_relocations(
+            copy.source_address, copy.bytes, copy.switch_table, switch_targets, capture_start, halo_before,
+            captured_bytes, references, preferred_image_base, 8U,
+            [&instruction_locations](const core::Address& target) { return instruction_locations.contains(target); },
+            capture_limits.read_only_data_bytes, capture_limits.references);
     }
 
     /// Attaches the exact persisted ABI linker identities to the bounded function set for one file generation.

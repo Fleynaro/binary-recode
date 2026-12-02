@@ -1127,7 +1127,11 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                     continue;
                 target.addend = 0U;
             }
-            if (const auto imported = unique_import_symbol_at(target.target)) {
+            if (const auto image_base = masm::resolve_preferred_image_base(target.target,
+                                                                            input.preferred_image_base)) {
+                target = *image_base;
+                continue;
+            } else if (const auto imported = unique_import_symbol_at(target.target)) {
                 entity = imported->id.value();
             } else if (instruction_locations.contains(target.target)) {
                 target.kind = masm::ReferenceKind::local_label;
@@ -1151,7 +1155,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                                                                 masm::ReferenceKind::global);
             } else if (region != target_memory_regions.end() &&
                        data_sections::can_emit_section_address_anchor(region->second)) {
-                target.link_name = data_sections::section_address_anchor(region->second.range.start);
+                target.link_name = data_sections::section_address_anchor(region->second.name,
+                                                                         region->second.file_backed);
                 target.kind = masm::ReferenceKind::section_offset;
                 target.addend = target.target.offset - region->second.range.start.offset;
             }
@@ -1182,6 +1187,9 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 ? local_read_only_labels.find(*reference.target)
                 : local_read_only_labels.end();
             const bool local_read_only_reference = local_read_only != local_read_only_labels.end();
+            const auto image_base_reference = reference.target
+                ? masm::resolve_preferred_image_base(*reference.target, input.preferred_image_base)
+                : std::nullopt;
             auto target_id = reference.target_entity ? reference.target_entity->value() : std::string{};
             if (reference.target && !local_branch && !masm::is_function_reference(reference.kind)) {
                 if (const auto owner = owned_global_ids_by_address.find(*reference.target);
@@ -1194,7 +1202,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                     target_id = symbols->second.front();
             }
             bool exact_function_owner{};
-            if (!local_branch && reference.target) {
+            if (!local_branch && !image_base_reference && reference.target) {
                 // Listing also uses data references for address-taken functions. An exact internal function
                 // entry supplies its own relocation, regardless of how the caller uses the resulting address.
                 if (const auto function = function_ids_by_reference_address.find(*reference.target);
@@ -1208,7 +1216,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 }
             }
             std::uint64_t reference_addend{};
-            if (!local_branch && !local_read_only_reference && !exact_function_owner && reference.target &&
+            if (!local_branch && !local_read_only_reference && !image_base_reference && !exact_function_owner && reference.target &&
                 !masm::is_function_reference(reference.kind) && !has_import_symbol_at(*reference.target)) {
                 if (const auto owner = find_global_owner(*reference.target)) {
                     target_id = owner->first;
@@ -1220,15 +1228,19 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             // the displacement in the actual bracket expression to agree with the projected address.
             const auto region = target_memory_regions.find(target_address);
             const bool use_section_offset = !local_branch && !local_read_only_reference && reference.target &&
+                !image_base_reference &&
                 !reference.external && reference.location_kind == core::ReferenceLocationKind::memory &&
                 !masm::is_function_reference(reference.kind) && !has_import_symbol_at(target_address) &&
                 target_link == link_names_by_entity.end() && region != target_memory_regions.end() &&
                 data_sections::can_emit_section_address_anchor(region->second);
             std::string effective_link_name;
-            if (target_link != link_names_by_entity.end()) {
+            if (image_base_reference) {
+                effective_link_name = image_base_reference->link_name;
+            } else if (target_link != link_names_by_entity.end()) {
                 effective_link_name = target_link->second;
             } else if (use_section_offset) {
-                effective_link_name = data_sections::section_address_anchor(region->second.range.start);
+                effective_link_name = data_sections::section_address_anchor(region->second.name,
+                                                                            region->second.file_backed);
                 reference_addend = target_address.offset - region->second.range.start.offset;
                 ++mapped_section_reference_count;
             }
@@ -1238,6 +1250,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 converted.kind = masm::ReferenceKind::local_label;
             else if (local_read_only_reference)
                 converted.kind = masm::ReferenceKind::local_data;
+            else if (image_base_reference)
+                converted.kind = image_base_reference->kind;
             else if (use_section_offset)
                 converted.kind = masm::ReferenceKind::section_offset;
             else if (effective_link_name.starts_with("__imp_"))
@@ -1246,7 +1260,9 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 converted.kind = masm::ReferenceKind::function;
             else
                 converted.kind = masm::ReferenceKind::global;
-            if (const auto readable = readable_reference_names_by_id.find(target_id);
+            if (image_base_reference)
+                converted.display_name = image_base_reference->display_name;
+            else if (const auto readable = readable_reference_names_by_id.find(target_id);
                 readable != readable_reference_names_by_id.end())
                 converted.display_name = readable->second;
             else if (!reference.location_name.empty() && reference.location_name.find('?') == std::string::npos &&

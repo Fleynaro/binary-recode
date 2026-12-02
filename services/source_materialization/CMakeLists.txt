@@ -26,6 +26,7 @@ target_sources(recode_source_materialization PUBLIC
         src/cpp/source_materialization.cppm
         src/masm/masm_materialization.cppm
         src/masm/data_section_materialization.cppm
+        src/masm/reference_resolver.cppm
         src/masm/msvc_name_mangler.cppm
 )
 add_library(ReCode::SourceMaterialization ALIAS recode_source_materialization)

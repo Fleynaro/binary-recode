@@ -1,0 +1,610 @@
+﻿// Module purpose: Provides bounded, shared address-to-owner lookup for MASM instruction and data references.
+export module recode.source_materialization.masm.reference_resolver;
+
+import std;
+import recode.core.address;
+import recode.core.diagnostics;
+import recode.core.memory_region;
+import recode.core.reference;
+import recode.source_materialization.masm.data_sections;
+
+export namespace recode::source_materialization::masm::references {
+
+/// Candidate selected by the shared sorted address lookup, before a consumer applies its extent/section policy.
+struct NearestAddress final {
+    std::size_t candidate_index{};
+    std::uint64_t addend{};
+};
+
+/// Resolves an exact or preceding address candidate in a sorted, bounded input span.
+/// The caller must sort candidates once and retain the same order as its parallel candidate records.
+[[nodiscard]] inline std::optional<NearestAddress> resolve_nearest_address(
+    std::span<const core::Address> sorted_candidates, const core::Address& target) {
+    const auto after = std::upper_bound(sorted_candidates.begin(), sorted_candidates.end(),
+        std::pair{target.space.name(), target.offset}, [](const auto& key, const auto& candidate) {
+            return key.first < candidate.space.name() ||
+                   (key.first == candidate.space.name() && key.second < candidate.offset);
+        });
+    if (after == sorted_candidates.begin())
+        return std::nullopt;
+    const auto nearest = std::prev(after);
+    if (nearest->space != target.space)
+        return std::nullopt;
+    return NearestAddress{static_cast<std::size_t>(std::distance(sorted_candidates.begin(), nearest)),
+                          target.offset - nearest->offset};
+}
+
+/// Resolves a direct numeric address in a bracketed x64 memory operand using a bounded mapped region.
+/// Only one literal is accepted, so indexed or arithmetic expressions cannot be mistaken for a proven address.
+[[nodiscard]] inline std::optional<core::Address> resolve_static_memory_operand_target(
+    std::string_view assembly, core::AddressSpaceId address_space, const core::MemoryRegion& region,
+    std::uint64_t preferred_image_base) {
+    const auto open = assembly.find('[');
+    if (open == std::string_view::npos)
+        return std::nullopt;
+    const auto close = assembly.find(']', open + 1U);
+    if (close == std::string_view::npos || assembly.find('[', open + 1U) < close)
+        return std::nullopt;
+    auto literal = assembly.substr(open + 1U, close - open - 1U);
+    while (!literal.empty() && std::isspace(static_cast<unsigned char>(literal.front())) != 0)
+        literal.remove_prefix(1U);
+    while (!literal.empty() && std::isspace(static_cast<unsigned char>(literal.back())) != 0)
+        literal.remove_suffix(1U);
+    int radix{10};
+    if (literal.starts_with("0x") || literal.starts_with("0X")) {
+        literal.remove_prefix(2U);
+        radix = 16;
+    } else if (literal.ends_with('h') || literal.ends_with('H')) {
+        literal.remove_suffix(1U);
+        radix = 16;
+    }
+    if (literal.empty())
+        return std::nullopt;
+    std::uint64_t value{};
+    const auto [end, error] = std::from_chars(literal.data(), literal.data() + literal.size(), value, radix);
+    if (error != std::errc{} || end != literal.data() + literal.size())
+        return std::nullopt;
+    if (region.range.contains(core::Address{address_space, value}))
+        return core::Address{address_space, value};
+    if (preferred_image_base != 0U && value <= std::numeric_limits<std::uint64_t>::max() - preferred_image_base) {
+        const auto va = preferred_image_base + value;
+        if (region.range.contains(core::Address{address_space, va}))
+            return core::Address{address_space, va};
+    }
+    return std::nullopt;
+}
+
+} // namespace recode::source_materialization::masm::references
+
+export namespace recode::source_materialization::masm {
+namespace section_materializer = recode::source_materialization::masm::data_sections;
+
+/// Defines how a captured target can appear in an assembler operand and external declaration.
+enum class ReferenceKind : std::uint8_t {
+    function,       ///< A code symbol with a real function or local implementation owner.
+    global,         ///< A named data object with a known storage owner.
+    import_pointer, ///< An IAT slot defined by the matching DLL import library.
+    external,      ///< A generic link-time dependency with no more specific operand type.
+    local_label,   ///< An instruction label in the current assembly object.
+    local_data,    ///< A private copied data blob or a local table owned by this object.
+    section_offset ///< An exact mapped address without an owning data symbol; usable only in brackets.
+};
+
+/// One already-resolved project reference used for MASM declarations and readable address annotations.
+struct ResolvedReference final {
+    core::Address target;
+    ReferenceKind kind{ReferenceKind::external};
+    std::string display_name;
+    /// Exact COFF identity or local label. Empty references remain visible as diagnostics.
+    std::string link_name;
+    /// Byte offset from the proven global or mapped-section start.
+    std::uint64_t addend{};
+};
+
+/// Resolves the preferred image base to the linker's image-base symbol instead of a mapped PE section anchor.
+[[nodiscard]] inline std::optional<ResolvedReference>
+resolve_preferred_image_base(const core::Address& target, std::uint64_t preferred_image_base) {
+    if (preferred_image_base == 0U || target.offset != preferred_image_base)
+        return std::nullopt;
+    return ResolvedReference{target, ReferenceKind::global, "__ImageBase", "__ImageBase", 0U};
+}
+
+/// How the linker encodes an address field in copied storage.
+enum class MemoryRelocationEncoding : std::uint8_t { pointer, image_relative, section_relative };
+
+/// One storage field whose bytes and reference facts were proven by the shared resolver.
+struct MemoryRelocation final {
+    std::size_t offset{};
+    std::size_t width{};
+    MemoryRelocationEncoding encoding{MemoryRelocationEncoding::pointer};
+    ResolvedReference target;
+};
+
+/// Resolved fields and bounded target identities from one private-memory copy.
+struct MemoryCopyRelocationPlan final {
+    std::vector<MemoryRelocation> relocations;
+    std::vector<core::Address> target_addresses;
+    std::vector<std::string> target_entity_ids;
+    std::size_t overlapping_field_count{};
+};
+
+namespace reference_resolution = recode::source_materialization::masm::references;
+
+[[nodiscard]] inline std::uint32_t read_little_endian_dword(std::span<const std::uint8_t> bytes) noexcept {
+    if (bytes.size() < sizeof(std::uint32_t))
+        return 0U;
+    return static_cast<std::uint32_t>(bytes[0U]) | (static_cast<std::uint32_t>(bytes[1U]) << 8U) |
+           (static_cast<std::uint32_t>(bytes[2U]) << 16U) | (static_cast<std::uint32_t>(bytes[3U]) << 24U);
+}
+
+/// One generated C++ global offered as an owner for copied or referenced addresses.
+struct GlobalOwnerCandidate final {
+    std::string entity_id;
+    core::Address address;
+    std::uint64_t storage_size{};
+};
+
+/// Reports the outcome of resolving a symbol owner against a captured PE section catalog.
+enum class GlobalOwnerMatchKind : std::uint8_t {
+    none,
+    exact,
+    interior,
+    outside_storage,
+    ambiguous_alias,
+    cross_section
+};
+
+/// Result of resolving one address against runtime-captured global and memory-region candidates.
+struct GlobalOwnerMatch final {
+    std::optional<std::pair<std::string, std::uint64_t>> owner;
+    GlobalOwnerMatchKind kind{GlobalOwnerMatchKind::none};
+    bool crosses_split_regions{};
+};
+
+/// Resolves an address to an exact or interior global using captured address and PE-section catalogs.
+class GlobalOwnerResolver final {
+public:
+    explicit GlobalOwnerResolver(std::vector<GlobalOwnerCandidate> candidates) : candidates_(std::move(candidates)) {
+        std::ranges::sort(candidates_, [](const auto& left, const auto& right) {
+            if (left.address.space != right.address.space)
+                return left.address.space < right.address.space;
+            if (left.address.offset != right.address.offset)
+                return left.address.offset < right.address.offset;
+            return left.entity_id < right.entity_id;
+        });
+        candidates_.erase(std::unique(candidates_.begin(), candidates_.end(), [](const auto& left, const auto& right) {
+            return left.entity_id == right.entity_id;
+        }), candidates_.end());
+        candidate_addresses_.reserve(candidates_.size());
+        for (const auto& candidate : candidates_)
+            candidate_addresses_.push_back(candidate.address);
+    }
+
+    [[nodiscard]] GlobalOwnerMatch resolve(
+        const core::Address& target,
+        const std::map<core::Address, core::MemoryRegion>& address_regions,
+        std::span<const core::MemoryRegion> section_regions) const {
+        const auto nearest_match = reference_resolution::resolve_nearest_address(candidate_addresses_, target);
+        if (!nearest_match)
+            return {};
+        const auto nearest = candidates_.begin() + static_cast<std::ptrdiff_t>(nearest_match->candidate_index);
+        const auto target_region = address_regions.find(target);
+        const auto owner_region = address_regions.find(nearest->address);
+        if (target_region == address_regions.end() || owner_region == address_regions.end() ||
+            !section_materializer::share_contiguous_pe_section(section_regions, nearest->address, target))
+            return {{}, GlobalOwnerMatchKind::cross_section, false};
+        const bool split_regions = target_region->second.id != owner_region->second.id;
+        if (nearest_match->addend == 0U)
+            return {{std::pair{nearest->entity_id, std::uint64_t{0U}}}, GlobalOwnerMatchKind::exact, split_regions};
+        if (nearest != candidates_.begin()) {
+            const auto previous = std::prev(nearest);
+            if (previous->address.space == nearest->address.space &&
+                previous->address.offset == nearest->address.offset)
+                return {{}, GlobalOwnerMatchKind::ambiguous_alias, split_regions};
+        }
+        return {{std::pair{nearest->entity_id, nearest_match->addend}},
+                GlobalOwnerMatchKind::interior, split_regions};
+    }
+
+    /// Resolves an exact or interior global target using the same address ordering as function memory ownership.
+    /// Data-section callers require an explicit containing extent; aliases at one start are tried deterministically.
+    [[nodiscard]] GlobalOwnerMatch resolve(const core::Address& target) const {
+        const auto nearest_match = reference_resolution::resolve_nearest_address(candidate_addresses_, target);
+        if (!nearest_match)
+            return {};
+        auto candidate = candidates_.begin() + static_cast<std::ptrdiff_t>(nearest_match->candidate_index);
+        if (nearest_match->addend == 0U)
+            return {{std::pair{candidate->entity_id, 0U}}, GlobalOwnerMatchKind::exact, false};
+        const auto nearest = candidate;
+        for (;;) {
+            if (candidate->storage_size != 0U && nearest_match->addend < candidate->storage_size)
+                return {{std::pair{candidate->entity_id, nearest_match->addend}},
+                        GlobalOwnerMatchKind::interior, false};
+            if (candidate == candidates_.begin())
+                break;
+            const auto previous = std::prev(candidate);
+            if (previous->address.space != nearest->address.space ||
+                previous->address.offset != nearest->address.offset)
+                break;
+            candidate = previous;
+        }
+        return {{}, GlobalOwnerMatchKind::outside_storage, false};
+    }
+
+private:
+    std::vector<GlobalOwnerCandidate> candidates_;
+    std::vector<core::Address> candidate_addresses_;
+};
+
+/// Bounded global linker facts captured for a section relocation; resolution is delegated to GlobalOwnerResolver.
+struct DataGlobalOwnerCandidate final {
+    std::string entity_id;
+    std::string link_name;
+    std::string display_name;
+    core::Address address;
+    std::uint32_t storage_size{};
+};
+
+/// One indexed reference captured from a data section before its storage encoding is proven.
+struct DataSectionReferenceCandidate final {
+    std::uint64_t source_offset{};
+    std::optional<core::Address> target;
+    std::string target_entity;
+    std::string location_name;
+    bool external{};
+};
+
+/// Function facts needed to select a generated relocation target without querying project state.
+struct DataSectionFunctionTarget final {
+    core::Address entry;
+    bool external{};
+    std::string library_name;
+    std::string link_name;
+    std::string display_name;
+    std::uint64_t addend{}; ///< Offset from the materialized function entry for a proven interior code target.
+    std::optional<std::uint64_t> fallback_return_target_offset; ///< Tiny verified body owned by this section object.
+};
+
+/// Indexed symbol facts used to construct an import slot for a data-section reference.
+struct DataSectionExternalTarget final {
+    std::string entity_id;
+    bool external{};
+    std::string library_name;
+    std::string api_name;
+    std::string external_identity;
+};
+
+/// Service-selected relocation overlays and owner-resolution diagnostics for one captured section.
+struct DataSectionReferencePlan final {
+    std::vector<section_materializer::Relocation> relocations;
+    std::vector<section_materializer::ImportSlot> import_slots;
+    std::vector<section_materializer::UnresolvedReferenceField> unresolved_fields;
+    std::vector<section_materializer::CodeReferenceFallback> code_fallbacks;
+    std::size_t exact_global_owner_matches{};
+    std::size_t interior_global_owner_matches{};
+    std::size_t outside_global_owner_extents{};
+};
+
+/// Resolves captured data-section references into relocations, import slots, or explicit unresolved fields.
+/// Runtime supplies only bounded indexed facts and a byte reader; this policy owns conflict handling, storage
+/// encoding proof, linker-target precedence, and generated-global extent checks.
+[[nodiscard]] inline core::Result<DataSectionReferencePlan> plan_data_section_reference_overlays(
+    std::span<const DataSectionReferenceCandidate> references,
+    std::span<const DataSectionFunctionTarget> functions,
+    std::span<const DataSectionExternalTarget> external_targets,
+    std::vector<DataGlobalOwnerCandidate> global_owners,
+    const std::map<core::Address, core::MemoryRegion>& target_memory_regions, std::size_t section_size,
+    std::uint8_t pointer_size, std::uint64_t preferred_image_base,
+    const section_materializer::ByteReader& read_bytes) {
+    if (section_size == 0U || read_bytes == nullptr || (pointer_size != 4U && pointer_size != 8U))
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "MASM data-section reference planning requires a bounded section reader"));
+    if (!std::ranges::is_sorted(references, {}, &DataSectionReferenceCandidate::source_offset) ||
+        !std::ranges::is_sorted(functions, {}, &DataSectionFunctionTarget::entry) ||
+        !std::ranges::is_sorted(external_targets, {}, &DataSectionExternalTarget::entity_id))
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "MASM data-section facts must be ordered before planning"));
+
+    std::vector<GlobalOwnerCandidate> owner_candidates;
+    owner_candidates.reserve(global_owners.size());
+    for (const auto& owner : global_owners)
+        owner_candidates.push_back({owner.entity_id, owner.address, owner.storage_size});
+    GlobalOwnerResolver global_owner_resolver{std::move(owner_candidates)};
+    DataSectionReferencePlan plan;
+    constexpr std::size_t byte_window_limit{64U * 1024U};
+    std::vector<std::uint8_t> byte_window;
+    std::uint64_t byte_window_start{std::numeric_limits<std::uint64_t>::max()};
+    const auto find_function = [functions](const core::Address& address) -> const DataSectionFunctionTarget* {
+        const auto found = std::ranges::lower_bound(functions, address, {}, &DataSectionFunctionTarget::entry);
+        return found != functions.end() && found->entry == address ? std::addressof(*found) : nullptr;
+    };
+    const auto find_external = [external_targets](std::string_view id) -> const DataSectionExternalTarget* {
+        const auto found = std::ranges::lower_bound(external_targets, std::string{id}, {},
+                                                    &DataSectionExternalTarget::entity_id);
+        return found != external_targets.end() && found->entity_id == id ? std::addressof(*found) : nullptr;
+    };
+    const auto read_encoding = [&](std::size_t candidate_index, std::uint64_t target_address)
+        -> core::Result<std::optional<section_materializer::ReferenceFieldEncoding>> {
+        const auto source_offset = references[candidate_index].source_offset;
+        if (source_offset > section_size || section_size - static_cast<std::size_t>(source_offset) < 4U)
+            return std::optional<section_materializer::ReferenceFieldEncoding>{};
+        const auto cached = byte_window_start != std::numeric_limits<std::uint64_t>::max() &&
+                            source_offset >= byte_window_start &&
+                            source_offset - byte_window_start <= byte_window.size() &&
+                            std::min<std::size_t>(8U, section_size - static_cast<std::size_t>(source_offset)) <=
+                                byte_window.size() - static_cast<std::size_t>(source_offset - byte_window_start);
+        if (!cached) {
+            const auto maximum_end = std::min<std::uint64_t>(section_size, source_offset + byte_window_limit);
+            auto read_end = std::min<std::uint64_t>(section_size, source_offset + 8U);
+            for (auto index = candidate_index; index < references.size(); ++index) {
+                const auto next_offset = references[index].source_offset;
+                if (next_offset < source_offset || next_offset > maximum_end ||
+                    next_offset - source_offset > byte_window_limit - 8U)
+                    break;
+                if (next_offset <= section_size && section_size - static_cast<std::size_t>(next_offset) >= 4U)
+                    read_end = std::max(read_end, std::min<std::uint64_t>(section_size, next_offset + 8U));
+            }
+            byte_window_start = source_offset;
+            byte_window.resize(static_cast<std::size_t>(read_end - source_offset));
+            const auto read_result = read_bytes(byte_window_start, byte_window);
+            if (!read_result)
+                return std::unexpected(read_result.error());
+        }
+        const auto byte_offset = static_cast<std::size_t>(source_offset - byte_window_start);
+        const auto encoding = section_materializer::match_reference_field_encoding(
+            std::span<const std::uint8_t>{byte_window}.subspan(byte_offset), target_address,
+            preferred_image_base, pointer_size);
+        return encoding;
+    };
+
+    std::size_t cursor{};
+    while (cursor < references.size()) {
+        const auto source_offset = references[cursor].source_offset;
+        auto group_end = cursor + 1U;
+        while (group_end < references.size() && references[group_end].source_offset == source_offset)
+            ++group_end;
+        const auto& first = references[cursor];
+        const bool ambiguous = std::ranges::any_of(references.subspan(cursor + 1U, group_end - cursor - 1U),
+            [&first](const auto& current) {
+                return current.target != first.target || current.target_entity != first.target_entity ||
+                       current.external != first.external;
+            });
+        if (!ambiguous && source_offset <= section_size && 4U <= section_size - source_offset) {
+            const auto* external = find_external(first.target_entity);
+            const auto* function = first.target ? find_function(*first.target) : nullptr;
+            const bool imported_function = function != nullptr && function->external;
+            if (first.external || imported_function || (external != nullptr && external->external)) {
+                std::string library = external == nullptr ? std::string{"external"} : external->library_name;
+                std::string api = external == nullptr ? first.location_name : external->api_name;
+                if (imported_function) {
+                    library = function->library_name.empty() ? std::string{"external"} : function->library_name;
+                    api = function->display_name;
+                }
+                if (external != nullptr && !external->external_identity.empty()) {
+                    const auto split = external->external_identity.find('!');
+                    if (split != std::string::npos) {
+                        library = external->external_identity.substr(0U, split);
+                        api = external->external_identity.substr(split + 1U);
+                    }
+                }
+                if (api.empty())
+                    api = first.location_name.empty() ? first.target_entity : first.location_name;
+                if (pointer_size <= section_size - source_offset)
+                    plan.import_slots.push_back({source_offset, pointer_size, std::move(library), std::move(api)});
+            } else if (first.target && !first.external) {
+                const auto encoding = read_encoding(cursor, first.target->offset);
+                if (!encoding)
+                    return std::unexpected(encoding.error());
+                if (!encoding->has_value()) {
+                    cursor = group_end;
+                    continue;
+                }
+                const auto image_base = resolve_preferred_image_base(*first.target, preferred_image_base);
+                if (image_base) {
+                    plan.relocations.push_back({source_offset, encoding->value().width, encoding->value().encoding,
+                                                image_base->link_name, section_materializer::SymbolKind::global,
+                                                image_base->display_name, 0});
+                } else if (function != nullptr && !function->external && !function->link_name.empty()) {
+                    if (function->addend <=
+                        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                        plan.relocations.push_back({source_offset, encoding->value().width,
+                                                    encoding->value().encoding,
+                                                    section_materializer::assembler_link_name(function->link_name),
+                                                    section_materializer::SymbolKind::function,
+                                                    function->display_name,
+                                                    static_cast<std::int64_t>(function->addend)});
+                    else
+                        plan.unresolved_fields.push_back({source_offset, encoding->value().width,
+                            "Function interior target offset exceeds the supported relocation range"});
+                    if (function->fallback_return_target_offset)
+                        plan.code_fallbacks.push_back({function->link_name,
+                                                       *function->fallback_return_target_offset});
+                } else if (function != nullptr && !function->external) {
+                    plan.unresolved_fields.push_back(
+                        {source_offset, encoding->value().width,
+                         "Function pointer to " + function->display_name +
+                             "; source declaration is not materialized"});
+                } else {
+                    const auto owner_match = global_owner_resolver.resolve(*first.target);
+                    switch (owner_match.kind) {
+                        case GlobalOwnerMatchKind::exact:
+                            ++plan.exact_global_owner_matches;
+                            break;
+                        case GlobalOwnerMatchKind::interior:
+                            ++plan.interior_global_owner_matches;
+                            break;
+                        case GlobalOwnerMatchKind::outside_storage:
+                            ++plan.outside_global_owner_extents;
+                            break;
+                        case GlobalOwnerMatchKind::none:
+                        case GlobalOwnerMatchKind::ambiguous_alias:
+                        case GlobalOwnerMatchKind::cross_section:
+                            break;
+                    }
+                    if (owner_match.owner && owner_match.owner->second <=
+                                                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                        const auto owner = std::ranges::find(global_owners, owner_match.owner->first,
+                                                             &DataGlobalOwnerCandidate::entity_id);
+                        if (owner == global_owners.end()) {
+                            cursor = group_end;
+                            continue;
+                        }
+                        plan.relocations.push_back(
+                            {source_offset, encoding->value().width, encoding->value().encoding,
+                             section_materializer::assembler_link_name(owner->link_name),
+                             section_materializer::SymbolKind::global, owner->display_name,
+                             static_cast<std::int64_t>(owner_match.owner->second)});
+                    } else {
+                        const auto target_region = target_memory_regions.find(*first.target);
+                        if (target_region != target_memory_regions.end() &&
+                            section_materializer::can_emit_section_address_anchor(target_region->second)) {
+                            const auto addend = first.target->offset - target_region->second.range.start.offset;
+                            if (addend <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                                const auto display_name = std::format("{}:0x{:X}", first.target->space.name(),
+                                                                      first.target->offset);
+                                plan.relocations.push_back(
+                                    {source_offset, encoding->value().width, encoding->value().encoding,
+                                     section_materializer::section_address_anchor(
+                                         target_region->second.name, target_region->second.file_backed),
+                                     section_materializer::SymbolKind::global, display_name,
+                                     static_cast<std::int64_t>(addend)});
+                                cursor = group_end;
+                                continue;
+                            }
+                        }
+                        const auto target_address = std::format("{}:0x{:X}", first.target->space.name(),
+                                                                first.target->offset);
+                        plan.unresolved_fields.push_back({
+                            source_offset, encoding->value().width,
+                            "Reference: " + target_address + "; no materialized linker owner is available"});
+                    }
+                }
+            }
+        }
+        cursor = group_end;
+    }
+    std::ranges::sort(plan.code_fallbacks, {}, &section_materializer::CodeReferenceFallback::link_name);
+    plan.code_fallbacks.erase(std::unique(plan.code_fallbacks.begin(), plan.code_fallbacks.end(),
+        [](const auto& left, const auto& right) { return left.link_name == right.link_name; }),
+        plan.code_fallbacks.end());
+    return plan;
+}
+
+/// Proves and coalesces relocations for one bounded private memory copy. Both function companions and PE-section
+/// generation use the same byte/reference-field recognition, clipping, conflict, and overlap rules.
+[[nodiscard]] inline core::Result<MemoryCopyRelocationPlan> plan_memory_copy_relocations(
+    core::Address copy_address, std::span<const std::uint8_t> copy_bytes, bool switch_table,
+    std::span<const core::Address> switch_targets, core::Address capture_start, std::size_t halo_before,
+    std::span<const std::uint8_t> captured_bytes, std::span<const core::Reference> references,
+    std::uint64_t preferred_image_base, std::uint8_t pointer_size,
+    const std::function<bool(const core::Address&)>& is_local_instruction, std::size_t maximum_copy_bytes,
+    std::size_t maximum_reference_count) {
+    constexpr std::size_t maximum_capture_halo{14U};
+    if (copy_bytes.empty() || copy_bytes.size() > maximum_copy_bytes || references.size() > maximum_reference_count ||
+        captured_bytes.size() > maximum_copy_bytes + maximum_capture_halo || halo_before > 7U ||
+        copy_address.space != capture_start.space || capture_start.offset > copy_address.offset ||
+        copy_address.offset - capture_start.offset != halo_before || halo_before > captured_bytes.size() ||
+        copy_bytes.size() > captured_bytes.size() - halo_before ||
+        !std::ranges::equal(copy_bytes, captured_bytes.subspan(halo_before, copy_bytes.size())) ||
+        (pointer_size != 4U && pointer_size != 8U) || is_local_instruction == nullptr)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument,
+            "MASM relocation planning requires a bounded, byte-matched memory copy and reference page"));
+    if ((!switch_table && !switch_targets.empty()) ||
+        (switch_table && switch_targets.size() > copy_bytes.size() / sizeof(std::uint32_t)))
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument,
+            "MASM switch-table targets do not fit their captured DWORD storage"));
+
+    std::map<std::size_t, MemoryRelocation> fields;
+    if (switch_table) {
+        for (std::size_t slot{}; slot < switch_targets.size(); ++slot) {
+            const auto& target = switch_targets[slot];
+            const auto kind = is_local_instruction(target) ? ReferenceKind::local_label : ReferenceKind::external;
+            fields.emplace(slot * sizeof(std::uint32_t), MemoryRelocation{
+                slot * sizeof(std::uint32_t), sizeof(std::uint32_t), MemoryRelocationEncoding::image_relative,
+                {target, kind}});
+        }
+    }
+
+    MemoryCopyRelocationPlan plan;
+    for (const auto& edge : references) {
+        if (edge.source.space != capture_start.space || edge.source.offset < capture_start.offset ||
+            edge.source.offset - capture_start.offset >= captured_bytes.size())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "MASM relocation reference falls outside its captured byte window"));
+        if (!edge.target || edge.source_reference || edge.target->space != copy_address.space ||
+            edge.kind == core::ReferenceKind::fallthrough || edge.kind == core::ReferenceKind::scalar ||
+            edge.location_kind == core::ReferenceLocationKind::stack ||
+            edge.location_kind == core::ReferenceLocationKind::register_location)
+            continue;
+
+        const auto source_offset = static_cast<std::size_t>(edge.source.offset - capture_start.offset);
+        const auto field_bytes = captured_bytes.subspan(source_offset);
+        const auto encoding = section_materializer::match_reference_field_encoding(
+            field_bytes, edge.target->offset, preferred_image_base, pointer_size);
+        auto width = encoding ? encoding->width : std::uint8_t{};
+        auto format = encoding && encoding->encoding == section_materializer::RelocationEncoding::image_relative
+                          ? MemoryRelocationEncoding::image_relative
+                          : MemoryRelocationEncoding::pointer;
+        if (!encoding && edge.location_kind == core::ReferenceLocationKind::offset_memory && edge.offset &&
+            *edge.offset > 0 && field_bytes.size() >= sizeof(std::uint32_t) &&
+            read_little_endian_dword(field_bytes) == static_cast<std::uint64_t>(*edge.offset)) {
+            width = sizeof(std::uint32_t);
+            format = MemoryRelocationEncoding::section_relative;
+        }
+        if (width == 0U || source_offset + width <= halo_before)
+            continue;
+
+        const auto start = std::max(source_offset, halo_before) - halo_before;
+        const auto copy_end = halo_before + copy_bytes.size();
+        const auto end = std::min(source_offset + width, copy_end) - halo_before;
+        ResolvedReference target{*edge.target, ReferenceKind::external};
+        if (source_offset >= halo_before && end - start == width) {
+            target.link_name = edge.target_entity ? edge.target_entity->value() : std::string{};
+            plan.target_addresses.push_back(*edge.target);
+            if (edge.target_entity)
+                plan.target_entity_ids.push_back(edge.target_entity->value());
+            if (format == MemoryRelocationEncoding::section_relative)
+                target.addend = static_cast<std::uint64_t>(*edge.offset);
+        } else {
+            target.kind = ReferenceKind::local_data;
+        }
+        const auto [selected, inserted] = fields.try_emplace(start, MemoryRelocation{
+            start, end - start, format, std::move(target)});
+        if (!inserted && (selected->second.target.target != *edge.target ||
+                          selected->second.width != end - start || selected->second.encoding != format)) {
+            selected->second.width = std::max(selected->second.width, end - start);
+            selected->second.target = {*edge.target, ReferenceKind::local_data};
+        }
+    }
+
+    plan.relocations.reserve(fields.size());
+    for (auto& [offset, field] : fields) {
+        if (!plan.relocations.empty()) {
+            auto& previous = plan.relocations.back();
+            if (offset < previous.offset + previous.width) {
+                previous.width = std::max(previous.offset + previous.width, offset + field.width) - previous.offset;
+                previous.target.kind = ReferenceKind::local_data;
+                previous.target.link_name.clear();
+                ++plan.overlapping_field_count;
+                continue;
+            }
+        }
+        plan.relocations.push_back(std::move(field));
+    }
+    std::ranges::sort(plan.target_addresses);
+    plan.target_addresses.erase(std::unique(plan.target_addresses.begin(), plan.target_addresses.end()),
+                                plan.target_addresses.end());
+    std::ranges::sort(plan.target_entity_ids);
+    plan.target_entity_ids.erase(std::unique(plan.target_entity_ids.begin(), plan.target_entity_ids.end()),
+                                 plan.target_entity_ids.end());
+    return plan;
+}
+
+
+} // namespace recode::source_materialization::masm
+
+
+
