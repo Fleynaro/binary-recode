@@ -124,15 +124,15 @@ TEST(RuntimeTaskQueue, EmptyClaimDoesNotAcquireWriterLock) {
     EXPECT_FALSE(empty->has_value());
 }
 
-/// Verifies serial source-file workers reserve ten work units, then claim the bounded tail separately.
-TEST(RuntimeTaskQueue, RegenerationClaimReservesUpToTenTasksPerWorker) {
-    ScopedTaskQueueDirectory directory{"ten-regeneration-claim"};
+/// Verifies serial source-file workers reserve four work units, then claim the bounded tail separately.
+TEST(RuntimeTaskQueue, RegenerationClaimReservesUpToFourTasksPerWorker) {
+    ScopedTaskQueueDirectory directory{"four-regeneration-claim"};
     auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
     ASSERT_TRUE(store) << (store ? "" : store.error().message);
     ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
-    ASSERT_TRUE((*store)->register_session("session-ten-regeneration-claim"));
+    ASSERT_TRUE((*store)->register_session("session-four-regeneration-claim"));
     EXPECT_EQ(task_queue::task_work_unit_budget("decompile_function"), 100U);
-    EXPECT_EQ(task_queue::task_work_unit_budget("regenerate_source_file"), 10U);
+    EXPECT_EQ(task_queue::task_work_unit_budget("regenerate_source_file"), 4U);
 
     std::vector<task_queue::TaskRequest> requests;
     requests.reserve(17U);
@@ -153,15 +153,15 @@ TEST(RuntimeTaskQueue, RegenerationClaimReservesUpToTenTasksPerWorker) {
     ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
     ASSERT_EQ(inserted->size(), requests.size());
 
-    const auto first = (*store)->claim_next_batch("decompilation", "session-ten-regeneration-claim",
-                                                  "owner-ten-regeneration-claim", 0U,
+    const auto first = (*store)->claim_next_batch("decompilation", "session-four-regeneration-claim",
+                                                  "owner-four-regeneration-claim", 0U,
                                                   std::chrono::seconds{30});
     ASSERT_TRUE(first) << (first ? "" : first.error().message);
     ASSERT_TRUE(first->has_value());
-    EXPECT_EQ(first->value().tasks.size(), 10U);
+    EXPECT_EQ(first->value().tasks.size(), 4U);
     EXPECT_EQ(first->value().candidate_count, 17U);
-    EXPECT_EQ(first->value().work_unit_budget, 10U);
-    EXPECT_EQ(first->value().work_units, 10U);
+    EXPECT_EQ(first->value().work_unit_budget, 4U);
+    EXPECT_EQ(first->value().work_units, 4U);
     EXPECT_GE(first->value().claim_elapsed_us, 0);
     EXPECT_GE(first->value().mutex_wait_us, 0);
     EXPECT_GE(first->value().readiness_query_us, 0);
@@ -171,35 +171,35 @@ TEST(RuntimeTaskQueue, RegenerationClaimReservesUpToTenTasksPerWorker) {
     std::vector<task_queue::TaskCompletion> completions;
     completions.reserve(first->value().tasks.size());
     const auto started = (*store)->start_claimed_batch_tasks(
-        first->value().batch_id, first->value().tasks, "owner-ten-regeneration-claim");
+        first->value().batch_id, first->value().tasks, "owner-four-regeneration-claim");
     ASSERT_TRUE(started) << (started ? "" : started.error().message);
-    ASSERT_EQ(started->size(), 10U);
+    ASSERT_EQ(started->size(), 4U);
     EXPECT_TRUE(std::ranges::all_of(*started, [](const auto result) {
         return result == task_queue::TaskClaimStart::started;
     }));
     for (const auto& task : first->value().tasks)
         completions.push_back({task.task_id, task.active_run_id, "test:regenerated"});
-    ASSERT_TRUE((*store)->complete_batch(completions, "owner-ten-regeneration-claim"));
+    ASSERT_TRUE((*store)->complete_batch(completions, "owner-four-regeneration-claim"));
     const auto completed = (*store)->read_task(first->value().tasks.front().task_id);
     ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
     EXPECT_EQ(completed->status, "completed");
     EXPECT_EQ(completed->result_key, "test:regenerated");
-    ASSERT_TRUE((*store)->release_claim_batch(first->value().batch_id, "owner-ten-regeneration-claim"));
+    ASSERT_TRUE((*store)->release_claim_batch(first->value().batch_id, "owner-four-regeneration-claim"));
     const auto completed_counts = (*store)->counts("decompilation");
     ASSERT_TRUE(completed_counts) << (completed_counts ? "" : completed_counts.error().message);
-    EXPECT_EQ(completed_counts->completed, 10U);
-    EXPECT_EQ(completed_counts->pending, 7U);
+    EXPECT_EQ(completed_counts->completed, 4U);
+    EXPECT_EQ(completed_counts->pending, 13U);
 
-    const auto final = (*store)->claim_next_batch("decompilation", "session-ten-regeneration-claim",
-                                                  "owner-ten-regeneration-claim", 0U,
+    const auto final = (*store)->claim_next_batch("decompilation", "session-four-regeneration-claim",
+                                                  "owner-four-regeneration-claim", 0U,
                                                   std::chrono::seconds{30});
     ASSERT_TRUE(final) << (final ? "" : final.error().message);
     ASSERT_TRUE(final->has_value());
-    EXPECT_EQ(final->value().tasks.size(), 7U);
-    EXPECT_EQ(final->value().candidate_count, 7U);
-    EXPECT_EQ(final->value().work_unit_budget, 10U);
-    EXPECT_EQ(final->value().work_units, 7U);
-    ASSERT_TRUE((*store)->release_claim_batch(final->value().batch_id, "owner-ten-regeneration-claim"));
+    EXPECT_EQ(final->value().tasks.size(), 4U);
+    EXPECT_EQ(final->value().candidate_count, 13U);
+    EXPECT_EQ(final->value().work_unit_budget, 4U);
+    EXPECT_EQ(final->value().work_units, 4U);
+    ASSERT_TRUE((*store)->release_claim_batch(final->value().batch_id, "owner-four-regeneration-claim"));
 }
 
 /// Verifies MASM companions are claimed in small batches to reduce serialized queue claim contention.
@@ -978,6 +978,70 @@ TEST(RuntimeTaskQueue, FunctionPageStatusAggregationUsesOnlyRequestedLatestRows)
     EXPECT_EQ(counts->pending, 405U);
     EXPECT_EQ(counts->completed, 0U)
         << "The oldest legacy row for function-page-0 must not inflate page membership or hide its latest status";
+    EXPECT_EQ(counts->total(), identities.size());
+}
+
+/// Verifies task resource status aggregation preserves newest-row semantics across bounded SQL batches.
+TEST(RuntimeTaskQueue, TaskPageStatusAggregationUsesIndexedLatestRowsAcrossBatches) {
+    ScopedTaskQueueDirectory directory{"task-page-status"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+
+    std::vector<std::string> identities;
+    identities.reserve(905U);
+    for (std::size_t index{}; index < 905U; ++index)
+        identities.push_back("source-file-page-" + std::to_string(index));
+
+    auto first = task_queue::TaskRequest{
+        .queue_name = "decompilation",
+        .task_kind = "regenerate_source_file",
+        .deduplication_key = identities.front(),
+        .function_identity = identities.front(),
+        .payload_json = "{}",
+        .input_fingerprint = "",
+        .requested_revision = 4U,
+        .priority = 0,
+        .parameters_json = R"({"fileId":"source-file-page-0","generation":1})"};
+    const auto original = (*store)->enqueue_page(std::span{&first, 1U});
+    ASSERT_TRUE(original) << (original ? "" : original.error().message);
+    ASSERT_EQ(original->size(), 1U);
+    const auto claimed = (*store)->claim_next("decompilation", "source-page-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    EXPECT_EQ(claimed->value().task_id, original->front().task_id);
+    ASSERT_TRUE((*store)->complete(claimed->value().task_id, claimed->value().active_run_id,
+                                   "source-page-worker", "artifact:original"));
+
+    std::vector<task_queue::TaskRequest> requests;
+    requests.reserve(identities.size() - 1U);
+    for (std::size_t index{1U}; index < identities.size(); ++index) {
+        requests.push_back(task_queue::TaskRequest{
+            .queue_name = "decompilation",
+            .task_kind = "regenerate_source_file",
+            .deduplication_key = identities[index],
+            .function_identity = identities[index],
+            .payload_json = "{}",
+            .input_fingerprint = "",
+            .requested_revision = 4U,
+            .priority = 10,
+            .parameters_json = R"({"fileId":")" + identities[index] + R"(","generation":1})"});
+    }
+    const auto inserted = (*store)->enqueue_page(requests);
+    ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+    ASSERT_EQ(inserted->size(), requests.size());
+
+    first.parameters_json = R"({"fileId":"source-file-page-0","generation":2})";
+    const auto replacement = (*store)->enqueue_page(std::span{&first, 1U});
+    ASSERT_TRUE(replacement) << (replacement ? "" : replacement.error().message);
+    ASSERT_EQ(replacement->size(), 1U);
+    EXPECT_FALSE(replacement->front().coalesced);
+
+    const auto counts = (*store)->task_page_counts("decompilation", "regenerate_source_file", identities);
+    ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+    EXPECT_EQ(counts->pending, identities.size());
+    EXPECT_EQ(counts->completed, 0U)
+        << "A completed older task for a resource must not hide its newest pending generation";
     EXPECT_EQ(counts->total(), identities.size());
 }
 

@@ -5017,8 +5017,11 @@ public:
             span.result("empty_address_batch");
             return std::vector<core::events::EventEnvelope>{};
         }
+        span.attribute("recode.storage.sqlite.page.unique_addresses",
+                       static_cast<std::int64_t>(requested_addresses.size()));
 
-        // Seek the nearest selected predecessor for each address using the same partial index as page-boundary lookup.
+        // Materialize the bounded candidate set and keep it outermost. Without this join order SQLite can start from
+        // every data-object event in the project and rescan all requested addresses for each row.
         std::string sql{"WITH requested(ordinal,space,start_key) AS (VALUES "};
         std::vector<std::string> parameters;
         parameters.reserve(requested_addresses.size() * 2U + 2U);
@@ -5029,19 +5032,26 @@ public:
             parameters.push_back(requested_addresses[index].space.name());
             parameters.push_back(padded_decimal(requested_addresses[index].offset));
         }
-        sql += "), candidates AS (SELECT requested.ordinal,requested.start_key,"
+        sql += "), candidates AS MATERIALIZED (SELECT requested.ordinal,requested.start_key,"
                "(SELECT predecessor.entity_id FROM data_objects AS predecessor "
                "INDEXED BY data_objects_selected_by_start WHERE predecessor.space=requested.space "
                "AND predecessor.selection=1 AND predecessor.start_key<=requested.start_key "
                "ORDER BY predecessor.start_key DESC,predecessor.end_key DESC,predecessor.entity_id LIMIT 1) "
                "AS entity_id FROM requested) "
                "SELECT current.event_id,d.entity_id FROM candidates "
-               "JOIN data_objects AS d ON d.entity_id=candidates.entity_id "
-               "JOIN current_entity_events AS current INDEXED BY current_entity_events_identity "
-               "ON current.project_id=? AND current.aggregate_kind='data_object' AND current.entity_id=d.entity_id "
-               "WHERE d.end_key>=candidates.start_key GROUP BY current.event_id,d.entity_id ORDER BY d.entity_id;";
+               "CROSS JOIN data_objects AS d "
+               "CROSS JOIN current_entity_events AS current INDEXED BY current_entity_events_identity "
+               "WHERE d.entity_id=candidates.entity_id AND current.project_id=? "
+               "AND current.aggregate_kind='data_object' AND current.entity_id=d.entity_id "
+               "AND d.end_key>=candidates.start_key "
+               "GROUP BY current.event_id,d.entity_id ORDER BY d.entity_id;";
         parameters.push_back(project_.value());
+        const auto query_started = std::chrono::steady_clock::now();
         const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+        span.attribute("recode.storage.sqlite.page.query_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                             query_started)
+                           .count());
         if (!rows) {
             span.fail(rows.error(), "select_covering_roots");
             return std::unexpected(rows.error());
@@ -5053,7 +5063,13 @@ public:
             span.fail(error, "validate_address_result_count");
             return std::unexpected(error);
         }
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(rows->size()));
+        const auto event_hydration_started = std::chrono::steady_clock::now();
         auto events = read_verified_events(*rows, "data_object", "DataObjectStateChanged");
+        span.attribute("recode.storage.sqlite.page.event_hydration_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                             event_hydration_started)
+                           .count());
         if (!events) {
             span.fail(events.error(), "hydrate_covering_roots");
             return std::unexpected(events.error());

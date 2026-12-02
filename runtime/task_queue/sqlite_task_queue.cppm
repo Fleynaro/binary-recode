@@ -212,7 +212,7 @@ enum class TaskClaimStart : std::uint8_t { started, skipped };
     if (task_kind == "decompile_function")
         return 100U;
     if (task_kind == "regenerate_source_file")
-        return 10U;
+        return 4U;
     if (task_kind == "regenerate_masm_companion")
         return 4U;
     return 1U;
@@ -2900,7 +2900,18 @@ public:
         if (function_identities.empty())
             return total;
 
+        telemetry::Span span{"task_queue.sqlite.function_page_counts", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "task_queue"};
+        span.attribute("recode.task_queue.identity_count", static_cast<std::int64_t>(function_identities.size()));
+        span.attribute("recode.task_queue.query_identity_limit", static_cast<std::int64_t>(maximum_query_identities));
+        const auto mutex_wait_started = std::chrono::steady_clock::now();
         std::scoped_lock lock{mutex_};
+        span.attribute("recode.task_queue.mutex_wait_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - mutex_wait_started)
+                           .count());
+        std::int64_t query_count{};
+        std::int64_t query_elapsed_us{};
         for (std::size_t offset{}; offset < function_identities.size(); offset += maximum_query_identities) {
             const auto count = std::min(maximum_query_identities, function_identities.size() - offset);
             std::string sql{"WITH requested(function_identity) AS (VALUES "};
@@ -2912,13 +2923,19 @@ public:
                 sql += "(?)";
                 values.push_back(function_identities[offset + index]);
             }
-            sql += "), ranked AS (SELECT t.status,ROW_NUMBER() OVER(PARTITION BY t.function_identity "
-                   "ORDER BY t.task_id DESC) AS generation_rank FROM runtime_tasks t "
-                   "JOIN requested r ON r.function_identity=t.function_identity "
-                   "WHERE t.queue_name=? AND t.task_kind='decompile_function') "
-                   "SELECT status,COUNT(*) FROM ranked WHERE generation_rank=1 GROUP BY status;";
+            sql += "), latest AS (SELECT r.function_identity,MAX(t.task_id) AS task_id "
+                   "FROM requested r CROSS JOIN runtime_tasks t INDEXED BY runtime_tasks_function_history "
+                   "WHERE t.queue_name=? AND t.function_identity=r.function_identity "
+                   "AND t.task_kind='decompile_function' GROUP BY r.function_identity) "
+                   "SELECT t.status,COUNT(*) FROM latest l JOIN runtime_tasks t ON t.task_id=l.task_id "
+                   "GROUP BY t.status;";
             values.emplace_back(queue_name);
+            const auto query_started = std::chrono::steady_clock::now();
             const auto rows = connection_->query_text_rows(sql, values);
+            query_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - query_started)
+                                    .count();
+            ++query_count;
             if (!rows)
                 return std::unexpected(rows.error());
             for (const auto& row : *rows) {
@@ -2938,6 +2955,9 @@ public:
                 else if (row[0] == "superseded") total.superseded += *parsed_count;
             }
         }
+        span.attribute("recode.task_queue.query_count", query_count);
+        span.attribute("recode.task_queue.query_elapsed_us", query_elapsed_us);
+        span.result("summarized");
         return total;
     }
 
@@ -2949,7 +2969,8 @@ public:
     [[nodiscard]] core::Result<TaskChildCounts>
     task_page_counts(std::string_view queue_name, std::string_view task_kind,
                      std::span<const std::string> resource_identities) const {
-        constexpr std::size_t maximum_query_identities{400U};
+        // Keep the VALUES list below SQLite builds that still use the historical 999-variable limit.
+        constexpr std::size_t maximum_query_identities{900U};
         constexpr std::size_t maximum_identity_bytes{4096U};
         if (queue_name.empty() || task_kind.empty())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -2962,7 +2983,18 @@ public:
         if (resource_identities.empty())
             return total;
 
-        std::scoped_lock lock{mutex_};
+        telemetry::Span span{"task_queue.sqlite.task_page_counts", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "task_queue"};
+        span.attribute("recode.task_queue.identity_count", static_cast<std::int64_t>(resource_identities.size()));
+        span.attribute("recode.task_queue.query_identity_limit", static_cast<std::int64_t>(maximum_query_identities));
+        const auto mutex_wait_started = std::chrono::steady_clock::now();
+        std::unique_lock lock{mutex_};
+        span.attribute("recode.task_queue.mutex_wait_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - mutex_wait_started)
+                           .count());
+        std::int64_t query_count{};
+        std::int64_t query_elapsed_us{};
         for (std::size_t offset{}; offset < resource_identities.size(); offset += maximum_query_identities) {
             const auto count = std::min(maximum_query_identities, resource_identities.size() - offset);
             std::string sql{"WITH requested(function_identity) AS (VALUES "};
@@ -2974,16 +3006,26 @@ public:
                 sql += "(?)";
                 values.push_back(resource_identities[offset + index]);
             }
-            sql += "), ranked AS (SELECT t.status,ROW_NUMBER() OVER(PARTITION BY t.function_identity "
-                   "ORDER BY t.task_id DESC) AS generation_rank FROM runtime_tasks t "
-                   "JOIN requested r ON r.function_identity=t.function_identity "
-                   "WHERE t.queue_name=? AND t.task_kind=?) "
-                   "SELECT status,COUNT(*) FROM ranked WHERE generation_rank=1 GROUP BY status;";
+            sql += "), latest AS (SELECT r.function_identity,MAX(t.task_id) AS task_id "
+                   "FROM requested r CROSS JOIN runtime_tasks t INDEXED BY runtime_tasks_function_history "
+                   "WHERE t.queue_name=? AND t.function_identity=r.function_identity AND t.task_kind=? "
+                   "GROUP BY r.function_identity) "
+                   "SELECT t.status,COUNT(*) FROM latest l JOIN runtime_tasks t ON t.task_id=l.task_id "
+                   "GROUP BY t.status;";
             values.emplace_back(queue_name);
             values.emplace_back(task_kind);
+            const auto query_started = std::chrono::steady_clock::now();
             const auto rows = connection_->query_text_rows(sql, values);
-            if (!rows)
+            query_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - query_started)
+                                    .count();
+            ++query_count;
+            if (!rows) {
+                span.attribute("recode.task_queue.query_count", query_count);
+                span.attribute("recode.task_queue.query_elapsed_us", query_elapsed_us);
+                span.result("query_failed");
                 return std::unexpected(rows.error());
+            }
             for (const auto& row : *rows) {
                 if (row.size() != 2U)
                     return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
@@ -3001,6 +3043,9 @@ public:
                 else if (row[0] == "superseded") total.superseded += *parsed_count;
             }
         }
+        span.attribute("recode.task_queue.query_count", query_count);
+        span.attribute("recode.task_queue.query_elapsed_us", query_elapsed_us);
+        span.result("summarized");
         return total;
     }
 

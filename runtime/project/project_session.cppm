@@ -6232,6 +6232,9 @@ private:
         span.attribute("recode.task.id", task.task_id);
         span.attribute("recode.task.run_id", task.active_run_id);
         constexpr auto page_limit = project_session_detail::maximum_decompile_all_page_size;
+        // Full-project child pages run for many seconds; avoid repeated coordinator claims and child-count queries
+        // while preserving a one-second upper bound on noticing that each function/source page has drained.
+        constexpr auto child_task_poll_interval{std::chrono::milliseconds{1'000}};
         const auto parsed = project_session_detail::parse_decompile_all_task(task.payload_json);
         if (task.task_kind != "source_refresh" ||
             task.parameters_json != project_session_detail::serialize_decompile_all_parameters() ||
@@ -6259,7 +6262,7 @@ private:
         auto query = projection_->pinned_snapshot();
         if (!query || !backfill->has_value() || !backfill->value().enumeration_complete ||
             backfill->value().project_revision != query->current_revision().value)
-            return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
+            return yield_decompile_all_task(task, state, child_task_poll_interval);
         auto work = dependency_index_->decompilation_work_summary();
         if (!work)
             return std::unexpected(work.error());
@@ -6275,7 +6278,7 @@ private:
                 return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                          "Pinned project query is unavailable during coverage reconciliation"));
             if (latest_snapshot->current_revision().value != current_revision)
-                return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
+                return yield_decompile_all_task(task, state, child_task_poll_interval);
             const auto reconciled = dependency_index_->reconcile_coverage(current_revision);
             if (!reconciled)
                 return std::unexpected(reconciled.error());
@@ -6471,8 +6474,10 @@ private:
             if (task_dispatcher_)
                 task_dispatcher_->wake();
             span.attribute("recode.task_queue.page_size", static_cast<std::int64_t>(state.page_functions.size()));
+            span.attribute("recode.task_queue.child_poll_delay_ms",
+                           static_cast<std::int64_t>(child_task_poll_interval.count()));
             span.result("page_admitted");
-            return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
+            return yield_decompile_all_task(task, state, child_task_poll_interval);
         }
 
         if (!state.function_scan_complete) {
@@ -6484,8 +6489,10 @@ private:
         if (!children)
             return std::unexpected(children.error());
         const auto active_children = children->active();
+        span.attribute("recode.task_queue.child_poll_delay_ms",
+                       static_cast<std::int64_t>(child_task_poll_interval.count()));
         if (active_children != 0U)
-            return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
+            return yield_decompile_all_task(task, state, child_task_poll_interval);
         const auto terminal_errors = children->failed + children->cancelled + children->superseded;
         span.attribute("recode.task_queue.page_completed_functions", static_cast<std::int64_t>(children->completed));
         span.attribute("recode.task_queue.page_terminal_error_count", static_cast<std::int64_t>(terminal_errors));
@@ -6677,17 +6684,19 @@ private:
                 const auto work_units = project_session_detail::estimate_source_file_work_units(
                     identity, config_.directory.parent_path().parent_path() / "recode");
                 if (masm_phase) {
-                    // The preceding `.cpp` publication already schedules its companion. Reuse an identical
-                    // completed run here; changed source fingerprints still advance the stable task automatically.
+                    // This final pass joins companions scheduled by their C++ publishers, or admits missing tasks,
+                    // only after every source page is current and all referenced linker identities are available.
                     requests.push_back(project_session_detail::make_regenerate_masm_companion_task_request(
                         {identity, work_units, true}, state.project_revision, 0, 0U, false,
                         state.force_all ? state.worklist_run_id : 0U));
                 } else {
+                    // The source publisher commits linker identities before it returns. Start the companion on its
+                    // dedicated bounded queue immediately, where unresolved callees yield until later source pages
+                    // publish their identities; the final MASM pass below still settles the complete worklist.
                     requests.push_back(project_session_detail::make_regenerate_source_file_task_request(
                         {identity, 0U, work_units, defer_masm},
                         state.project_revision, 0, std::nullopt, 0U, true,
-                        state.force_all ? state.worklist_run_id : 0U, state.worklist_run_id, defer_masm,
-                        true));
+                        state.force_all ? state.worklist_run_id : 0U, state.worklist_run_id, defer_masm, true));
                 }
             }
             const auto enqueued = task_queue_->enqueue_page(requests);
@@ -6702,8 +6711,10 @@ private:
             } else if (task_dispatcher_) {
                 task_dispatcher_->wake();
             }
+            enqueue_span.attribute("recode.task_queue.child_poll_delay_ms",
+                                   static_cast<std::int64_t>(child_task_poll_interval.count()));
             enqueue_span.result("page_admitted");
-            return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
+            return yield_decompile_all_task(task, state, child_task_poll_interval);
         }
         telemetry::Span status_span{"task_queue.decompile_all.source_file_page_status",
                                     telemetry::current_operation_id(), telemetry::SpanKind::internal,
@@ -6721,9 +6732,11 @@ private:
         status_span.attribute("recode.task_queue.completed_count", static_cast<std::int64_t>(file_counts->completed));
         status_span.attribute("recode.task_queue.active_count", static_cast<std::int64_t>(file_counts->active()));
         status_span.attribute("recode.task_queue.failed_count", static_cast<std::int64_t>(file_counts->failed));
+        status_span.attribute("recode.task_queue.child_poll_delay_ms",
+                              static_cast<std::int64_t>(child_task_poll_interval.count()));
         if (file_counts->active() != 0U) {
             status_span.result("page_in_progress");
-            return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
+            return yield_decompile_all_task(task, state, child_task_poll_interval);
         }
         // Continue admitting later C++ pages while this page's companions are still running. The final MASM phase
         // below settles the whole companion worklist, so a page-local MASM barrier only serializes the two outputs.
@@ -6866,7 +6879,10 @@ private:
         // Reverse-index and pending-file reads have independent 500-row API caps; the durable worklist can page
         // larger batches, but its discovery requests must stay within those bounded query contracts.
         constexpr std::uint32_t reverse_lookup_page_limit{500U};
-        constexpr auto child_task_poll_interval{std::chrono::milliseconds{200}};
+        // Child source tasks often run for hundreds of milliseconds. Polling every 200 ms repeatedly reacquires
+        // the durable coordinator and re-queries the same child page; one-second polling keeps completion
+        // detection bounded while reducing coordinator/SQLite churn during large materialization pages.
+        constexpr auto child_task_poll_interval{std::chrono::milliseconds{1'000}};
         const auto yield = [&](std::chrono::milliseconds delay) {
             return yield_source_refresh_impact_task(task, state, delay);
         };
@@ -7371,7 +7387,9 @@ private:
         span.attribute("recode.program.id", config_.id.value());
         span.attribute("recode.task.id", task.task_id);
         constexpr std::uint32_t page_limit{500U};
-        constexpr auto child_task_poll_interval{std::chrono::milliseconds{200}};
+        // Large child pages can take minutes. Avoid repeatedly reclaiming and querying the same page while it runs;
+        // a one-second retry bounds completion-detection lag without adding meaningful wall time to the batch.
+        constexpr auto child_task_poll_interval{std::chrono::milliseconds{1'000}};
         constexpr std::size_t layout_batch_size = core::contracts::maximum_function_snapshot_identity_batch_size;
         if (stop.stop_requested())
             return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
@@ -7841,7 +7859,7 @@ private:
                 return std::unexpected(yielded.error());
             }
             span.attribute("recode.source.masm.dependency_retry_delay_ms",
-                           static_cast<std::int64_t>(dependency_retry_delay.count()));
+                           std::chrono::duration_cast<std::chrono::milliseconds>(dependency_retry_delay).count());
             span.result("yielded_for_referenced_source_materialization");
             return task_queue::TaskHandlerResult{"waiting_for_referenced_source_materialization", true, true};
         }

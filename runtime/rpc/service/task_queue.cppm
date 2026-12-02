@@ -36,23 +36,53 @@ public:
         const auto facade = require_facade();
         telemetry::Span span{"rpc.task_queue.status", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "rpc"};
+        auto stage_started = std::chrono::steady_clock::now();
         const auto counts = facade->runtime_task_counts();
+        span.attribute("recode.task_queue.status_counts_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - stage_started)
+                           .count());
         if (!counts)
             throw RpcError{-32000, counts.error().message};
+        stage_started = std::chrono::steady_clock::now();
         const auto configuration = facade->runtime_task_configuration();
+        span.attribute("recode.task_queue.status_configuration_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - stage_started)
+                           .count());
         if (!configuration)
             throw RpcError{-32000, configuration.error().message};
+        stage_started = std::chrono::steady_clock::now();
         const auto backfill = facade->runtime_dependency_backfill_progress();
+        span.attribute("recode.task_queue.status_backfill_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - stage_started)
+                           .count());
         if (!backfill)
             throw RpcError{-32000, backfill.error().message};
+        stage_started = std::chrono::steady_clock::now();
         const auto work = facade->runtime_decompilation_work_summary();
+        span.attribute("recode.task_queue.status_work_summary_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - stage_started)
+                           .count());
         if (!work)
             throw RpcError{-32000, work.error().message};
+        stage_started = std::chrono::steady_clock::now();
         const auto all_task = facade->runtime_decompile_all_task();
+        span.attribute("recode.task_queue.status_project_task_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - stage_started)
+                           .count());
         if (!all_task)
             throw RpcError{-32000, all_task.error().message};
+        stage_started = std::chrono::steady_clock::now();
         const auto live_query = facade->query();
         const auto project_revision = live_query ? live_query->current_revision().value : 0U;
+        span.attribute("recode.task_queue.status_project_revision_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - stage_started)
+                           .count());
         JsonValue backfill_status = object({{"registryInitialized", false},
                                             {"enumerationComplete", false},
                                             {"projectRevision", std::int64_t{0}},
@@ -379,8 +409,13 @@ public:
                              telemetry::SpanKind::internal, "rpc"};
         span.attribute("recode.task_queue.search_enabled", search_filter.has_value());
         span.attribute("recode.task_queue.kind_filter_enabled", kind_filter.has_value());
+        const auto task_page_started = std::chrono::steady_clock::now();
         const auto selected_records = facade->runtime_task_page(cursor, limit, state_filter, function_filter,
                                                                  search_filter, kind_filter, queue_name);
+        span.attribute("recode.task_queue.page_query_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - task_page_started)
+                           .count());
         if (!selected_records)
             throw RpcError{-32000, selected_records.error().message};
         auto records = std::move(*selected_records);

@@ -355,6 +355,52 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionProvidesAddressOrderedEntityInde
         return !row.empty() && row.back().find("function_current_by_entry_entity") != std::string::npos;
     }));
 
+    // Covering global lookups start from at most one Listing page of requested addresses. Keep those candidate
+    // addresses outermost so SQLite seeks the selected predecessor and its current event for each address, instead
+    // of scanning every data-object event and repeatedly scanning the requested batch.
+    constexpr std::size_t covering_address_count{512U};
+    std::string covering_plan_sql{
+        "EXPLAIN QUERY PLAN WITH requested(ordinal,space,start_key) AS (VALUES "};
+    std::vector<std::string> covering_plan_parameters;
+    covering_plan_parameters.reserve(covering_address_count * 2U + 1U);
+    for (std::size_t index{}; index < covering_address_count; ++index) {
+        if (index != 0U)
+            covering_plan_sql.push_back(',');
+        covering_plan_sql += '(' + std::to_string(index) + ",?,?)";
+        covering_plan_parameters.emplace_back("ram");
+        covering_plan_parameters.emplace_back("00000000000000004096");
+    }
+    covering_plan_sql += "), candidates AS MATERIALIZED (SELECT requested.ordinal,requested.start_key,"
+                         "(SELECT predecessor.entity_id FROM data_objects AS predecessor "
+                         "INDEXED BY data_objects_selected_by_start WHERE predecessor.space=requested.space "
+                         "AND predecessor.selection=1 AND predecessor.start_key<=requested.start_key "
+                         "ORDER BY predecessor.start_key DESC,predecessor.end_key DESC,predecessor.entity_id LIMIT 1) "
+                         "AS entity_id FROM requested) "
+                         "SELECT current.event_id,d.entity_id FROM candidates "
+                         "CROSS JOIN data_objects AS d "
+                         "CROSS JOIN current_entity_events AS current INDEXED BY current_entity_events_identity "
+                         "WHERE d.entity_id=candidates.entity_id AND current.project_id=? "
+                         "AND current.aggregate_kind='data_object' AND current.entity_id=d.entity_id "
+                         "AND d.end_key>=candidates.start_key "
+                         "GROUP BY current.event_id,d.entity_id ORDER BY d.entity_id;";
+    covering_plan_parameters.push_back(project.value());
+    const auto covering_plan = (*connection)->query_text_rows(covering_plan_sql, covering_plan_parameters);
+    ASSERT_TRUE(covering_plan) << (covering_plan ? "" : covering_plan.error().message);
+    std::string covering_plan_text;
+    for (const auto& row : *covering_plan)
+        if (!row.empty())
+            covering_plan_text += row.back() + "\n";
+    EXPECT_NE(covering_plan_text.find("SEARCH predecessor USING COVERING INDEX data_objects_selected_by_start"),
+              std::string::npos)
+        << covering_plan_text;
+    EXPECT_NE(covering_plan_text.find("SEARCH d USING INDEX sqlite_autoindex_data_objects_1 (entity_id=?)"),
+              std::string::npos)
+        << covering_plan_text;
+    EXPECT_NE(covering_plan_text.find("SEARCH current USING COVERING INDEX current_entity_events_identity "
+                                     "(project_id=? AND aggregate_kind=? AND entity_id=?)"),
+              std::string::npos)
+        << covering_plan_text;
+
     const std::vector<std::string> symbol_parameters{"address-ordered-entity-indexes-project", "ram", "4096",
                                                      "8192", "64"};
     const auto symbol_plan = (*connection)->query_text_rows(
@@ -3968,6 +4014,76 @@ TEST(RuntimeInfrastructureTest, SqliteNearestGeneratedGlobalLookupUsesIdentityAn
     }
     std::error_code error;
     std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies a full bounded P-Code address batch resolves one selected covering data object without duplicate events.
+TEST(RuntimeInfrastructureTest, SqliteCoveringDataObjectLookupUsesBoundedAddressBatch) {
+    constexpr std::size_t address_count{512U};
+    const auto directory = temporary_project_path("sqlite-covering-data-object-address-batch");
+    {
+        const core::ProjectId project{"sqlite-covering-data-object-address-batch-project"};
+        const core::CorrelationId correlation{"sqlite-covering-data-object-address-batch-correlation"};
+        auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+        ASSERT_TRUE(log) << (log ? "" : log.error().message);
+        auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+            directory / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *log);
+        ASSERT_TRUE(projection_store->open(project));
+        auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+        auto bus = std::make_shared<event_bus::EventBus>();
+        auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+
+        core::DataObject selected;
+        selected.id = core::EntityId{"covering-global"};
+        selected.range = core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x140010000U},
+                                             core::Address{core::AddressSpaceId{"ram"}, 0x1400100ffU}};
+        selected.type_state = core::FactState::present;
+        selected.type = core::DataTypeId{"u32"};
+        selected.selection = core::CandidateSelectionState::selected;
+        const auto draft = core::events::data_object_state_changed(project, selected, correlation);
+        const auto committed = coordinator.commit(project, std::span{&draft, 1U});
+        ASSERT_TRUE(committed) << (committed ? "" : committed.error().message);
+
+        const auto snapshot = projection->pinned_snapshot();
+        ASSERT_NE(snapshot, nullptr);
+        std::vector<core::Address> addresses;
+        addresses.reserve(address_count);
+        for (std::size_t index{}; index < address_count / 2U; ++index)
+            addresses.emplace_back(core::AddressSpaceId{"ram"}, 0x140010000U + index);
+        for (std::size_t index{}; index < address_count / 2U; ++index)
+            addresses.emplace_back(core::AddressSpaceId{"ram"}, 0x140020000U + index);
+
+        std::vector<telemetry::CapturedSpanRecord> captured;
+        std::optional<core::Result<std::vector<core::DataObject>>> covering;
+        {
+            telemetry::SpanCaptureScope spans;
+            covering.emplace(snapshot->data_objects_covering_addresses(addresses));
+            captured = spans.spans();
+            EXPECT_EQ(spans.truncated_span_count(), 0U);
+        }
+        ASSERT_TRUE(*covering) << (*covering ? "" : covering->error().message);
+        ASSERT_EQ(covering->value().size(), 1U);
+        EXPECT_EQ(covering->value().front().id, selected.id);
+        const auto query_span = std::ranges::find_if(captured, [](const auto& span) {
+            return span.name == "storage.sqlite_entity_query.data_objects_covering_addresses";
+        });
+        ASSERT_NE(query_span, captured.end());
+        const auto integer_attribute = [&](std::string_view key) -> std::optional<std::int64_t> {
+            const auto attribute = std::ranges::find_if(query_span->attributes, [&](const auto& value) {
+                return value.key == key;
+            });
+            if (attribute == query_span->attributes.end() || !std::holds_alternative<std::int64_t>(attribute->value))
+                return std::nullopt;
+            return std::get<std::int64_t>(attribute->value);
+        };
+        EXPECT_EQ(integer_attribute("recode.storage.sqlite.page.unique_addresses"),
+                  static_cast<std::int64_t>(address_count));
+        EXPECT_EQ(integer_attribute("recode.storage.sqlite.page.returned_rows"), 1);
+        EXPECT_TRUE(integer_attribute("recode.storage.sqlite.page.query_elapsed_us").has_value());
+        EXPECT_TRUE(integer_attribute("recode.storage.sqlite.page.event_hydration_elapsed_us").has_value());
+    }
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+    ASSERT_FALSE(error);
 }
 
 /// Verifies p-code count markers are discovered with a body-scoped SQLite address-index query.

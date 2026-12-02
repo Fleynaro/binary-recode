@@ -856,9 +856,11 @@ struct SourceFileIndexSummary final {
     std::uint64_t incomplete_files{};
 };
 
-/// Captures the previous file path and generation chosen while atomically marking a new publication pending.
+/// Captures the previous file path and generation chosen before publishing one source file snapshot.
+/// Existing rows are marked pending before replacing their materialized bytes; a first publication has no prior
+/// dependency graph to invalidate and defers creating its state row until the final snapshot commit.
 struct SourceFilePublicationPreparation final {
-    /// Monotonic generation assigned to this pending writer.
+    /// Monotonic generation assigned to this writer.
     std::uint64_t generation{};
     /// Previously indexed project-relative path, if this file identity already had a state row.
     std::optional<std::string> previous_relative_path;
@@ -905,8 +907,21 @@ public:
             return std::unexpected(connection.error());
         if (const auto identity = (*connection)->ensure_runtime_sidecar_identity(); !identity)
             return std::unexpected(identity.error());
+        std::shared_ptr<storage::SqliteConnection> source_read_connection;
+        if (!(*connection)->is_in_memory()) {
+            const auto reader = (*connection)->open_readonly_peer();
+            if (reader) {
+                source_read_connection = *reader;
+            } else {
+                telemetry::log(telemetry::Severity::warning, "decompilation_index",
+                               "Unable to open the bounded source-index read connection; source reads will use the writer connection",
+                               std::array{telemetry::Field{"recode.dependency_index.reader_open_error",
+                                                           reader.error().message}});
+            }
+        }
         auto index = std::shared_ptr<SqliteDependencyIndex>(
-            new SqliteDependencyIndex(std::move(*connection), std::move(project_id)));
+            new SqliteDependencyIndex(std::move(*connection), std::move(project_id),
+                                      std::move(source_read_connection)));
         if (const auto initialized = index->initialize_schema(); !initialized)
             return std::unexpected(initialized.error());
         return index;
@@ -1816,8 +1831,8 @@ public:
         return page;
     }
 
-    /// Selects the next source generation and marks it pending in one indexed transaction.
-    /// This combines the prior-state read and pending write so concurrent source workers acquire the index lock once.
+    /// Selects the next source generation and marks an existing row pending before its bytes are replaced.
+    /// A new source file skips the pending write because no previously published edges can become stale.
     [[nodiscard]] core::Result<SourceFilePublicationPreparation>
     prepare_source_file_publication(const core::SourceFileIdentity& identity, std::string_view relative_path,
                                     std::uint64_t requested_generation, std::uint64_t project_revision) {
@@ -1837,11 +1852,7 @@ public:
         const auto lock_acquired = std::chrono::steady_clock::now();
         span.attribute("recode.dependency_index.mutex_wait_us",
                        std::chrono::duration_cast<std::chrono::microseconds>(lock_acquired - lock_started).count());
-        auto transaction = begin_transaction();
-        if (!transaction)
-            return std::unexpected(transaction.error());
-        const auto transaction_started = std::chrono::steady_clock::now();
-        const auto current = connection_->query_text_rows(
+        auto current = connection_->query_text_rows(
             "SELECT relative_path,generation,project_revision FROM source_file_state "
             "WHERE project_id=? AND source_id=?;",
             std::array<std::string, 2>{project_id_, identity.id});
@@ -1850,6 +1861,29 @@ public:
 
         SourceFilePublicationPreparation preparation{std::max<std::uint64_t>(1U, requested_generation),
                                                       std::nullopt};
+        if (current->empty()) {
+            // There are no prior edges or bytes for readers to invalidate. Deferring this first row until the
+            // snapshot commit avoids a second serialized SQLite write for the common fresh-project materialization
+            // path. The durable source task retries publication after a crash before that final commit.
+            span.attribute("recode.dependency_index.source_file.had_previous_state", false);
+            span.attribute("recode.dependency_index.source_file.pending_marker_written", false);
+            span.attribute("recode.dependency_index.transaction_us", std::int64_t{0});
+            span.result("first_publication_no_pending_marker");
+            return preparation;
+        }
+
+        // Existing rows retain the two-phase protocol: readers stop trusting the previous file snapshot before
+        // the filesystem replacement, and the final indexed snapshot publishes the new dependencies atomically.
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto transaction_started = std::chrono::steady_clock::now();
+        current = connection_->query_text_rows(
+            "SELECT relative_path,generation,project_revision FROM source_file_state "
+            "WHERE project_id=? AND source_id=?;",
+            std::array<std::string, 2>{project_id_, identity.id});
+        if (!current)
+            return std::unexpected(current.error());
         if (!current->empty()) {
             if (current->size() != 1U || current->front().size() != 3U)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
@@ -1893,6 +1927,7 @@ public:
         span.attribute("recode.dependency_index.source_file.generation",
                        static_cast<std::int64_t>(preparation.generation));
         span.attribute("recode.dependency_index.source_file.had_previous_state", preparation.previous_relative_path.has_value());
+        span.attribute("recode.dependency_index.source_file.pending_marker_written", true);
         span.attribute("recode.dependency_index.transaction_us",
                        std::chrono::duration_cast<std::chrono::microseconds>(
                            std::chrono::steady_clock::now() - transaction_started)
@@ -2055,6 +2090,74 @@ public:
                                              ? file.dependencies.size() + included_files.size()
                                              : maximum_edge_snapshot_reuse_count + 1U;
         bool edge_snapshot_reused{};
+        if (!current->empty() && edge_snapshot_size_is_bounded &&
+            expected_edge_count < minimum_edge_snapshot_reuse_count) {
+            // Most function files have only a handful of dependency edges. Comparing these small indexed rows is
+            // cheaper than deleting and reinserting them during a source refresh, and the LIMIT keeps even a
+            // mismatched existing snapshot bounded. Larger edge sets keep the count/byte precheck below.
+            struct SmallEdgeKeyView final {
+                std::array<std::string_view, 5> columns;
+            };
+            std::vector<SmallEdgeKeyView> expected_edges;
+            expected_edges.reserve(expected_edge_count);
+            for (const auto& dependency : file.dependencies) {
+                if (dependency.entity_id.empty() || dependency.entity_id.size() > 4096U ||
+                    dependency.facet.size() > 4096U ||
+                    static_cast<std::uint8_t>(dependency.entity_kind) >
+                        static_cast<std::uint8_t>(core::SourceDependencyEntityKind::namespace_id))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "Source-file semantic dependency exceeds its stable-key bounds"));
+                expected_edges.push_back({{"entity", dependency_index_detail::entity_kind_name(
+                                                       static_cast<std::uint8_t>(dependency.entity_kind)),
+                                          dependency.entity_id, dependency.facet, {}}});
+            }
+            for (const auto& included : included_files)
+                expected_edges.push_back({{"included_file", {}, {}, {}, included.id}});
+            std::ranges::sort(expected_edges, {}, &SmallEdgeKeyView::columns);
+            expected_edges.erase(std::unique(expected_edges.begin(), expected_edges.end(),
+                                             [](const auto& left, const auto& right) {
+                                                 return left.columns == right.columns;
+                                             }),
+                                 expected_edges.end());
+            std::size_t small_edge_bytes{};
+            for (const auto& edge : expected_edges)
+                for (const auto value : edge.columns)
+                    small_edge_bytes += value.size();
+
+            telemetry::Span compare_span{"dependency_index.source_file.edge_snapshot_compare",
+                                         telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                         "decompilation_index"};
+            compare_span.attribute("recode.source.file.edge_count", static_cast<std::int64_t>(expected_edges.size()));
+            const auto edge_parameters = std::array<std::string, 3>{
+                project_id_, identity.id, std::to_string(minimum_edge_snapshot_reuse_count + 1U)};
+            const auto existing_edges = connection_->query_text_rows(
+                "SELECT edge_kind,entity_kind,entity_id,facet,target_source_id "
+                "FROM source_file_dependencies INDEXED BY source_file_dependencies_forward "
+                "WHERE project_id=? AND source_id=? "
+                "ORDER BY edge_kind,entity_kind,entity_id,facet,target_source_id LIMIT ?;",
+                edge_parameters);
+            if (!existing_edges)
+                return std::unexpected(existing_edges.error());
+            if (existing_edges->size() == expected_edges.size()) {
+                edge_snapshot_reused = true;
+                for (std::size_t row_index{}; row_index < expected_edges.size(); ++row_index) {
+                    const auto& actual = (*existing_edges)[row_index];
+                    const auto& expected = expected_edges[row_index].columns;
+                    if (actual.size() != expected.size() ||
+                        !std::ranges::equal(actual, expected, [](const auto& left, std::string_view right) {
+                            return left == right;
+                        })) {
+                        edge_snapshot_reused = false;
+                        break;
+                    }
+                }
+            }
+            compare_span.attribute("recode.dependency_index.source_file.edges_reused", edge_snapshot_reused);
+            compare_span.attribute("recode.dependency_index.source_file.edge_bytes_checked",
+                                   static_cast<std::int64_t>(small_edge_bytes));
+            compare_span.result(edge_snapshot_reused ? "unchanged" : "changed");
+        }
         if (!current->empty() && expected_edge_count >= minimum_edge_snapshot_reuse_count &&
             expected_edge_count <= maximum_edge_snapshot_reuse_count) {
             struct EdgeKeyView final {
@@ -2646,8 +2749,11 @@ public:
         if (identity.id.empty())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Source-file state lookup requires a stable identity"));
-        std::scoped_lock lock{mutex_};
-        const auto rows = connection_->query_text_rows(
+        std::unique_lock<std::mutex> writer_connection_lock{mutex_, std::defer_lock};
+        if (!source_read_connection_)
+            writer_connection_lock.lock();
+        const auto& query_connection = source_read_connection_ ? source_read_connection_ : connection_;
+        const auto rows = query_connection->query_text_rows(
             "SELECT relative_path,generation,project_revision,content_digest,dependency_coverage,publication_state "
             "FROM source_file_state WHERE project_id=? AND source_id=?;",
             std::array<std::string, 2>{project_id_, identity.id});
@@ -2680,14 +2786,30 @@ public:
         telemetry::Span span{"dependency_index.source_file.function_linkages_lookup",
                              telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "decompilation_index"};
-        std::scoped_lock lock{mutex_};
-        const auto rows = connection_->query_text_rows(
+        const auto lock_started = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> writer_connection_lock{mutex_, std::defer_lock};
+        if (!source_read_connection_)
+            writer_connection_lock.lock();
+        const auto lock_acquired = std::chrono::steady_clock::now();
+        span.attribute("recode.dependency_index.mutex_wait_us",
+                       source_read_connection_ ? std::int64_t{0} :
+                                                std::chrono::duration_cast<std::chrono::microseconds>(
+                                                    lock_acquired - lock_started)
+                                                    .count());
+        span.attribute("recode.dependency_index.source_file.read_connection", source_read_connection_ != nullptr);
+        const auto query_started = lock_acquired;
+        const auto& query_connection = source_read_connection_ ? source_read_connection_ : connection_;
+        const auto rows = query_connection->query_text_rows(
             "SELECT l.function_id,l.qualified_name,l.link_name,l.c_linkage,l.diagnostic "
             "FROM source_file_function_linkages AS l JOIN source_file_state AS s "
             "ON s.project_id=l.project_id AND s.source_id=l.source_id AND s.generation=l.generation "
             "WHERE l.project_id=? AND l.source_id=? AND s.publication_state='current' "
             "ORDER BY l.function_id LIMIT 9001;",
             std::array<std::string, 2>{project_id_, identity.id});
+        span.attribute("recode.dependency_index.query_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - query_started)
+                           .count());
         if (!rows) {
             span.fail(rows.error(), "query_failed");
             return std::unexpected(rows.error());
@@ -3217,8 +3339,19 @@ public:
                              "decompilation_index"};
         span.attribute("recode.source.function_linkage.requested_count",
                        static_cast<std::int64_t>(function_ids.size()));
-        std::scoped_lock lock{mutex_};
-        const auto rows = connection_->query_text_rows(sql, values);
+        const auto lock_started = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> writer_connection_lock{mutex_, std::defer_lock};
+        if (!source_read_connection_)
+            writer_connection_lock.lock();
+        const auto lock_acquired = std::chrono::steady_clock::now();
+        span.attribute("recode.dependency_index.mutex_wait_us",
+                       source_read_connection_ ? std::int64_t{0} :
+                                                std::chrono::duration_cast<std::chrono::microseconds>(
+                                                    lock_acquired - lock_started)
+                                                    .count());
+        span.attribute("recode.dependency_index.source_file.read_connection", source_read_connection_ != nullptr);
+        const auto& query_connection = source_read_connection_ ? source_read_connection_ : connection_;
+        const auto rows = query_connection->query_text_rows(sql, values);
         if (!rows) {
             span.fail(rows.error(), "query_failed");
             return std::unexpected(rows.error());
@@ -3255,8 +3388,19 @@ public:
         telemetry::Span span{"dependency_index.source_file.global_linkages_lookup",
                              telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "decompilation_index"};
-        std::scoped_lock lock{mutex_};
-        const auto rows = connection_->query_text_rows(
+        const auto lock_started = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> writer_connection_lock{mutex_, std::defer_lock};
+        if (!source_read_connection_)
+            writer_connection_lock.lock();
+        const auto lock_acquired = std::chrono::steady_clock::now();
+        span.attribute("recode.dependency_index.mutex_wait_us",
+                       source_read_connection_ ? std::int64_t{0} :
+                                                std::chrono::duration_cast<std::chrono::microseconds>(
+                                                    lock_acquired - lock_started)
+                                                    .count());
+        span.attribute("recode.dependency_index.source_file.read_connection", source_read_connection_ != nullptr);
+        const auto& query_connection = source_read_connection_ ? source_read_connection_ : connection_;
+        const auto rows = query_connection->query_text_rows(
             "SELECT l.global_id,l.qualified_name,l.link_name,l.diagnostic "
             "FROM source_file_global_linkages AS l JOIN source_file_state AS s "
             "ON s.project_id=l.project_id AND s.source_id=l.source_id AND s.generation=l.generation "
@@ -3316,8 +3460,24 @@ public:
                              telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "decompilation_index"};
         span.attribute("recode.source.global_linkage.requested_count", static_cast<std::int64_t>(global_ids.size()));
-        std::scoped_lock lock{mutex_};
-        const auto rows = connection_->query_text_rows(sql, values);
+        const auto lock_started = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> writer_connection_lock{mutex_, std::defer_lock};
+        if (!source_read_connection_)
+            writer_connection_lock.lock();
+        const auto lock_acquired = std::chrono::steady_clock::now();
+        span.attribute("recode.dependency_index.mutex_wait_us",
+                       source_read_connection_ ? std::int64_t{0} :
+                                                std::chrono::duration_cast<std::chrono::microseconds>(
+                                                    lock_acquired - lock_started)
+                                                    .count());
+        span.attribute("recode.dependency_index.source_file.read_connection", source_read_connection_ != nullptr);
+        const auto query_started = lock_acquired;
+        const auto& query_connection = source_read_connection_ ? source_read_connection_ : connection_;
+        const auto rows = query_connection->query_text_rows(sql, values);
+        span.attribute("recode.dependency_index.query_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - query_started)
+                           .count());
         if (!rows) {
             span.fail(rows.error(), "query_failed");
             return std::unexpected(rows.error());
@@ -3429,8 +3589,11 @@ public:
                "s.dependency_coverage,s.publication_state FROM source_file_state AS s JOIN requested AS r ON "
                "r.source_id=s.source_id WHERE s.project_id=? ORDER BY s.source_id;";
         values.push_back(project_id_);
-        std::scoped_lock lock{mutex_};
-        const auto rows = connection_->query_text_rows(sql, values);
+        std::unique_lock<std::mutex> writer_connection_lock{mutex_, std::defer_lock};
+        if (!source_read_connection_)
+            writer_connection_lock.lock();
+        const auto& query_connection = source_read_connection_ ? source_read_connection_ : connection_;
+        const auto rows = query_connection->query_text_rows(sql, values);
         if (!rows)
             return std::unexpected(rows.error());
         if (rows->size() != identities.size())
@@ -4926,8 +5089,10 @@ private:
     /// Takes ownership of the runtime sidecar connection and stable project namespace.
     /// @param connection Open SQLite runtime database with WAL/FULL durability.
     /// @param project_id Project identity used in reverse dependency edges.
-    explicit SqliteDependencyIndex(std::shared_ptr<storage::SqliteConnection> connection, std::string project_id)
-        : connection_(std::move(connection)), project_id_(std::move(project_id)) {}
+    explicit SqliteDependencyIndex(std::shared_ptr<storage::SqliteConnection> connection, std::string project_id,
+                                   std::shared_ptr<storage::SqliteConnection> source_read_connection)
+        : connection_(std::move(connection)), source_read_connection_(std::move(source_read_connection)),
+          project_id_(std::move(project_id)) {}
 
     /// Applies the dependency/artifact schema without touching other independently versioned components.
     /// @return Success or a schema/version diagnostic that leaves existing rows intact.
@@ -5517,6 +5682,10 @@ private:
     mutable std::size_t source_callee_cache_bytes_{};
     /// SQLite connection for artifact envelopes and dependency relationships.
     std::shared_ptr<storage::SqliteConnection> connection_;
+    /// One file-backed, mmap-disabled reader for bounded source-file/linkage lookups that must not wait behind writes.
+    /// Its SQLite page cache is capped at 512 KiB; shared-memory projects use the writer connection to avoid
+    /// pinning the memory access gate and blocking the projection's write transactions.
+    std::shared_ptr<storage::SqliteConnection> source_read_connection_;
     /// Project namespace used to scope reverse and forward edge indexes in the sidecar.
     std::string project_id_;
 };

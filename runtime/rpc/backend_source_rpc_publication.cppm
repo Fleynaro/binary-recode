@@ -636,6 +636,8 @@ BackendSourceRpcService::prepare_queued_function_layouts(std::span<const core::F
 void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const std::string> function_ids) {
     telemetry::Span span{"source.function.task_invalidate", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "source"};
+    span.attribute("recode.source.task_invalidate.function_count", static_cast<std::int64_t>(function_ids.size()));
+    const auto state_lock_started = std::chrono::steady_clock::now();
     std::unique_lock state_lock{context_.state_mutex, std::defer_lock};
     while (!state_lock.try_lock()) {
         // A request that awaits queue work cannot make progress until the queued publisher releases this lane.
@@ -643,14 +645,31 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
             break;
         std::this_thread::sleep_for(std::chrono::milliseconds{1});
     }
+    span.attribute("recode.source.task_invalidate.state_mutex_wait_us",
+                   std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - state_lock_started)
+                       .count());
+    span.attribute("recode.source.task_invalidate.state_mutex_acquired", state_lock.owns_lock());
+    span.attribute("recode.source.task_invalidate.queued_waiters",
+                   static_cast<std::int64_t>(context_.queued_task_waiters.load(std::memory_order_acquire)));
+    const auto publication_lock_started = std::chrono::steady_clock::now();
     std::scoped_lock publication_lock{context_.source_publication_mutex};
+    span.attribute("recode.source.task_invalidate.publication_mutex_wait_us",
+                   std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - publication_lock_started)
+                       .count());
     std::int64_t invalidated_count{};
+    const auto invalidation_started = std::chrono::steady_clock::now();
     for (const auto& function_id : function_ids) {
         if (function_id.empty())
             continue;
         context_.invalidate_function_source_artifacts(function_id);
         ++invalidated_count;
     }
+    span.attribute("recode.source.task_invalidate.artifact_eviction_elapsed_us",
+                   std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - invalidation_started)
+                       .count());
     span.attribute("recode.source.task_invalidated_function_count", invalidated_count);
     span.result("bounded_page_invalidated");
 }

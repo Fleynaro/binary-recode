@@ -810,6 +810,14 @@ public:
         return connection;
     }
 
+    /// Reports whether this handle addresses the process-local shared in-memory database.
+    [[nodiscard]] bool is_in_memory() const noexcept { return location_.in_memory; }
+
+    /// Opens one bounded read-only peer for this exact database identity, with mmap disabled.
+    [[nodiscard]] core::Result<std::shared_ptr<SqliteConnection>> open_readonly_peer() const {
+        return open_readonly(location_, false, std::uint64_t{0});
+    }
+
     /// Closes the owned SQLite connection, deferring finalization when active statements still borrow it.
     ~SqliteConnection() {
         {
