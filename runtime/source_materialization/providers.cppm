@@ -2054,6 +2054,16 @@ public:
         return records;
     }
 
+    /// Loads indexed section-part records for one owner above a retained part boundary.
+    [[nodiscard]] auto source_file_records_for_artifact_owner_after_part(std::string_view owner_id,
+                                                                         std::uint32_t part_index) const {
+        if (!dependency_index_)
+            return core::Result<std::vector<recode::runtime::decompilation_index::SourceFileIndexRecord>>{
+                std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                  "Source-file index provider is unavailable"))};
+        return dependency_index_->source_file_records_for_artifact_owner_after_part(owner_id, part_index);
+    }
+
     [[nodiscard]] core::Result<recode::runtime::decompilation_index::SourceFilePublicationPreparation>
     prepare_publication(const core::SourceFileIdentity& identity, std::string_view relative_path,
                         std::uint64_t requested_generation, std::uint64_t project_revision) const {
@@ -2178,6 +2188,14 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Source-file index provider is unavailable"));
         return dependency_index_->remove_source_file(identity);
+    }
+
+    /// Removes one bounded batch of source-file index rows in a single transaction.
+    [[nodiscard]] core::Result<void> remove_files(std::span<const core::SourceFileIdentity> identities) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Source-file index provider is unavailable"));
+        return dependency_index_->remove_source_files(identities);
     }
 
     [[nodiscard]] auto source_file_index_summary() const {
@@ -3058,14 +3076,15 @@ public:
 
     /// Streams an artifact under `<project>/recode` without retaining a second complete output copy.
     [[nodiscard]] core::Result<bool>
-    publish_stream(std::string_view relative_path, const std::function<void(std::ostream&)>& produce) const {
+    publish_stream(std::string_view relative_path, const std::function<void(std::ostream&)>& produce,
+                   const std::function<core::Result<bool>()>& publication_gate = {}) const {
         if (!produce)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                       "Generated artifact publication requires a writer"));
         const auto target = resolve_target(relative_path, true);
         if (!target)
             return std::unexpected(target.error());
-        return GeneratedSourceFilePublisher::publish_stream(*target, produce);
+        return GeneratedSourceFilePublisher::publish_stream(*target, produce, publication_gate);
     }
 
     /// Removes one artifact under `<project>/recode`; missing files are a successful no-op.

@@ -3,6 +3,7 @@
 module;
 
 #include <zstd.h>
+#include <nlohmann/json.hpp>
 
 export module recode.runtime.decompilation_index.index;
 
@@ -42,6 +43,70 @@ namespace core = recode::core;
                                                  "Runtime dependency database contains an invalid " +
                                                      std::string(label)));
     return value;
+}
+
+/// Serializes optional source-artifact metadata into a stable, bounded SQLite text value.
+[[nodiscard]] core::Result<std::string> serialize_artifact_metadata(
+    const std::optional<core::SourceFileArtifactMetadata>& metadata) {
+    if (!metadata)
+        return std::string{"{}"};
+    const auto& value = *metadata;
+    if (value.kind.empty() || value.kind.size() > 128U || value.owner_id.empty() || value.owner_id.size() > 4096U ||
+        value.artifact_name.empty() || value.artifact_name.size() > 4096U || value.address_space.empty() ||
+        value.address_space.size() > 4096U || value.range_begin_offset >= value.range_end_offset ||
+        value.part_index == 0U || value.part_count < value.part_index || value.part_count > 16'384U)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Source artifact metadata is outside its supported bounds"));
+    const nlohmann::json json{{"kind", value.kind},
+                              {"ownerId", value.owner_id},
+                              {"artifactName", value.artifact_name},
+                              {"addressSpace", value.address_space},
+                              {"ownerStartOffset", value.owner_start_offset},
+                              {"rangeBeginOffset", value.range_begin_offset},
+                              {"rangeEndOffset", value.range_end_offset},
+                              {"partIndex", value.part_index},
+                              {"partCount", value.part_count}};
+    return json.dump();
+}
+
+/// Parses and validates optional source-artifact metadata read from the generic source-file state row.
+[[nodiscard]] core::Result<std::optional<core::SourceFileArtifactMetadata>>
+parse_artifact_metadata(std::string_view text) {
+    const auto json = nlohmann::json::parse(text, nullptr, false);
+    if (json.is_discarded() || !json.is_object())
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Runtime source-file artifact metadata is malformed"));
+    if (json.empty())
+        return std::optional<core::SourceFileArtifactMetadata>{};
+    if (!json.contains("kind") || !json["kind"].is_string() || !json.contains("ownerId") ||
+        !json["ownerId"].is_string() || !json.contains("artifactName") || !json["artifactName"].is_string() ||
+        !json.contains("addressSpace") || !json["addressSpace"].is_string() ||
+        !json.contains("ownerStartOffset") || !json["ownerStartOffset"].is_number_unsigned() ||
+        !json.contains("rangeBeginOffset") || !json["rangeBeginOffset"].is_number_unsigned() ||
+        !json.contains("rangeEndOffset") || !json["rangeEndOffset"].is_number_unsigned() ||
+        !json.contains("partIndex") || !json["partIndex"].is_number_unsigned() ||
+        !json.contains("partCount") || !json["partCount"].is_number_unsigned())
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Runtime source-file artifact metadata has missing fields"));
+    core::SourceFileArtifactMetadata result;
+    result.kind = json["kind"].get<std::string>();
+    result.owner_id = json["ownerId"].get<std::string>();
+    result.artifact_name = json["artifactName"].get<std::string>();
+    result.address_space = json["addressSpace"].get<std::string>();
+    result.owner_start_offset = json["ownerStartOffset"].get<std::uint64_t>();
+    result.range_begin_offset = json["rangeBeginOffset"].get<std::uint64_t>();
+    result.range_end_offset = json["rangeEndOffset"].get<std::uint64_t>();
+    const auto part_index = json["partIndex"].get<std::uint64_t>();
+    const auto part_count = json["partCount"].get<std::uint64_t>();
+    if (result.kind.empty() || result.kind.size() > 128U || result.owner_id.empty() || result.owner_id.size() > 4096U ||
+        result.artifact_name.empty() || result.artifact_name.size() > 4096U || result.address_space.empty() ||
+        result.address_space.size() > 4096U || result.range_begin_offset >= result.range_end_offset ||
+        part_index == 0U || part_index > 16'384U || part_count < part_index || part_count > 16'384U)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Runtime source-file artifact metadata is outside its bounds"));
+    result.part_index = static_cast<std::uint32_t>(part_index);
+    result.part_count = static_cast<std::uint32_t>(part_count);
+    return std::optional<core::SourceFileArtifactMetadata>{std::move(result)};
 }
 
 /// Converts a dependency entity discriminator to its stable SQLite spelling.
@@ -846,6 +911,8 @@ struct SourceFileIndexRecord final {
     core::SourceDependencyCoverage dependency_coverage{core::SourceDependencyCoverage::unknown};
     /// Whether publication was interrupted before the dependency snapshot was committed.
     bool pending{};
+    /// Optional generic metadata that describes the byte range or owner represented by this artifact.
+    std::optional<core::SourceFileArtifactMetadata> artifact_metadata;
 };
 
 /// O(1) project-level publication health maintained by source-file state triggers.
@@ -1966,6 +2033,11 @@ public:
             file.content_digest.empty())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Source-file index snapshot is missing identity, path, generation, or digest"));
+        const auto artifact_metadata_json = dependency_index_detail::serialize_artifact_metadata(file.artifact_metadata);
+        if (!artifact_metadata_json)
+            return std::unexpected(artifact_metadata_json.error());
+        const auto artifact_owner_id = file.artifact_metadata ? file.artifact_metadata->owner_id : std::string{};
+        const auto artifact_part_index = file.artifact_metadata ? file.artifact_metadata->part_index : 0U;
         std::optional<dependency_index_detail::SerializedSourceMap> stored_source_map;
         if (!file.source_map.empty()) {
             auto encoded_map = dependency_index_detail::serialize_source_map(file);
@@ -2217,16 +2289,21 @@ public:
         }
         const auto state = connection_->execute_cached(
             "INSERT INTO source_file_state(project_id,source_id,relative_path,generation,project_revision,"
-            "content_digest,dependency_coverage,publication_state,updated_at_ms) VALUES(?,?,?,?,?,?,?, 'current',?) "
+            "content_digest,dependency_coverage,publication_state,updated_at_ms,artifact_metadata_json,"
+            "artifact_owner_id,artifact_part_index) "
+            "VALUES(?,?,?,?,?,?,?, 'current',?,?,?,?) "
             "ON CONFLICT(project_id,source_id) DO UPDATE SET relative_path=excluded.relative_path,"
             "generation=excluded.generation,project_revision=excluded.project_revision,content_digest=excluded.content_digest,"
-            "dependency_coverage=excluded.dependency_coverage,publication_state='current',updated_at_ms=excluded.updated_at_ms "
+            "dependency_coverage=excluded.dependency_coverage,publication_state='current',updated_at_ms=excluded.updated_at_ms,"
+            "artifact_metadata_json=excluded.artifact_metadata_json,artifact_owner_id=excluded.artifact_owner_id,"
+            "artifact_part_index=excluded.artifact_part_index "
             "WHERE source_file_state.generation<=excluded.generation AND "
             "source_file_state.project_revision<=excluded.project_revision;",
-            std::array<std::string, 8>{project_id_, identity.id, file.relative_path,
+            std::array<std::string, 11>{project_id_, identity.id, file.relative_path,
                                       std::to_string(generation), std::to_string(file.project_revision),
                                       file.content_digest, std::string{source_coverage_name(file.dependency_coverage)},
-                                      std::to_string(now_milliseconds())});
+                                      std::to_string(now_milliseconds()), *artifact_metadata_json, artifact_owner_id,
+                                      std::to_string(artifact_part_index)});
         if (!state)
             return std::unexpected(state.error());
         if (const auto removed = connection_->execute_cached(
@@ -2648,24 +2725,27 @@ public:
                                                      "Source-file state lookup requires a stable identity"));
         std::scoped_lock lock{mutex_};
         const auto rows = connection_->query_text_rows(
-            "SELECT relative_path,generation,project_revision,content_digest,dependency_coverage,publication_state "
+            "SELECT relative_path,generation,project_revision,content_digest,dependency_coverage,publication_state,"
+            "artifact_metadata_json "
             "FROM source_file_state WHERE project_id=? AND source_id=?;",
             std::array<std::string, 2>{project_id_, identity.id});
         if (!rows)
             return std::unexpected(rows.error());
         if (rows->empty())
             return std::optional<SourceFileIndexRecord>{};
-        if (rows->size() != 1U || rows->front().size() != 6U)
+        if (rows->size() != 1U || rows->front().size() != 7U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "Source-file state lookup returned a malformed row"));
         const auto generation = dependency_index_detail::parse_u64(rows->front()[1], "source generation");
         const auto revision = dependency_index_detail::parse_u64(rows->front()[2], "source revision");
         const auto coverage = parse_source_coverage(rows->front()[4]);
-        if (!generation || !revision || !coverage)
-            return std::unexpected(!generation ? generation.error() : !revision ? revision.error() : coverage.error());
+        const auto metadata = dependency_index_detail::parse_artifact_metadata(rows->front()[6]);
+        if (!generation || !revision || !coverage || !metadata)
+            return std::unexpected(!generation ? generation.error() : !revision ? revision.error() :
+                                   !coverage ? coverage.error() : metadata.error());
         return std::optional<SourceFileIndexRecord>{SourceFileIndexRecord{
             identity, rows->front()[0], *generation, *revision, rows->front()[3], *coverage,
-            rows->front()[5] == "pending"}};
+            rows->front()[5] == "pending", *metadata}};
     }
 
     /// Returns linker identities from the exact currently published source-file generation.
@@ -3426,7 +3506,7 @@ public:
             values.push_back(identities[index].id);
         }
         sql += ") SELECT s.source_id,s.relative_path,s.generation,s.project_revision,s.content_digest,"
-               "s.dependency_coverage,s.publication_state FROM source_file_state AS s JOIN requested AS r ON "
+               "s.dependency_coverage,s.publication_state,s.artifact_metadata_json FROM source_file_state AS s JOIN requested AS r ON "
                "r.source_id=s.source_id WHERE s.project_id=? ORDER BY s.source_id;";
         values.push_back(project_id_);
         std::scoped_lock lock{mutex_};
@@ -3441,16 +3521,18 @@ public:
         std::vector<SourceFileIndexRecord> records;
         records.reserve(rows->size());
         for (const auto& row : *rows) {
-            if (row.size() != 7U)
+            if (row.size() != 8U)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                          "Source-file snapshot batch returned a malformed row"));
             const auto generation = dependency_index_detail::parse_u64(row[2], "source generation");
             const auto revision = dependency_index_detail::parse_u64(row[3], "source revision");
             const auto coverage = parse_source_coverage(row[5]);
-            if (!generation || !revision || !coverage)
-                return std::unexpected(!generation ? generation.error() : !revision ? revision.error() : coverage.error());
+            const auto metadata = dependency_index_detail::parse_artifact_metadata(row[7]);
+            if (!generation || !revision || !coverage || !metadata)
+                return std::unexpected(!generation ? generation.error() : !revision ? revision.error() :
+                                       !coverage ? coverage.error() : metadata.error());
             records.push_back(SourceFileIndexRecord{core::SourceFileIdentity{row[0]}, row[1], *generation, *revision,
-                                                    row[4], *coverage, row[6] == "pending"});
+                                                    row[4], *coverage, row[6] == "pending", *metadata});
         }
         return records;
     }
@@ -3480,7 +3562,7 @@ public:
             values.push_back(identities[index].id);
         }
         sql += ") SELECT s.source_id,s.relative_path,s.generation,s.project_revision,s.content_digest,"
-               "s.dependency_coverage,s.publication_state FROM source_file_state AS s JOIN requested AS r ON "
+               "s.dependency_coverage,s.publication_state,s.artifact_metadata_json FROM source_file_state AS s JOIN requested AS r ON "
                "r.source_id=s.source_id WHERE s.project_id=? ORDER BY s.source_id;";
         values.push_back(project_id_);
         std::scoped_lock lock{mutex_};
@@ -3491,18 +3573,94 @@ public:
         std::vector<SourceFileIndexRecord> records;
         records.reserve(rows->size());
         for (const auto& row : *rows) {
-            if (row.size() != 7U)
+            if (row.size() != 8U)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                          "Optional source-file snapshot batch returned a malformed row"));
             const auto generation = dependency_index_detail::parse_u64(row[2], "source generation");
             const auto revision = dependency_index_detail::parse_u64(row[3], "source revision");
             const auto coverage = parse_source_coverage(row[5]);
-            if (!generation || !revision || !coverage)
-                return std::unexpected(!generation ? generation.error() : !revision ? revision.error() : coverage.error());
+            const auto metadata = dependency_index_detail::parse_artifact_metadata(row[7]);
+            if (!generation || !revision || !coverage || !metadata)
+                return std::unexpected(!generation ? generation.error() : !revision ? revision.error() :
+                                       !coverage ? coverage.error() : metadata.error());
             records.push_back(SourceFileIndexRecord{core::SourceFileIdentity{row[0]}, row[1], *generation, *revision,
-                                                    row[4], *coverage, row[6] == "pending"});
+                                                    row[4], *coverage, row[6] == "pending", *metadata});
         }
         return records;
+    }
+
+    /// Loads the bounded stale MASM part records for one artifact owner through its generic source-file index.
+    /// The owner/part index is selective and indexed; results are capped by the MASM section-part safety limit.
+    [[nodiscard]] core::Result<std::vector<SourceFileIndexRecord>>
+    source_file_records_for_artifact_owner_after_part(std::string_view owner_id, std::uint32_t part_index) const {
+        constexpr std::size_t maximum_section_parts{16'384U};
+        if (owner_id.empty() || owner_id.size() > 4096U || part_index > maximum_section_parts)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Artifact-owner lookup requires a valid owner and part index"));
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(
+            "SELECT source_id,relative_path,generation,project_revision,content_digest,dependency_coverage,"
+            "publication_state,artifact_metadata_json FROM source_file_state "
+            "WHERE project_id=? AND artifact_owner_id<>'' AND artifact_owner_id=? AND artifact_part_index>? "
+            "ORDER BY artifact_part_index,source_id LIMIT ?;",
+            std::array<std::string, 4>{project_id_, std::string{owner_id}, std::to_string(part_index),
+                                       std::to_string(maximum_section_parts + 1U)});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() > maximum_section_parts)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Artifact owner exceeds the indexed MASM part limit"));
+        std::vector<SourceFileIndexRecord> records;
+        records.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 8U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Artifact-owner source-file row has an invalid shape"));
+            const auto generation = dependency_index_detail::parse_u64(row[2], "source generation");
+            const auto revision = dependency_index_detail::parse_u64(row[3], "source revision");
+            const auto coverage = parse_source_coverage(row[5]);
+            const auto metadata = dependency_index_detail::parse_artifact_metadata(row[7]);
+            if (!generation || !revision || !coverage || !metadata)
+                return std::unexpected(!generation ? generation.error() : !revision ? revision.error() :
+                                       !coverage ? coverage.error() : metadata.error());
+            records.push_back(SourceFileIndexRecord{core::SourceFileIdentity{row[0]}, row[1], *generation, *revision,
+                                                    row[4], *coverage, row[6] == "pending", *metadata});
+        }
+        return records;
+    }
+
+    /// Removes a bounded set of source-file rows and their semantic/indexed children in one SQLite transaction.
+    [[nodiscard]] core::Result<void> remove_source_files(std::span<const core::SourceFileIdentity> identities) {
+        constexpr std::size_t maximum_batch_size{500U};
+        if (identities.empty() || identities.size() > maximum_batch_size ||
+            std::ranges::any_of(identities, [](const auto& identity) {
+                return identity.id.empty() || identity.id.size() > 4096U;
+            }) || std::set<core::SourceFileIdentity>(identities.begin(), identities.end()).size() != identities.size())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Source-file removal requires 1 to 500 distinct identities"));
+        std::scoped_lock lock{mutex_};
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        std::string placeholders;
+        placeholders.reserve(identities.size() * 2U);
+        std::vector<std::string> values{project_id_};
+        values.reserve(identities.size() + 1U);
+        for (const auto& identity : identities) {
+            if (!placeholders.empty())
+                placeholders.push_back(',');
+            placeholders.push_back('?');
+            values.push_back(identity.id);
+        }
+        for (const auto table : {"source_file_dependencies", "source_file_function_linkages",
+                                 "source_file_global_linkages", "source_file_maps", "source_file_state"}) {
+            const auto removed = connection_->execute_cached(
+                std::string{"DELETE FROM "} + table + " WHERE project_id=? AND source_id IN (" + placeholders + ");",
+                values);
+            if (!removed)
+                return std::unexpected(removed.error());
+        }
+        return transaction->commit();
     }
 
     /// Resolves every source-file record currently indexed at one exact project-relative path.
@@ -5002,7 +5160,10 @@ private:
                 "source_id TEXT NOT NULL,relative_path TEXT NOT NULL,generation INTEGER NOT NULL,project_revision INTEGER NOT NULL,"
                 "content_digest TEXT NOT NULL,dependency_coverage TEXT NOT NULL CHECK(dependency_coverage IN "
                 "('complete','partial','unknown')),publication_state TEXT NOT NULL CHECK(publication_state IN "
-                "('pending','current')),updated_at_ms INTEGER NOT NULL,PRIMARY KEY(project_id,source_id));"
+                "('pending','current')),updated_at_ms INTEGER NOT NULL,artifact_metadata_json TEXT NOT NULL DEFAULT '{}',"
+                "artifact_owner_id TEXT NOT NULL DEFAULT '',artifact_part_index INTEGER NOT NULL DEFAULT 0 "
+                "CHECK(artifact_part_index>=0),"
+                "PRIMARY KEY(project_id,source_id));"
                 "CREATE TABLE IF NOT EXISTS source_file_maps(project_id TEXT NOT NULL,source_id TEXT NOT NULL,"
                 "generation INTEGER NOT NULL,entry_count INTEGER NOT NULL CHECK(entry_count BETWEEN 1 AND 250000),"
                 "payload TEXT NOT NULL,PRIMARY KEY(project_id,source_id,generation),"
@@ -5167,18 +5328,23 @@ private:
                     core::DiagnosticCode::projection_failure,
                     "Source-file index summary is missing for a populated project; recreate this development project"));
             if (const auto recorded = connection_->execute_cached(
-                    "INSERT INTO runtime_schema_versions(component,version) VALUES('source_file_index_summary',1); ");
+                "INSERT INTO runtime_schema_versions(component,version) VALUES('source_file_index_summary',3); ");
                 !recorded)
                 return std::unexpected(recorded.error());
         } else {
             const auto stored = dependency_index_detail::parse_u64(summary_version->front().front(),
                                                                     "source-file index summary version");
-            if (!stored || *stored != 1U)
+            if (!stored || *stored != 3U)
                 return std::unexpected(stored ? core::Error::make(
                                                    core::DiagnosticCode::projection_failure,
-                                                   "Runtime source-file summary schema is not supported")
+                                                   "Runtime source-file index schema is not supported; recreate this development project")
                                              : stored.error());
         }
+        if (const auto indexed = connection_->execute(
+                "CREATE INDEX IF NOT EXISTS source_file_state_artifact_owner_parts ON source_file_state(project_id,"
+                "artifact_owner_id,artifact_part_index,source_id) WHERE artifact_owner_id<>'';");
+            !indexed)
+            return std::unexpected(indexed.error());
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
         return {};

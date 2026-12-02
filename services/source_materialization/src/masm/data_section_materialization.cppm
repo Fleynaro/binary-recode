@@ -7,6 +7,8 @@ import recode.core.address;
 import recode.core.data_type;
 import recode.core.diagnostics;
 import recode.core.memory_region;
+import recode.core.source_materialization;
+import recode.core.digest;
 import recode.services.source_materialization.type_rendering;
 
 export namespace recode::source_materialization::masm::data_sections {
@@ -16,6 +18,22 @@ namespace cpp_materialization = recode::services::source_materialization;
 /// Maximum captured bytes in one independently materialized PE data region.
 inline constexpr std::size_t maximum_section_bytes{64U * 1024U * 1024U};
 inline constexpr std::size_t preferred_data_chunk_bytes{4U * 1024U};
+inline constexpr std::string_view section_part_source_identity_prefix{"masm-data-section-part-v1:"};
+
+/// Builds the generic source-index identity for one stable section owner and one one-based output part.
+[[nodiscard]] inline core::Result<core::SourceFileIdentity>
+section_part_source_identity(std::string_view owner_id, std::uint32_t part_index) {
+    if (owner_id.empty() || owner_id.size() > 4096U || part_index == 0U || part_index > 16'384U)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "MASM source-part identity has an invalid owner or index"));
+    return core::SourceFileIdentity{std::string{section_part_source_identity_prefix} +
+                                    core::sha256_digest_hex(owner_id) + ":" + std::to_string(part_index)};
+}
+
+/// Identifies generic source-index records that belong to a standalone MASM section part.
+[[nodiscard]] inline bool is_section_part_source_identity(const core::SourceFileIdentity& identity) noexcept {
+    return identity.id.starts_with(section_part_source_identity_prefix);
+}
 
 /// One half-open section-relative extent that a generated part must keep intact.
 struct SectionChunkBoundary final {
@@ -231,6 +249,8 @@ struct Symbol final {
     /// Canonical type identity and recovered extent for readable global-layout comments.
     std::string data_type_id;
     std::uint32_t data_size{};
+    /// Stable project identity for the emitted global symbol; empty for non-project synthetic labels.
+    std::string entity_id;
 };
 
 /// One selected typed Listing root that has no generated C++ global definition.
@@ -315,6 +335,8 @@ struct Relocation final {
     SymbolKind target_kind{SymbolKind::global};
     std::string target_display_name;
     std::int64_t addend{};
+    /// Stable semantic target whose linker identity is emitted by this relocation, when known.
+    std::string target_entity_id;
 };
 
 /// One known import address-table cell whose original bytes are intentionally retained in this milestone.
@@ -323,6 +345,8 @@ struct ImportSlot final {
     std::uint8_t width{};
     std::string library_name;
     std::string api_name;
+    /// Stable imported symbol/function identity whose name is emitted in the import annotation.
+    std::string target_entity_id;
 };
 
 /// A reference-proven pointer field whose target is not yet available as a linkable symbol.
@@ -330,6 +354,8 @@ struct UnresolvedReferenceField final {
     std::uint64_t offset{};
     std::uint8_t width{};
     std::string description;
+    /// Stable project target identity retained even when a usable linker name is unavailable.
+    std::string target_entity_id;
 };
 
 /// All bounded facts required to render one initialized data-like region.

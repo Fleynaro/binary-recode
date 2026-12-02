@@ -126,9 +126,11 @@ public:
     /// A failing producer leaves the current destination untouched and removes its temporary file.
     /// @param path Destination selected by the source generation workflow.
     /// @param produce Bounded writer for one candidate artifact.
-    /// @return True when bytes changed and were replaced, false when the existing file already matched.
+    /// @param publication_gate Optional currentness check run after staging and before atomic replacement.
+    /// @return True when bytes changed and were replaced; false when identical or rejected by the currentness gate.
     [[nodiscard]] static core::Result<bool>
-    publish_stream(const std::filesystem::path& path, const std::function<void(std::ostream&)>& produce) {
+    publish_stream(const std::filesystem::path& path, const std::function<void(std::ostream&)>& produce,
+                   const std::function<core::Result<bool>()>& publication_gate = {}) {
         telemetry::Span span{"source.runtime.file.publish", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "source"};
         const auto started_at = std::chrono::steady_clock::now();
@@ -190,6 +192,18 @@ public:
                                                               std::string{exception.what()});
         } catch (...) {
             return fail_and_cleanup("produce_temporary", "Generated source producer failed with an unknown error");
+        }
+
+        if (publication_gate) {
+            const auto allowed = publication_gate();
+            if (!allowed)
+                return fail_and_cleanup("publication_gate", allowed.error().message);
+            if (!*allowed) {
+                cleanup_temporary();
+                span.attribute("recode.source.runtime.file.changed", false);
+                span.result("superseded_before_replace");
+                return false;
+            }
         }
 
         const bool destination_exists = std::filesystem::exists(path, filesystem_error);

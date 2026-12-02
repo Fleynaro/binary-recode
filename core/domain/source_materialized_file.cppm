@@ -41,6 +41,8 @@ struct SourceMaterializedFile final {
     std::vector<SourceMaterializationFunctionLinkage> function_linkages;
     /// Global linker identities emitted from the same ABI/source generation, used by MASM companions.
     std::vector<SourceMaterializationGlobalLinkage> global_linkages;
+    /// Optional generic artifact ownership/range metadata persisted alongside this file's source-index snapshot.
+    std::optional<SourceFileArtifactMetadata> artifact_metadata;
 };
 
 } // namespace recode::core

@@ -262,6 +262,8 @@ struct DataSectionFunctionTarget final {
     std::string link_name;
     std::string display_name;
     std::uint64_t addend{}; ///< Offset from the materialized function entry for a proven interior code target.
+    /// Stable project function identity used for the source impact edge.
+    std::string entity_id;
 };
 
 /// Indexed symbol facts used to construct an import slot for a data-section reference.
@@ -388,7 +390,12 @@ struct DataSectionReferencePlan final {
                 if (api.empty())
                     api = first.location_name.empty() ? first.target_entity : first.location_name;
                 if (pointer_size <= section_size - source_offset)
-                    plan.import_slots.push_back({source_offset, pointer_size, std::move(library), std::move(api)});
+                    plan.import_slots.push_back(
+                        {source_offset, pointer_size, std::move(library), std::move(api),
+                         !first.target_entity.empty() ? first.target_entity
+                         : function != nullptr      ? function->entity_id
+                         : external != nullptr      ? external->entity_id
+                                                    : std::string{}});
             } else if (first.target && !first.external) {
                 const auto encoding = read_encoding(cursor, first.target->offset);
                 if (!encoding)
@@ -401,7 +408,7 @@ struct DataSectionReferencePlan final {
                 if (image_base) {
                     plan.relocations.push_back({source_offset, encoding->value().width, encoding->value().encoding,
                                                 image_base->link_name, section_materializer::SymbolKind::global,
-                                                image_base->display_name, 0});
+                                                image_base->display_name, 0, first.target_entity});
                 } else if (function != nullptr && !function->external && !function->link_name.empty()) {
                     if (function->addend <=
                         static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
@@ -410,7 +417,7 @@ struct DataSectionReferencePlan final {
                                                     section_materializer::assembler_link_name(function->link_name),
                                                     section_materializer::SymbolKind::function,
                                                     function->display_name,
-                                                    static_cast<std::int64_t>(function->addend)});
+                                                    static_cast<std::int64_t>(function->addend), function->entity_id});
                     else
                         plan.unresolved_fields.push_back({source_offset, encoding->value().width,
                             "Function interior target offset exceeds the supported relocation range"});
@@ -418,7 +425,8 @@ struct DataSectionReferencePlan final {
                     plan.unresolved_fields.push_back(
                         {source_offset, encoding->value().width,
                          "Function pointer to " + function->display_name +
-                             "; source declaration is not materialized"});
+                             "; source declaration is not materialized",
+                         function->entity_id});
                 } else {
                     const auto owner_match = global_owner_resolver.resolve(*first.target);
                     switch (owner_match.kind) {
@@ -448,7 +456,7 @@ struct DataSectionReferencePlan final {
                             {source_offset, encoding->value().width, encoding->value().encoding,
                              section_materializer::assembler_link_name(owner->link_name),
                              section_materializer::SymbolKind::global, owner->display_name,
-                             static_cast<std::int64_t>(owner_match.owner->second)});
+                             static_cast<std::int64_t>(owner_match.owner->second), owner->entity_id});
                     } else {
                         const auto target_region = target_memory_regions.find(*first.target);
                         if (target_region != target_memory_regions.end() &&
@@ -461,8 +469,8 @@ struct DataSectionReferencePlan final {
                                     {source_offset, encoding->value().width, encoding->value().encoding,
                                      section_materializer::section_address_anchor(
                                          target_region->second.name, target_region->second.file_backed),
-                                     section_materializer::SymbolKind::global, display_name,
-                                     static_cast<std::int64_t>(addend)});
+                                    section_materializer::SymbolKind::global, display_name,
+                                    static_cast<std::int64_t>(addend), first.target_entity});
                                 cursor = group_end;
                                 continue;
                             }
@@ -471,7 +479,8 @@ struct DataSectionReferencePlan final {
                                                                 first.target->offset);
                         plan.unresolved_fields.push_back({
                             source_offset, encoding->value().width,
-                            "Reference: " + target_address + "; no materialized linker owner is available"});
+                            "Reference: " + target_address + "; no materialized linker owner is available",
+                            first.target_entity});
                     }
                 }
             }

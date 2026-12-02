@@ -3242,6 +3242,51 @@ public:
         return {};
     }
 
+    /// Publishes a coordinator's next bounded plan while retaining its active lease so new child tasks can validate
+    /// their parent plan before the coordinator yields. This closes the enqueue/parent-payload race for durable work.
+    [[nodiscard]] core::Result<void> update_running_task_payload(std::int64_t task_id, std::int64_t run_id,
+                                                                  std::string_view lease_owner,
+                                                                  std::string_view payload_json) {
+        if (task_id <= 0 || run_id <= 0 || lease_owner.empty() || payload_json.empty() ||
+            payload_json.size() > 1024U * 1024U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Running task payload update has invalid identity or size"));
+        std::scoped_lock lock{mutex_};
+        auto transaction = task_queue_detail::Transaction::begin(connection_);
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto current = connection_->query_text_rows(
+            "SELECT current_run_id,active_run_id FROM runtime_tasks WHERE task_id=? AND status='running' "
+            "AND lease_owner=?;",
+            std::array<std::string, 2>{std::to_string(task_id), std::string{lease_owner}});
+        if (!current || current->size() != 1U || current->front().size() != 2U)
+            return std::unexpected(current ? core::Error::make(core::DiagnosticCode::conflict,
+                                                               "Running task no longer owns its payload lease")
+                                           : current.error());
+        const auto current_run = task_queue_detail::parse_i64(current->front()[0], "current task run identity");
+        const auto active_run = task_queue_detail::parse_i64(current->front()[1], "active task run identity");
+        if (!current_run || !active_run)
+            return std::unexpected(!current_run ? current_run.error() : active_run.error());
+        if (*current_run != run_id || *active_run != run_id)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "A newer task run superseded this payload update"));
+        const auto updated = connection_->execute_cached(
+            "UPDATE runtime_tasks SET payload_json=?,updated_at_ms=? WHERE task_id=? AND status='running' "
+            "AND current_run_id=? AND active_run_id=? AND lease_owner=?;",
+            std::array<std::string, 6>{std::string{payload_json},
+                                      std::to_string(task_queue_detail::now_milliseconds()),
+                                      std::to_string(task_id), std::to_string(run_id), std::to_string(run_id),
+                                      std::string{lease_owner}});
+        if (!updated)
+            return std::unexpected(updated.error());
+        if (*updated != 1)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Running task lost its lease before payload persistence"));
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        return {};
+    }
+
     /// Returns the most recent bounded run history for one task.
     /// @param task_id Stable logical task identity.
     /// @param limit Maximum retained run rows, bounded to fifty.

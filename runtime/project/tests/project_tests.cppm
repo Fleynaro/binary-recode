@@ -1985,7 +1985,8 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
     session->set_generated_masm_data_section_task_publisher(
         [&](const core::MemoryRegion& region, std::string_view artifact_name, std::uint64_t revision,
             std::string_view fingerprint, std::uint32_t part_index, std::uint32_t part_count,
-            std::optional<std::pair<std::uint64_t, std::uint64_t>> part_range, std::stop_token stop)
+            std::optional<std::pair<std::uint64_t, std::uint64_t>> part_range,
+            const std::function<core::Result<bool>()>& publication_gate, std::stop_token stop)
             -> core::Result<std::vector<std::pair<std::uint64_t, std::uint64_t>>> {
             EXPECT_TRUE(is_data_like(region));
             EXPECT_FALSE(artifact_name.empty());
@@ -1994,6 +1995,17 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
             EXPECT_EQ(revision, expected_revision);
             EXPECT_FALSE(fingerprint.empty());
             EXPECT_FALSE(stop.stop_requested());
+            if (part_index != 0U || part_count != 0U) {
+                if (!publication_gate)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "MASM part publication gate is missing"));
+                const auto current_plan = publication_gate();
+                if (!current_plan)
+                    return std::unexpected(current_plan.error());
+                if (!*current_plan)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                             "MASM section plan changed during test publication"));
+            }
             const auto section_size = region.range.end.offset - region.range.start.offset + 1U;
             if (part_index == 0U && part_count == 0U && !part_range) {
                 const auto midpoint = section_size / 2U;

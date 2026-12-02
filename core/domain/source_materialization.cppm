@@ -43,6 +43,30 @@ struct SourceMaterializationGlobalLinkage final {
     std::string diagnostic;
 };
 
+/// Optional bounded metadata for a generated source artifact that owns a byte range of a project memory region.
+/// The generic source-file index persists this with the file state so background refreshes can recover an artifact's
+/// owner and compare its previous range with a newly planned range without a separate artifact index.
+struct SourceFileArtifactMetadata final {
+    /// Stable artifact family spelling, such as `masm_data_section_part`.
+    std::string kind;
+    /// Stable project owner identity, such as the mapped memory-region ID.
+    std::string owner_id;
+    /// Name used to address sibling artifacts, such as the root assembler filename stem.
+    std::string artifact_name;
+    /// Address-space name containing the owned region.
+    std::string address_space;
+    /// Start address of the full owner region.
+    std::uint64_t owner_start_offset{};
+    /// Half-open owner-relative range represented by this file.
+    std::uint64_t range_begin_offset{};
+    /// Exclusive end of the half-open owner-relative range represented by this file.
+    std::uint64_t range_end_offset{};
+    /// One-based artifact part index.
+    std::uint32_t part_index{};
+    /// Number of parts in the owner's current generation.
+    std::uint32_t part_count{};
+};
+
 /// Identifies a semantic project entity kind shared by source files and native dependency extraction.
 enum class SourceDependencyEntityKind : std::uint8_t {
     function, ///< A function identity whose declaration or generated body is used by this file.
