@@ -332,7 +332,7 @@ make_nested_generation(std::uint64_t task_id, std::string second_field = "field:
     return {std::move(artifact), std::move(dependencies)};
 }
 
-/// Verifies native publication and queue completion are atomic, then checks RPC projections survive a sidecar reopen.
+/// Verifies atomic artifact publication, sidecar recovery, and invalidation after the function input fingerprint changes.
 TEST(RuntimeDependencyIndex, AtomicPublicationCompletesTheClaimedQueueRow) {
     ScopedDependencyIndexDirectory directory{"atomic-publication"};
     auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
@@ -396,10 +396,12 @@ TEST(RuntimeDependencyIndex, AtomicPublicationCompletesTheClaimedQueueRow) {
     EXPECT_NE(restored->value().artifact_json.find("\"rpcArtifact\""), std::string::npos);
 
     const queue::TaskRequest successor{"decompilation", "decompile_function", "function:consumer",
-                                            "function:consumer", R"({"schemaVersion":1})", "input:5", 6U, 10,
-                                            std::nullopt};
+                                       "function:consumer", R"({"schemaVersion":1})", "input:6", 6U, 10,
+                                       std::nullopt};
     const auto queued_successor = (*queue)->enqueue_page(std::span{&successor, 1U});
     ASSERT_TRUE(queued_successor) << (queued_successor ? "" : queued_successor.error().message);
+    ASSERT_EQ(queued_successor->size(), 1U);
+    EXPECT_TRUE(queued_successor->front().new_run);
     const auto invalidated = (*index)->get_artifact("function:consumer", "input:5");
     ASSERT_TRUE(invalidated) << (invalidated ? "" : invalidated.error().message);
     EXPECT_FALSE(invalidated->has_value());

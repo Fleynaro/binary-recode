@@ -64,7 +64,8 @@ struct FunctionRpcContext final {
     std::function<JsonValue(const core::FunctionSnapshot&)> function_summary;
     /// Callback that builds the metadata JSON value for a function.
     std::function<JsonValue(const core::FunctionSnapshot&,
-                            std::shared_ptr<const core::contracts::IProjectQuery>)>
+                            std::shared_ptr<const core::contracts::IProjectQuery>,
+                            std::span<const core::Instruction>)>
         function_metadata;
     /// Callback that converts an instruction into its RPC data-transfer object.
     std::function<JsonValue(const core::Instruction&)> instruction_dto;
@@ -124,7 +125,7 @@ public:
     /// Returns function metadata for one stable function ID.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue function_get(const JsonValue& params) const {
-        return context_.function_metadata(context_.find_function(required_string(params, "functionId")), {});
+        return context_.function_metadata(context_.find_function(required_string(params, "functionId")), {}, {});
     }
 
     /// Generates one bounded page of Ghidra-oracle-style reports, or reports for at most 64 explicit function IDs.
@@ -337,7 +338,7 @@ public:
 
             // A small fixed batch hides durable decompilation waits without creating one thread per function or
             // retaining an unbounded set of in-flight report documents for large projects.
-            constexpr std::size_t maximum_report_workers{4U};
+            constexpr std::size_t maximum_report_workers{16U};
             constexpr std::size_t maximum_in_flight_report_instructions{16'384U};
             const auto hardware_worker_count = static_cast<std::size_t>(std::thread::hardware_concurrency());
             const auto worker_count = selected.empty()
@@ -1565,7 +1566,7 @@ private:
         const auto& function = context_.find_function(legacy_function_id);
         const auto cfg = cfg_get(object({{"functionId", legacy_function_id}}));
         return object({{"deletedAddress", context_.address_string(edited_address)},
-                       {"function", context_.function_metadata(function, {})},
+                       {"function", context_.function_metadata(function, {}, {})},
                        {"instructionVersion", static_cast<std::int64_t>(committed_revision.value)},
                        {"cfg", cfg}});
     }
@@ -2349,19 +2350,6 @@ private:
         RenderedFunctionReport rendered;
         rendered.name = function.name.empty() ? std::format("FUN_{:X}", function.key.entry.offset) : function.name;
         const auto entry = context_.address_string(function.key.entry);
-        // Reuse the report's revision-pinned query across functions. A live query here would create another SQLite
-        // snapshot per report and replay its event-row reads even though the page already owns a consistent snapshot.
-        const auto metadata = context_.function_metadata(function, listing_snapshot);
-        const auto* signature_value = metadata.find("signature");
-        std::string signature = signature_value != nullptr && signature_value->is_string()
-                                    ? signature_value->string()
-                                    : rendered.name;
-        const auto* namespace_value = metadata.find("namespace");
-        const auto namespace_path = namespace_value != nullptr && namespace_value->is_string()
-                                        ? namespace_value->string()
-                                        : function.namespace_name;
-        const auto namespace_name = namespace_path.empty() ? std::string{"Global"} : namespace_path;
-        const auto qualified_name = report_qualified_name(namespace_path, rendered.name);
 
         std::uint64_t body_address_count{};
         std::vector<std::string> body_ranges;
@@ -2405,6 +2393,21 @@ private:
         for (const auto* instruction : owned_instructions)
             generated_source_instructions.push_back(*instruction);
 
+        // The metadata path and source callback share the same bounded instruction view, allowing a source artifact
+        // built for hidden-return metadata to be reused by report rendering without a second listing lookup.
+        const auto report_instruction_span = std::span<const core::Instruction>{generated_source_instructions};
+        const auto metadata = context_.function_metadata(function, listing_snapshot, report_instruction_span);
+        const auto* signature_value = metadata.find("signature");
+        std::string signature = signature_value != nullptr && signature_value->is_string()
+                                    ? signature_value->string()
+                                    : rendered.name;
+        const auto* namespace_value = metadata.find("namespace");
+        const auto namespace_path = namespace_value != nullptr && namespace_value->is_string()
+                                        ? namespace_value->string()
+                                        : function.namespace_name;
+        const auto namespace_name = namespace_path.empty() ? std::string{"Global"} : namespace_path;
+        const auto qualified_name = report_qualified_name(namespace_path, rendered.name);
+
         std::string decompiled_source;
         std::optional<core::FunctionSignature> generated_signature;
         try {
@@ -2440,7 +2443,6 @@ private:
             if (function_name_offset != std::string::npos)
                 signature.insert(function_name_offset, calling_convention + " ");
         }
-
         std::vector<std::pair<const core::Instruction*, std::vector<std::string>>> low_pcode_rows;
         low_pcode_rows.reserve(owned_instructions.size());
         for (const auto* instruction : owned_instructions) {

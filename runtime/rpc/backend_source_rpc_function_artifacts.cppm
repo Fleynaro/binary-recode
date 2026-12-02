@@ -384,7 +384,13 @@ BackendSourceRpcService::preceding_branch_condition_address(const core::Function
 }
 
 [[nodiscard]] source::GeneratedArtifactHandle
-BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapshot& function, const core::Decompilation* supplied_decompilation, bool* cache_hit, std::shared_ptr<const core::contracts::IProjectQuery> project_query, const JsonValue* supplied_durable_envelope, bool queue_missing_when_unavailable, bool force_rebuild_from_durable_input, source::GeneratedFunctionArtifactBuildMode build_mode, std::span<const core::Instruction> supplied_function_instructions) const {
+BackendSourceRpcService::generated_function_artifact(
+    const core::FunctionSnapshot& function, const core::Decompilation* supplied_decompilation, bool* cache_hit,
+    std::shared_ptr<const core::contracts::IProjectQuery> project_query, const JsonValue* supplied_durable_envelope,
+    bool queue_missing_when_unavailable, bool force_rebuild_from_durable_input,
+    source::GeneratedFunctionArtifactBuildMode build_mode,
+    std::span<const core::Instruction> supplied_function_instructions,
+    bool retry_completed_missing_artifact) const {
     if (cache_hit != nullptr)
         *cache_hit = false;
     auto cache_key = build_mode == source::GeneratedFunctionArtifactBuildMode::source_text
@@ -628,7 +634,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                                            refresh_plan.error().message};
             const auto queued = context_.project_state.facade->enqueue_source_materialization_refresh_plan(
                 *refresh_plan, existing_artifact_needs_upgrade, 0, {}, false,
-                context_.source_state.source_revision);
+                context_.source_state.source_revision, {}, retry_completed_missing_artifact);
             if (!queued)
                 throw RpcError{-32001, "Function source could not be queued for " + function_id + ": " +
                                            queued.error().message};
@@ -2090,7 +2096,8 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         }
         const auto artifact = generated_function_artifact(*function->second, nullptr, nullptr, query, nullptr,
                                                           queue_missing_function_artifacts, false,
-                                                          source::GeneratedFunctionArtifactBuildMode::source_text);
+                                                          source::GeneratedFunctionArtifactBuildMode::source_text,
+                                                          {}, queue_missing_function_artifacts);
         if (!artifact || artifact->source.empty())
             throw MissingGeneratedFunctionArtifact{member.entity_id, "implementation"};
         collect_native_local_types(*artifact);

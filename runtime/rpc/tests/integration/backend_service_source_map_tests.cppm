@@ -1736,9 +1736,10 @@ TEST_F(BackendServiceIntegrationTest, SourceBreakpointMappingSeparatesConditionA
     EXPECT_TRUE(refreshed_source.at("changedFiles").array().empty());
     EXPECT_EQ(refreshed_source.at("invalidatedFiles").array().size(), 2U);
     // A project-wide source-tree wait in an earlier test may have left an older artifact on disk. Wait for the
-    // post-refresh task run itself so the source map cannot accidentally validate stale cached output.
+    // post-refresh function artifact and its separate source-file publication so the source map cannot validate a
+    // stale cache entry or observe an admitted-but-unmaterialized layout.
     static_cast<void>(wait_for_function_source_task_after(function_id, previous_source_run_id));
-    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_tree = wait_for_function_source_files(function_id);
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "implementation" && source_file_has_member(candidate, "function", function_id, "definition");
     });

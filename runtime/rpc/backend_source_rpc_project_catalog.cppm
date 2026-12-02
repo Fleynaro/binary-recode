@@ -393,6 +393,40 @@ BackendSourceRpcService::source_callee_function_snapshots_from_identities(const 
         result.insert(result.end(), selected->begin(), selected->end());
         ++query_batches;
     }
+    // Function metadata can recover a missing prototype from the callee's durable native output. Apply those
+    // already-known prototypes to this bounded direct-callee page so callers receive the same pointer boundaries
+    // regardless of whether the callee's indexed FunctionSnapshot already persisted an explicit signature.
+    constexpr std::size_t maximum_cached_callee_signatures{256U};
+    constexpr std::size_t maximum_cached_callee_signature_bytes{2U * 1024U * 1024U};
+    std::size_t cached_signature_count{};
+    std::size_t cached_signature_bytes{};
+    const auto current_source_version = source_version();
+    {
+        const std::scoped_lock signature_cache_lock{recovered_function_signatures_mutex_};
+        for (auto& callee : result) {
+            if (callee.signature || cached_signature_count >= maximum_cached_callee_signatures)
+                continue;
+            const auto cached = context_.source_state.recovered_function_signatures.find(
+                callee.key.entity.value());
+            if (cached == context_.source_state.recovered_function_signatures.end() ||
+                cached->second.source_version != current_source_version || !cached->second.signature)
+                continue;
+            const auto& signature = *cached->second.signature;
+            std::size_t estimate = sizeof(core::FunctionSignature) + signature.parameters.capacity() *
+                                                                        sizeof(core::FunctionParameter) +
+                                   signature.comment.size() + signature.return_type.value().size() +
+                                   signature.calling_convention.name.size() +
+                                   signature.calling_convention.compiler_spec_id.size() + signature.source.size();
+            for (const auto& parameter : signature.parameters)
+                estimate += parameter.name.size() + parameter.type.value().size() + parameter.comment.size() +
+                            parameter.id.size() + parameter.storage.capacity() * sizeof(core::StorageLocation);
+            if (estimate > maximum_cached_callee_signature_bytes - cached_signature_bytes)
+                continue;
+            callee.signature = signature;
+            cached_signature_bytes += estimate;
+            ++cached_signature_count;
+        }
+    }
     std::ranges::sort(result, [](const auto& left, const auto& right) {
         return std::tuple{GeneratedSourceRepository::function_source_name(left), left.key.entity.value()} <
                std::tuple{GeneratedSourceRepository::function_source_name(right), right.key.entity.value()};
@@ -400,6 +434,10 @@ BackendSourceRpcService::source_callee_function_snapshots_from_identities(const 
     span.attribute("recode.source.function.callee_identity_count", static_cast<std::int64_t>(identities.size()));
     span.attribute("recode.source.function.callee_returned_count", static_cast<std::int64_t>(result.size()));
     span.attribute("recode.source.function.callee_snapshot_batches", static_cast<std::int64_t>(query_batches));
+    span.attribute("recode.source.function.cached_callee_signature_count",
+                   static_cast<std::int64_t>(cached_signature_count));
+    span.attribute("recode.source.function.cached_callee_signature_bytes",
+                   static_cast<std::int64_t>(cached_signature_bytes));
     span.result(result.size() == identities.size() ? "refreshed" : "missing_callee_identity");
     return result;
 }

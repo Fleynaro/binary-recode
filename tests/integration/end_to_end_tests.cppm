@@ -849,10 +849,10 @@ protected:
         throw std::runtime_error("Timed out waiting for durable analysis task #" + std::to_string(task_id));
     }
 
-    /// Explicitly prepares every indexed internal function before comparing its report with oracle snapshots.
-    /// @return No value; all scheduled function decompilation/source-refresh work has settled.
-    /// @throws std::runtime_error If indexing or queued function work fails or remains active past five minutes.
-    void wait_for_function_decompilation() {
+    /// Waits until the current analysis revision has a complete indexed function registry.
+    /// Report-page requests schedule only the missing artifacts they need.
+    /// @throws std::runtime_error If function indexing does not settle within five minutes.
+    void wait_for_function_indexing() {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes{5};
         auto queue_status = service().handle("taskQueue/status", object({}));
         const auto indexing_complete = [&] {
@@ -869,58 +869,6 @@ protected:
         if (!indexing_complete())
             throw std::runtime_error("Function indexing did not complete before report generation: " +
                                      queue_status.stringify());
-
-        // The coordinator reconciles the complete registry after it starts. Waiting for the shared queue to become
-        // idle here deadlocks when source-file and MASM tasks keep the queue active while coverage is stale.
-        // Report pages consume durable native artifacts directly, so this explicit operation opts into full-corpus
-        // decompilation without depending on eager C++ file materialization.
-        const auto started = service().handle("taskQueue/startDecompileAll", object({}));
-        const auto task_id = started.at("taskId").integer();
-        bool run_completed{};
-        while (std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{50});
-            queue_status = service().handle("taskQueue/status", object({}));
-            const auto& task = queue_status.at("projectDecompilationTask");
-            if (!task.is_object() || task.at("taskId").integer() != task_id)
-                throw std::runtime_error("Project decompilation coordinator disappeared before report generation");
-            const auto runs = service().handle(
-                "taskQueue/runs", object({{"taskId", task_id}, {"limit", std::int64_t{20}}}));
-            const auto& run_rows = runs.at("runs").array();
-            const auto run = std::ranges::find_if(run_rows, [&](const auto& candidate) {
-                return candidate.at("runId").integer() == task.at("currentRunId").integer();
-            });
-            if (run == run_rows.end())
-                continue;
-            const auto run_state = run->at("status").string();
-            if (run_state == "completed") {
-                run_completed = true;
-                break;
-            }
-            if (run_state == "failed" || run_state == "cancelled" || run_state == "superseded")
-                throw std::runtime_error("Project decompilation failed before report generation: " +
-                                         run->stringify());
-        }
-        if (!run_completed)
-            throw std::runtime_error("Project decompilation did not complete before report generation: " +
-                                     queue_status.stringify());
-        EXPECT_GT(queue_status.at("projectDecompilationTask").at("progressTotal").integer(), 0)
-            << "The coordinator must publish the reconciled function denominator";
-
-        // Reports read durable decompilation artifacts directly. `pendingFunctions == 0` alone can be observed while
-        // the coverage reconciliation is still publishing artifact readiness, so wait for both the current-revision
-        // readiness barrier and an empty pending set. The shared queue also contains unrelated work.
-        queue_status = service().handle("taskQueue/status", object({}));
-        while ((!queue_status.at("decompilationWork").at("ready").boolean() ||
-                queue_status.at("decompilationWork").at("pendingFunctions").integer() != 0) &&
-               std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{50});
-            queue_status = service().handle("taskQueue/status", object({}));
-        }
-        if (!queue_status.at("decompilationWork").at("ready").boolean() ||
-            queue_status.at("decompilationWork").at("pendingFunctions").integer() != 0)
-            throw std::runtime_error("Function source coverage remained incomplete before report generation: " +
-                                     queue_status.stringify());
-
     }
 
     /// Owns the project image used for both the PE and its adjacent analyzer PDB.
@@ -1618,9 +1566,9 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     const auto analysis = start_analysis_when_idle(
         object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
-    wait_for_function_decompilation();
-    // Keep each RPC bounded while the E2E fixture intentionally consumes the complete 356-function corpus for its
-    // oracle snapshots. Production callers can stop after any page without materializing the whole catalog.
+    wait_for_function_indexing();
+    // Keep each RPC bounded while the E2E fixture consumes the complete function corpus for its oracle snapshots.
+    // Each report page queues only its missing artifacts; unrelated analysis and source-file work may continue.
     constexpr std::int64_t function_report_page_size{16};
     JsonValue::Array all_function_reports;
     JsonValue total_local_function_count;
@@ -1645,7 +1593,15 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             request.object().emplace("cursor", *function_cursor);
         const auto page_deadline = std::chrono::steady_clock::now() + std::chrono::minutes{5};
         std::optional<JsonValue> generated_page;
+        JsonValue last_queued_page;
         std::chrono::nanoseconds page_elapsed{};
+        auto retry_delay = std::chrono::milliseconds{50};
+        const auto wait_for_queued_page = [&] {
+            // Report generation is page-scoped; retry the same bounded request instead of waiting for unrelated
+            // project-wide queue items to drain before checking whether these functions are ready.
+            std::this_thread::sleep_for(retry_delay);
+            retry_delay = std::min(retry_delay * 2, std::chrono::milliseconds{500});
+        };
         while (!generated_page && std::chrono::steady_clock::now() < page_deadline) {
             const auto page_started_at = std::chrono::steady_clock::now();
             try {
@@ -1661,33 +1617,29 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                 if (!source_is_queued)
                     generated_page = std::move(candidate_page);
                 else {
-                    while (std::chrono::steady_clock::now() < page_deadline) {
-                        const auto queue_status = service().handle("taskQueue/status", object({}));
-                        const auto& counts = queue_status.at("counts");
-                        if (counts.at("pending").integer() == 0 && counts.at("running").integer() == 0 &&
-                            counts.at("retryWait").integer() == 0)
-                            break;
-                        std::this_thread::sleep_for(std::chrono::milliseconds{50});
-                    }
-                    std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                    last_queued_page = std::move(candidate_page);
+                    wait_for_queued_page();
                 }
             } catch (const std::exception& error) {
                 if (std::string_view{error.what()}.find("Function source is queued for asynchronous generation: ") ==
                     std::string_view::npos)
                     throw;
-                while (std::chrono::steady_clock::now() < page_deadline) {
-                    const auto queue_status = service().handle("taskQueue/status", object({}));
-                    const auto& counts = queue_status.at("counts");
-                    if (counts.at("pending").integer() == 0 && counts.at("running").integer() == 0 &&
-                        counts.at("retryWait").integer() == 0)
-                        break;
-                    std::this_thread::sleep_for(std::chrono::milliseconds{50});
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                wait_for_queued_page();
             }
         }
-        if (!generated_page)
-            throw std::runtime_error("Function-report source generation remained queued past the page deadline");
+        if (!generated_page) {
+            JsonValue::Array queued_function_ids;
+            if (const auto* reports = last_queued_page.find("reports"); reports != nullptr && reports->is_array())
+                for (const auto& report : reports->array())
+                    if (report.at("markdown").string().find(
+                            "<decompilation failed: Function source is queued for asynchronous generation: ") !=
+                        std::string::npos)
+                        queued_function_ids.push_back(report.at("functionId"));
+            const auto queue_status = service().handle("taskQueue/status", object({}));
+            throw std::runtime_error("Function-report source generation remained queued past the page deadline; functions=" +
+                                     JsonValue{std::move(queued_function_ids)}.stringify() +
+                                     "; queue=" + queue_status.stringify());
+        }
         const auto& page = *generated_page;
         EXPECT_LT(page_elapsed, std::chrono::seconds{3})
             << "A bounded function-report page must complete within the 3-second RPC limit";
@@ -2224,7 +2176,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                  filename == "FUN_14000B21C.md" || filename == "FUN_14000B28C.md" ||
                  filename == "FUN_1400049F0.md")
             normalizer = &normalize_unreferenced_global_default_includes;
-        else if (address == "0x140009A08")
+        else if (address == "0x140009A08" || address == "0x14000BD58")
             normalizer = &normalize_guarded_callback_argument_casts;
         else if (address == "0x14000AB08")
             normalizer = &normalize_double_translated_writer_return_cast;

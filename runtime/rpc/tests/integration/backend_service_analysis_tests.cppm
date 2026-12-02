@@ -402,6 +402,9 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     const auto refresh_pdb_function_source = [&](const JsonValue& function) {
         const auto function_id = function.at("id").string();
         static_cast<void>(pdb_test_handle(pdb_service, "source/refreshEntity", object({{"entityId", function_id}})));
+        // Later PDB mutations can invalidate the artifact primed earlier in this scenario. Ensure the current
+        // native generation is durable before waiting for its separate physical source-file publication.
+        static_cast<void>(decompiler_get_when_ready(pdb_service, function_id));
         return wait_for_function_source_files(pdb_service, function_id, std::chrono::seconds{300});
     };
     failure_phase = "refreshing PDB-backed fclose source";

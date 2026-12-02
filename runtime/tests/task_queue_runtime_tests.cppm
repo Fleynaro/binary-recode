@@ -1212,6 +1212,51 @@ TEST(RuntimeTaskQueue, RestartCompletedTaskCreatesRunWithoutCreatingTaskRow) {
     EXPECT_EQ(tasks->size(), 1U);
 }
 
+/// A missing published artifact may retry a completed function task with the same input without changing its payload.
+TEST(RuntimeTaskQueue, MissingArtifactCanRetryCompletedFunctionTask) {
+    ScopedTaskQueueDirectory directory{"missing-function-artifact-retry"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+
+    task_queue::TaskRequest request{.queue_name = "decompilation",
+                                    .task_kind = "decompile_function",
+                                    .deduplication_key = "function-missing-artifact",
+                                    .function_identity = "function-missing-artifact",
+                                    .payload_json = R"({"functionIdentity":"function-missing-artifact"})",
+                                    .input_fingerprint = "project-input-v1",
+                                    .requested_revision = 1U,
+                                    .priority = 10,
+                                    .parameters_json = R"({"functionIdentity":"function-missing-artifact"})"};
+    const auto created = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(created) << (created ? "" : created.error().message);
+    ASSERT_EQ(created->size(), 1U);
+    const auto first_claim = (*store)->claim_next("decompilation", "missing-artifact-worker",
+                                                  std::chrono::seconds{30});
+    ASSERT_TRUE(first_claim) << (first_claim ? "" : first_claim.error().message);
+    ASSERT_TRUE(first_claim->has_value());
+    ASSERT_TRUE((*store)->complete(first_claim->value().task_id, first_claim->value().active_run_id,
+                                   "missing-artifact-worker", "artifact:missing"));
+
+    request.restart_if_terminal = true;
+    request.retry_failed_terminal_only = false;
+    const auto retried = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(retried) << (retried ? "" : retried.error().message);
+    ASSERT_EQ(retried->size(), 1U);
+    EXPECT_EQ(retried->front().task_id, created->front().task_id);
+    EXPECT_TRUE(retried->front().new_run);
+    const auto retried_task = (*store)->read_task(retried->front().task_id);
+    ASSERT_TRUE(retried_task) << (retried_task ? "" : retried_task.error().message);
+    EXPECT_EQ(retried_task->status, "pending");
+    EXPECT_EQ(retried_task->input_fingerprint, "project-input-v1");
+
+    const auto history = (*store)->runs(created->front().task_id);
+    ASSERT_TRUE(history) << (history ? "" : history.error().message);
+    ASSERT_EQ(history->size(), 2U);
+    EXPECT_EQ(history->front().status, "pending");
+    EXPECT_EQ(history->back().status, "completed");
+}
+
 /// A changed input replaces an unclaimed run and closes its history instead of leaving an orphan pending run.
 TEST(RuntimeTaskQueue, ChangedPendingInputSupersedesUnclaimedRun) {
     ScopedTaskQueueDirectory directory{"changed-pending-input"};

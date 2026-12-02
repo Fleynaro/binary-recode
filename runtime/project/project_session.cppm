@@ -1683,7 +1683,8 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
     std::string_view function_identity, std::uint64_t requested_revision, DurableTaskOptions options,
     std::int32_t priority, std::optional<std::int64_t> gate_batch_id = std::nullopt,
     bool restart_if_terminal = false, std::string restart_payload_json = {}, std::string task_name = {},
-    std::uint32_t estimated_work_units = 1U, std::string input_fingerprint = {}) {
+    std::uint32_t estimated_work_units = 1U, std::string input_fingerprint = {},
+    bool retry_completed_terminal = false) {
     return task_queue::TaskRequest{
         .queue_name = "decompilation",
         .task_kind = "decompile_function",
@@ -1697,7 +1698,7 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
         .parameters_json = serialize_function_task_parameters(function_identity),
         .parent_task_id = std::nullopt,
         .restart_if_terminal = restart_if_terminal,
-        .retry_failed_terminal_only = true,
+        .retry_failed_terminal_only = !retry_completed_terminal,
         .restart_payload_json = std::move(restart_payload_json),
         .task_name = task_name.empty() ? decompile_function_task_name(function_identity) : std::move(task_name),
         .estimated_work_units = std::max(1U, estimated_work_units)};
@@ -10095,7 +10096,8 @@ private:
                              bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U,
                              const std::vector<core::SourceFileIdentity>& include_file_seeds = {},
                              const std::vector<core::SourceFileIdentity>& source_file_regeneration_seeds = {},
-                             bool regenerate_masm_companions = true, bool parallel_masm_companions = true) {
+                             bool regenerate_masm_companions = true, bool parallel_masm_companions = true,
+                             bool retry_completed_missing_function_artifacts = false) {
         telemetry::Span span{"project.mutation_refresh.enqueue", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "task_queue"};
         span.attribute("recode.project.id", config_.id.value());
@@ -10276,7 +10278,8 @@ private:
                 impact.direct_function_seeds);
             if (!source_line_counts)
                 return abort_preappend(source_line_counts.error());
-            const auto restart = task_options.force_native_decompilation;
+            const auto restart = task_options.force_native_decompilation ||
+                                 retry_completed_missing_function_artifacts;
             const auto restart_payload = project_session_detail::serialize_task_options(task_options);
             std::vector<task_queue::TaskRequest> requests;
             requests.reserve(impact.direct_function_seeds.size());
@@ -10290,7 +10293,8 @@ private:
                                                                           function_identity),
                     input_fingerprints->contains(function_identity)
                         ? input_fingerprints->at(function_identity)
-                        : std::string{}));
+                        : std::string{},
+                    retry_completed_missing_function_artifacts));
             }
             const auto enqueued = task_queue_->enqueue_page(requests);
             if (!enqueued)
@@ -10358,7 +10362,8 @@ public:
                              bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U,
                              const std::vector<core::SourceFileIdentity>& include_file_seeds = {},
                              const std::vector<core::SourceFileIdentity>& source_file_regeneration_seeds = {},
-                             bool regenerate_masm_companions = true, bool parallel_masm_companions = true) {
+                             bool regenerate_masm_companions = true, bool parallel_masm_companions = true,
+                             bool retry_completed_missing_function_artifacts = false) {
         if (refresh_keys.empty() && direct_refresh_functions.empty() && include_file_seeds.empty() &&
             source_file_regeneration_seeds.empty())
             return {};
@@ -10373,7 +10378,8 @@ public:
             query->current_revision(), {}, refresh_keys, direct_refresh_functions, gate_batch_id,
             project_session_detail::DurableTaskOptions{force_native_decompilation}, priority, false,
             on_functions_queued, restart_existing_tasks, source_overlay_revision, include_file_seeds,
-            source_file_regeneration_seeds, regenerate_masm_companions, parallel_masm_companions);
+            source_file_regeneration_seeds, regenerate_masm_companions, parallel_masm_companions,
+            retry_completed_missing_function_artifacts);
         if (!prepared)
             return std::unexpected(prepared.error());
         if (*gate_batch_id) {

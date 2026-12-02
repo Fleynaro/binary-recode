@@ -2469,7 +2469,8 @@ TEST(RuntimeRpcFunctionReport, ReportsCrossFunctionTailBranchesAsCallees) {
         .find_function = find_function,
         // A stable minimal signature lets this test focus on caller/callee relationship rendering.
         .function_metadata = [](const core::FunctionSnapshot& function,
-                                std::shared_ptr<const core::contracts::IProjectQuery>) {
+                                std::shared_ptr<const core::contracts::IProjectQuery>,
+                                std::span<const core::Instruction>) {
             return object({{"signature", "void " + function.name + "(void)"}});
         },
         .address_string = address_string,

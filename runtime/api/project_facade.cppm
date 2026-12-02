@@ -691,11 +691,12 @@ public:
                                   bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U,
                                   const std::vector<core::SourceFileIdentity>& include_file_seeds = {},
                                   const std::vector<core::SourceFileIdentity>& source_file_regeneration_seeds = {},
-                                  bool regenerate_masm_companions = true, bool parallel_masm_companions = true) const {
+                                  bool regenerate_masm_companions = true, bool parallel_masm_companions = true,
+                                  bool retry_completed_missing_function_artifacts = false) const {
         return session_->enqueue_mutation_refresh(
             refresh_keys, direct_refresh_functions, force_native_decompilation, priority, on_functions_queued,
             restart_existing_tasks, source_overlay_revision, include_file_seeds, source_file_regeneration_seeds,
-            regenerate_masm_companions, parallel_masm_companions);
+            regenerate_masm_companions, parallel_masm_companions, retry_completed_missing_function_artifacts);
     }
 
     /// Translates a materialization service refresh plan into bounded durable runtime queue work.
@@ -706,13 +707,16 @@ public:
     /// @param restart_existing_tasks Whether matching queued work should be restarted at the new source overlay.
     /// @param source_overlay_revision Process-local source generation used to fence stale generated-source work.
     /// @param include_file_seeds Direct files whose dependents must be regenerated.
+    /// @param retry_completed_missing_function_artifacts Whether a missing generated artifact may restart a completed
+    ///        function task without superseding an active task.
     /// @return Success once the plan's bounded work is durably admitted, or a validation/index/queue diagnostic.
     [[nodiscard]] core::Result<void> enqueue_source_materialization_refresh_plan(
         const core::SourceMaterializationRefreshPlan& plan, bool force_native_decompilation = false,
         std::int32_t priority = 0,
         const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
         bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U,
-        const std::vector<core::SourceFileIdentity>& include_file_seeds = {}) const {
+        const std::vector<core::SourceFileIdentity>& include_file_seeds = {},
+        bool retry_completed_missing_function_artifacts = false) const {
         telemetry::Span span{"source.runtime.refresh_plan.enqueue", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "source"};
         constexpr std::size_t maximum_refresh_plan_seeds{500U};
@@ -777,7 +781,8 @@ public:
         }
         const auto admitted = enqueue_decompilation_refresh(
             refresh_keys, plan.function_seeds, force_native_decompilation, priority, on_functions_queued,
-            restart_existing_tasks, source_overlay_revision, include_file_seeds, plan.physical_file_seeds);
+            restart_existing_tasks, source_overlay_revision, include_file_seeds, plan.physical_file_seeds,
+            true, true, retry_completed_missing_function_artifacts);
         if (!admitted) {
             span.fail(admitted.error(), "durable_queue_admission_failed");
             return admitted;

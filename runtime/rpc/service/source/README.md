@@ -152,6 +152,14 @@ function's contiguous key-prefix range with `lower_bound`, so these lookups cost
 O(log M + K) for M project entries and K entries owned by this function instead
 of scanning unrelated functions on every source publication. This adds no
 project-sized temporary index or persistent storage.
+When a direct callee's indexed function snapshot has no explicit ABI signature,
+source construction reuses a signature already recovered for that callee from
+durable native output. This avoids emitting integer call results for a callee
+whose recovered prototype returns a pointer. The enrichment reads only the
+bounded direct-callee page and copies at most 256 cached signatures and 2 MiB
+per generated function artifact; concurrent workers remain bounded by their
+existing lane/report limits. It performs no project-wide scan and retains no
+additional cache or persistent data.
 Dependency-index backfill records function fingerprints and a compact materialization summary without queueing decompilation. On-demand source requests use the durable queue and promote a matching pending function task to interactive priority. Project-wide generation is started explicitly through the persistent task-queue coordinator.
 An indexed mutation admits one `source_refresh` coordinator for its bounded
 batch of semantic entity keys, direct include targets, function seeds, and

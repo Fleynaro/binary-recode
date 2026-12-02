@@ -798,6 +798,8 @@ public:
     /// @param supplied_decompilation Optional precomputed decompilation to reuse for source generation.
     /// @param project_query Optional caller query reused by nested source metadata reads.
     /// @param supplied_function_instructions Optional bounded function-body rows already owned by report generation.
+    /// @param retry_completed_missing_artifact Whether a missing publication artifact may retry a completed native
+    ///        function task without replacing an active run.
     /// @param supplied_durable_envelope Optional envelope owned by the current queue lease; using it avoids waiting
     /// for the same task to finish before its publisher can write the source output.
     /// @param queue_missing_when_unavailable Whether a cache/durable miss should admit asynchronous native work.
@@ -813,7 +815,8 @@ public:
                                 bool force_rebuild_from_durable_input = false,
                                 source::GeneratedFunctionArtifactBuildMode build_mode =
                                     source::GeneratedFunctionArtifactBuildMode::complete,
-                                std::span<const core::Instruction> supplied_function_instructions = {}) const;
+                                std::span<const core::Instruction> supplied_function_instructions = {},
+                                bool retry_completed_missing_artifact = false) const;
 
     /// Reconstructs a minimal core signature from recovered decompiler parameter entries for service mapping.
     /// This keeps legacy signature-less artifacts navigable without retaining a second runtime range algorithm.

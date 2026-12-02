@@ -2054,7 +2054,8 @@ private:
     /// native ABI is available for prototype editing.
     [[nodiscard]] JsonValue function_metadata(
         const core::FunctionSnapshot& function,
-        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
+        std::span<const core::Instruction> report_instructions = {}) const {
         telemetry::Span span{"rpc.function.metadata", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "rpc"};
         auto result = function_summary(function).object();
@@ -2078,7 +2079,7 @@ private:
         if (project_state_.facade) {
             const auto artifact = source_rpc_.generated_function_artifact(
                 function, nullptr, nullptr, project_query, nullptr, false, false,
-                source::GeneratedFunctionArtifactBuildMode::source_text);
+                source::GeneratedFunctionArtifactBuildMode::source_text, report_instructions);
             has_hidden_return_parameter = artifact && artifact->has_hidden_return_parameter;
         }
         span.attribute("recode.function.signature_status",
@@ -4305,10 +4306,12 @@ private:
             .function_metadata =
                 [this, project_query](
                     const core::FunctionSnapshot& function,
-                    std::shared_ptr<const core::contracts::IProjectQuery> report_query) {
+                    std::shared_ptr<const core::contracts::IProjectQuery> report_query,
+                    std::span<const core::Instruction> report_instructions) {
                     // Batch report rendering already holds this revision-pinned query; reuse it instead of opening
                     // and replaying a fresh projection snapshot for every selected function.
-                    return function_metadata(function, report_query ? std::move(report_query) : project_query);
+                    return function_metadata(function, report_query ? std::move(report_query) : project_query,
+                                             report_instructions);
                 },
             .instruction_dto = [this](const core::Instruction& instruction) { return instruction_dto(instruction); },
             .low_pcode_operations =
