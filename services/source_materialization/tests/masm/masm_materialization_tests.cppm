@@ -407,6 +407,7 @@ TEST(MasmMaterialization, PreservesCopiedArrayExtentAndRelocatesEmbeddedAddressF
 }
 
 /// Ensures an address field without a linker identity reserves its size as zero rather than retaining stale image bytes.
+/// Ensures an unrelocatable copied pointer triggers an assembler error while retaining its captured bytes for diagnosis.
 TEST(MasmMaterialization, RetainsAndDiagnosesUnresolvedCopiedAddressFieldBytes) {
     auto input = mixed_input();
     const core::AddressSpaceId ram{"ram"};
@@ -424,7 +425,7 @@ TEST(MasmMaterialization, RetainsAndDiagnosesUnresolvedCopiedAddressFieldBytes) 
     EXPECT_FALSE(output->compile_ready);
     EXPECT_NE(output->content.find("L_rdata_ram_140003200 LABEL BYTE\n"), std::string::npos);
     EXPECT_EQ(output->content.find("DB 8 DUP (0)"), std::string::npos);
-    EXPECT_NE(output->content.find("original bytes retained because no symbolic relocation was proven"),
+    EXPECT_NE(output->content.find(".ERR <Unresolved copied address field at 0x140003200>\n"),
               std::string::npos);
     EXPECT_NE(output->content.find("DB 0DEh,0ADh,0BEh,0EFh,11h,22h,33h,44h"), std::string::npos);
 }
@@ -823,14 +824,17 @@ TEST(MasmMaterialization, ConvertsGhidraLockAndRepeatMnemonicSuffixesToMasmPrefi
     EXPECT_EQ(output->content.find("REP STOSB RDI"), std::string::npos);
 }
 
-TEST(MasmMaterialization, EmitsAnExplicitNopForAnInstructionWithoutDecodedListingText) {
+/// Ensures a missing decoded body is a hard assembly error instead of being replaced by a fabricated NOP.
+TEST(MasmMaterialization, EmitsAssemblyErrorForAnInstructionWithoutDecodedListingText) {
     auto input = mixed_input();
     input.functions.front().instructions[0U].assembly.clear();
 
     const auto output = masm::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_NE(output->content.find("L_ram_140001000:\nNOP\n\n"), std::string::npos);
+    EXPECT_NE(output->content.find("L_ram_140001000:\n.ERR <Missing decoded instruction text at 0x140001000>\n\n"),
+              std::string::npos);
+    EXPECT_FALSE(output->compile_ready);
     EXPECT_FALSE(output->diagnostics.empty());
     const auto function_begin = output->content.find("?alpha@@YAHXZ PROC\n");
     const auto function_end = output->content.find("?alpha@@YAHXZ ENDP\n", function_begin);
@@ -858,6 +862,7 @@ TEST(MasmMaterialization, RejectsMissingDecoratedFunctionIdentity) {
     EXPECT_FALSE(masm::MaterializationService{}.materialize(input));
 }
 
+/// Ensures an address reference without a linker identity fails assembly at the originating instruction.
 TEST(MasmMaterialization, MarksUnresolvedReferencesWithoutDiscardingTheCapturedBody) {
     auto input = mixed_input();
     input.functions.front().instructions[2U].references.front().link_name.clear();
@@ -867,6 +872,8 @@ TEST(MasmMaterialization, MarksUnresolvedReferencesWithoutDiscardingTheCapturedB
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_FALSE(output->compile_ready);
     ASSERT_FALSE(output->diagnostics.empty());
+    EXPECT_NE(output->content.find(".ERR <Unresolved MASM reference at 0x140001007 to 0x140001100>"),
+              std::string::npos);
     EXPECT_NE(output->content.find("MOV EAX, 2Ah"), std::string::npos);
 }
 

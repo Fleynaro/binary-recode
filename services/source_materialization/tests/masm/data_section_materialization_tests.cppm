@@ -626,7 +626,8 @@ TEST(MasmDataSectionMaterialization, EmitsFourByteFunctionRvaAsImageRelativeAddr
     EXPECT_EQ(output->relocation_count, 1U);
 }
 
-TEST(MasmDataSectionMaterialization, AnnotatesUnresolvedReferenceFieldsForAnySection) {
+/// Ensures an unresolved pointer is marked with a hard MASM error at its storage offset, preventing a successful assembly.
+TEST(MasmDataSectionMaterialization, EmitsAssemblyErrorForUnresolvedReferenceFields) {
     data_sections::Input input;
     input.section_name = ".rdata";
     input.kind = data_sections::SectionKind::read_only;
@@ -638,10 +639,11 @@ TEST(MasmDataSectionMaterialization, AnnotatesUnresolvedReferenceFieldsForAnySec
     const auto output = data_sections::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_NE(output->content.find("; Function pointer to recursive_score; source declaration is not materialized; "
-                                   "original bytes retained.\n"
+    EXPECT_FALSE(output->compile_ready);
+    EXPECT_NE(output->content.find(".ERR <Unresolved MASM reference at address 140019000h>\n"
                                    "DB 50h,11h,0h,0h ; Address: 0x140019000\n"),
               std::string::npos);
+    EXPECT_EQ(output->content.find("recode_code_ref_"), std::string::npos);
     EXPECT_NE(output->content.find("DB 77h,11h,0h,0h,64h,11h,0h,0h ; Address: 0x140019004\n"), std::string::npos);
 }
 
@@ -763,30 +765,6 @@ TEST(MasmDataSectionMaterialization, RelocationReplacesOverlappingOneByteTypedRo
     EXPECT_EQ(output->relocation_count, 1U);
 }
 
-TEST(MasmDataSectionMaterialization, EmitsVerifiedCodeReferenceFallbackInTheOwningObject) {
-    data_sections::Input input;
-    input.section_name = ".rdata";
-    input.kind = data_sections::SectionKind::read_only;
-    input.start = {core::AddressSpaceId{"ram"}, 0x14000c000U};
-    input.original_bytes.resize(0x400U, 0U);
-    input.relocations.push_back({0U, 8U, data_sections::RelocationEncoding::pointer,
-                                 "recode_code_ref_ram_1400020b0", data_sections::SymbolKind::function,
-                                 "ram:0x1400020B0", 0});
-    input.code_reference_fallbacks.push_back({"recode_code_ref_ram_1400020b0", 0x370U});
-
-    const auto output = data_sections::MaterializationService{}.materialize(input);
-
-    ASSERT_TRUE(output) << output.error().message;
-    EXPECT_NE(output->content.find("DQ OFFSET recode_code_ref_ram_1400020b0"), std::string::npos);
-    EXPECT_EQ(output->content.find("EXTERN recode_code_ref_ram_1400020b0"), std::string::npos);
-    EXPECT_NE(output->content.find("PUBLIC recode_code_ref_ram_1400020b0\n"
-                                   "recode_code_ref_ram_1400020b0 PROC\n"
-                                   "    LEA RAX, [recode_rdata_start + 370h]\n"
-                                   "    RET\n"
-                                   "recode_code_ref_ram_1400020b0 ENDP"), std::string::npos);
-    EXPECT_TRUE(output->compile_ready);
-}
-
 TEST(MasmDataSectionMaterialization, KeepsLargerTypedRootCommentAtRelocationStart) {
     data_sections::Input input;
     input.section_name = ".pdata";
@@ -808,6 +786,7 @@ TEST(MasmDataSectionMaterialization, KeepsLargerTypedRootCommentAtRelocationStar
     EXPECT_EQ(output->relocation_count, 1U);
 }
 
+/// Ensures an unresolved full-width pointer emits one assembler error and preserves the field's byte extent.
 TEST(MasmDataSectionMaterialization, KeepsUnresolvedReferenceAsOneFullWidthField) {
     data_sections::Input input;
     input.section_name = ".rdata";
@@ -823,7 +802,8 @@ TEST(MasmDataSectionMaterialization, KeepsUnresolvedReferenceAsOneFullWidthField
     const auto output = data_sections::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_NE(output->content.find("; Reference: ram:0x1400020B0; original bytes retained.\n"),
+    EXPECT_FALSE(output->compile_ready);
+    EXPECT_NE(output->content.find(".ERR <Unresolved MASM reference at address 14000C368h>\n"),
               std::string::npos);
     EXPECT_NE(output->content.find("DB 0B0h,20h,0h,40h,1h,0h,0h,0h ; Address: 0x14000C368\n"),
               std::string::npos);

@@ -898,13 +898,22 @@ public:
                     code << warning << '\n';
                 for (const auto& annotation : annotations)
                     code << "; " << annotation << '\n';
+                for (const auto& reference : rendered_instruction.references) {
+                    if (reference.kind == ReferenceKind::local_label || reference.kind == ReferenceKind::local_data ||
+                        valid_symbol(reference.link_name) ||
+                        std::ranges::contains(relocated_reference_targets, reference.target.offset))
+                        continue;
+                    // A numeric address is not a linkable replacement for a missing owner; fail assembly at its use.
+                    code << ".ERR <Unresolved MASM reference at 0x" << hex(instruction.address.offset)
+                         << " to 0x" << hex(reference.target.offset) << ">\n";
+                }
                 if (!rendered) {
-                    // Listing records can retain instruction boundaries without decoded text. Keep the companion
-                    // assemblable and make the loss explicit rather than falling back to instruction DB bytes.
-                    code << "NOP\n";
+                    // Missing decoded text cannot be represented faithfully; stop assembly at the missing body.
+                    code << ".ERR <Missing decoded instruction text at 0x" << hex(instruction.address.offset)
+                         << ">\n";
                     output.diagnostics.push_back("Missing decoded instruction text at " +
                                                  address_text(instruction.address) + " in " + function.entity_id +
-                                                 "; emitted NOP for compileability.");
+                                                 "; emitted an assembler error.");
                 } else {
                     code << *rendered << '\n';
                 }
@@ -978,7 +987,8 @@ public:
                         const auto diagnostic = "Unresolved copied address field at " + address_text(source) +
                                                 "; original bytes retained because no symbolic relocation was proven.";
                         output.diagnostics.push_back(diagnostic);
-                        read_only_data << "; " << diagnostic << '\n';
+                        read_only_data << ".ERR <Unresolved copied address field at 0x" << hex(source.offset)
+                                       << ">\n";
                         if (field.width > bytes.size() - cursor)
                             return std::unexpected(core::Error::make(
                                 core::DiagnosticCode::invalid_argument,
@@ -1028,12 +1038,11 @@ public:
         if (output.content.size() > input.maximum_output_bytes)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                       "MASM output exceeds its per-file byte budget"));
-        // Diagnostics report references whose database facts did not provide a linker identity. Their listing
-        // operands remain as decoded numeric values; callers can inspect these diagnostics without hiding bytes in
-        // an instruction DB fallback.
+        // Keep readiness aligned with hard assembler errors for missing identities and missing decoded bodies.
         output.compile_ready = std::ranges::none_of(output.diagnostics, [](const std::string& diagnostic) {
             return diagnostic.find("has no valid linker name") != std::string::npos ||
-                   diagnostic.starts_with("Unresolved copied address field");
+                   diagnostic.starts_with("Unresolved copied address field") ||
+                   diagnostic.starts_with("Missing decoded instruction text");
         });
         return output;
     }

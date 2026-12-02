@@ -260,12 +260,6 @@ struct UnresolvedReferenceField final {
     std::string description;
 };
 
-/// A tiny, verified code body emitted in this object to give an otherwise ownerless code address a real symbol.
-struct CodeReferenceFallback final {
-    std::string link_name;
-    std::uint64_t return_target_offset{};
-};
-
 /// All bounded facts required to render one initialized data-like region.
 struct Input final {
     std::string section_name;
@@ -283,7 +277,6 @@ struct Input final {
     std::vector<Relocation> relocations;
     std::vector<ImportSlot> import_slots;
     std::vector<UnresolvedReferenceField> unresolved_reference_fields;
-    std::vector<CodeReferenceFallback> code_reference_fallbacks;
     std::uint8_t pointer_size{8U};
     std::size_t maximum_section_bytes{64U * 1024U * 1024U};
     std::size_t maximum_output_bytes{256U * 1024U * 1024U};
@@ -385,8 +378,8 @@ public:
         std::map<std::uint64_t, const Relocation*> relocations_at;
         std::map<std::uint64_t, const ImportSlot*> imports_at;
         std::map<std::uint64_t, const UnresolvedReferenceField*> unresolved_references_at;
+        bool has_unresolved_reference_error{};
         std::map<std::string, SymbolKind, std::less<>> external_names;
-        std::set<std::string, std::less<>> code_fallback_names;
 
         for (const auto& symbol : input.symbols) {
             if (!valid_masm_identifier(symbol.link_name) || symbol.offset >= extent)
@@ -402,14 +395,6 @@ public:
             }
             defined_names.emplace(symbol.link_name, symbol.offset);
             symbols_at[symbol.offset].push_back(std::addressof(symbol));
-        }
-        for (const auto& fallback : input.code_reference_fallbacks) {
-            if (!valid_masm_identifier(fallback.link_name) || fallback.return_target_offset >= extent ||
-                defined_names.contains(fallback.link_name) ||
-                !code_fallback_names.emplace(fallback.link_name).second)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::invalid_argument,
-                    "A MASM code-reference fallback has an invalid, conflicting, or out-of-section target"));
         }
         for (auto& [offset, labels] : symbols_at) {
             static_cast<void>(offset);
@@ -799,7 +784,6 @@ public:
         for (const auto& [offset, relocation] : relocations_at) {
             static_cast<void>(offset);
             if (!defined_names.contains(relocation->target_link_name) &&
-                !code_fallback_names.contains(relocation->target_link_name) &&
                 relocation->target_link_name != section_start_label)
                 external_names.try_emplace(relocation->target_link_name, relocation->target_kind);
         }
@@ -1095,10 +1079,11 @@ public:
             if (unresolved_reference_position != unresolved_references_at.end() &&
                 unresolved_reference_position->first == offset) {
                 const auto& reference = *unresolved_reference_position->second;
-                if (!append_tabs(layout_depth) || !assembly.append("; ") ||
-                    !assembly.append(safe_comment(reference.description)) ||
-                    !assembly.append("; original bytes retained.\n"))
+                if (!append_tabs(layout_depth) ||
+                    !assembly.append(".ERR <Unresolved MASM reference at address ") ||
+                    !assembly.append_hex_literal(input.start.offset + offset) || !assembly.append("h>\n"))
                     return output_limit_error();
+                has_unresolved_reference_error = true;
                 separator_before_next_block = false;
                 unresolved_reference_end = offset + reference.width;
                 ++unresolved_reference_position;
@@ -1215,25 +1200,12 @@ public:
             !assembly.append(" LABEL BYTE\nrecode_") || !assembly.append(safe_section) ||
             !assembly.append(" ENDS\n"))
             return assembly.error_or_output_limit();
-        if (!input.code_reference_fallbacks.empty()) {
-            if (!assembly.append("\n.code\n"))
-                return assembly.error_or_output_limit();
-            for (const auto& fallback : input.code_reference_fallbacks) {
-                if (!assembly.append("PUBLIC ") || !assembly.append(fallback.link_name) ||
-                    !assembly.append('\n') || !assembly.append(fallback.link_name) ||
-                    !assembly.append(" PROC\n    LEA RAX, [") || !assembly.append(section_start_label) ||
-                    !assembly.append(" + ") || !assembly.append_hex_literal(fallback.return_target_offset) ||
-                    !assembly.append("h]\n    RET\n") || !assembly.append(fallback.link_name) ||
-                    !assembly.append(" ENDP\n"))
-                    return assembly.error_or_output_limit();
-            }
-        }
         if (!assembly.append("\nEND\n"))
             return assembly.error_or_output_limit();
         if (!assembly.finish())
             return assembly.error_or_output_limit();
         output.output_byte_count = assembly.size();
-        output.compile_ready = true;
+        output.compile_ready = !has_unresolved_reference_error;
         return output;
     }
 

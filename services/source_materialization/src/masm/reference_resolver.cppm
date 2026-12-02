@@ -262,7 +262,6 @@ struct DataSectionFunctionTarget final {
     std::string link_name;
     std::string display_name;
     std::uint64_t addend{}; ///< Offset from the materialized function entry for a proven interior code target.
-    std::optional<std::uint64_t> fallback_return_target_offset; ///< Tiny verified body owned by this section object.
 };
 
 /// Indexed symbol facts used to construct an import slot for a data-section reference.
@@ -279,7 +278,6 @@ struct DataSectionReferencePlan final {
     std::vector<section_materializer::Relocation> relocations;
     std::vector<section_materializer::ImportSlot> import_slots;
     std::vector<section_materializer::UnresolvedReferenceField> unresolved_fields;
-    std::vector<section_materializer::CodeReferenceFallback> code_fallbacks;
     std::size_t exact_global_owner_matches{};
     std::size_t interior_global_owner_matches{};
     std::size_t outside_global_owner_extents{};
@@ -416,9 +414,6 @@ struct DataSectionReferencePlan final {
                     else
                         plan.unresolved_fields.push_back({source_offset, encoding->value().width,
                             "Function interior target offset exceeds the supported relocation range"});
-                    if (function->fallback_return_target_offset)
-                        plan.code_fallbacks.push_back({function->link_name,
-                                                       *function->fallback_return_target_offset});
                 } else if (function != nullptr && !function->external) {
                     plan.unresolved_fields.push_back(
                         {source_offset, encoding->value().width,
@@ -483,10 +478,6 @@ struct DataSectionReferencePlan final {
         }
         cursor = group_end;
     }
-    std::ranges::sort(plan.code_fallbacks, {}, &section_materializer::CodeReferenceFallback::link_name);
-    plan.code_fallbacks.erase(std::unique(plan.code_fallbacks.begin(), plan.code_fallbacks.end(),
-        [](const auto& left, const auto& right) { return left.link_name == right.link_name; }),
-        plan.code_fallbacks.end());
     return plan;
 }
 
