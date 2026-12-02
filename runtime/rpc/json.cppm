@@ -177,6 +177,11 @@ public:
     /// @param source Source text to inspect or transform.
     [[nodiscard]] static JsonValue parse(std::string_view source);
 
+    /// Parses only durable fields required for generated source, discarding debugger-only graphs and trimming P-Code
+    /// operations to exact call provenance while still validating the complete JSON token stream.
+    /// @param source Complete durable artifact JSON text.
+    [[nodiscard]] static JsonValue parse_source_materialization(std::string_view source);
+
     /// Validates that text contains exactly one JSON object without building a DOM.
     /// @param source Complete JSON text to validate; leading and trailing JSON whitespace is permitted.
     /// @return True when the complete document is a valid object, false for any other JSON value or malformed text.
@@ -210,8 +215,10 @@ namespace recode::runtime::rpc {
 /// to the value module so RPC handlers cannot depend on parser internals.
 class JsonValue::Parser final : public nlohmann::json_sax<nlohmann::json> {
 public:
+    enum class Mode : std::uint8_t { full, source_materialization };
+
     /// Stores the source view without copying the framed request and converts SAX events into the stable JsonValue DOM.
-    explicit Parser(std::string_view source) : source_(source) {}
+    explicit Parser(std::string_view source, Mode mode = Mode::full) : source_(source), mode_(mode) {}
 
     /// Parses exactly one JSON text and returns its representation-preserving DOM.
     [[nodiscard]] JsonValue document() {
@@ -277,6 +284,7 @@ public:
         static_cast<void>(element_count);
         Frame frame;
         frame.object_mode = true;
+        initialize_child_frame(frame);
         frames_.push_back(std::move(frame));
         return true;
     }
@@ -284,11 +292,16 @@ public:
     /// Records an object key and rejects duplicate names before parsing the duplicate value.
     /// @param value Object key decoded from the JSON input.
     bool key(string_t& value) override {
-        if (frames_.empty() || !frames_.back().object_mode)
+        if (frames_.empty())
             return fail("object key appeared outside an object");
         auto& frame = frames_.back();
-        if (frame.members.contains(value))
+        if (frame.discarded)
+            return true;
+        if (!frame.object_mode)
+            return fail("object key appeared outside an object");
+        if (!frame.skip_next_value && frame.members.contains(value))
             return fail("duplicate object key");
+        frame.skip_next_value = mode_ == Mode::source_materialization && !keep_source_member(frame.context, value);
         frame.pending_key = std::move(value);
         return true;
     }
@@ -297,10 +310,21 @@ public:
     bool end_object() override {
         if (frames_.empty() || !frames_.back().object_mode)
             return fail("object end appeared without an open object");
+        if (frames_.back().discarded) {
+            frames_.pop_back();
+            return true;
+        }
         if (frames_.back().pending_key)
             return fail("object ended before a member value");
+        const auto context = frames_.back().context;
         JsonValue value{std::move(frames_.back().members)};
         frames_.pop_back();
+        if (mode_ == Mode::source_materialization && context == SourceContext::pcode_operation) {
+            const auto* opcode = value.find("opcode");
+            if (opcode != nullptr && opcode->is_string() && opcode->string() != "CALL" &&
+                opcode->string() != "CALLIND" && opcode->string() != "call" && opcode->string() != "callind")
+                return true;
+        }
         return add_value(std::move(value));
     }
 
@@ -310,6 +334,7 @@ public:
         static_cast<void>(element_count);
         Frame frame;
         frame.object_mode = false;
+        initialize_child_frame(frame);
         frames_.push_back(std::move(frame));
         return true;
     }
@@ -318,6 +343,10 @@ public:
     bool end_array() override {
         if (frames_.empty() || frames_.back().object_mode)
             return fail("array end appeared without an open array");
+        if (frames_.back().discarded) {
+            frames_.pop_back();
+            return true;
+        }
         JsonValue value{std::move(frames_.back().elements)};
         frames_.pop_back();
         return add_value(std::move(value));
@@ -337,10 +366,26 @@ public:
     }
 
 private:
+    enum class SourceContext : std::uint8_t {
+        ordinary,
+        root,
+        rpc_build_input,
+        markup_nodes,
+        markup_node,
+        pcode_operations,
+        pcode_operation,
+    };
+
     /// Owns one unfinished object or array and its pending object key until the matching closing event.
     struct Frame final {
         /// Whether this parser frame collects object members instead of array elements.
         bool object_mode{};
+        /// True when this frame's value was omitted from the source-only DOM.
+        bool discarded{};
+        /// True when the current object member's value is intentionally omitted.
+        bool skip_next_value{};
+        /// Source-only structural role used to retain the small set of fields the renderer consumes.
+        SourceContext context{SourceContext::ordinary};
         /// Array elements accumulated until the parser closes this array frame.
         JsonValue::Array elements;
         /// Object members accumulated until the parser closes this object frame.
@@ -348,6 +393,59 @@ private:
         /// Object key awaiting the value that follows it in the input document.
         std::optional<std::string> pending_key;
     };
+
+    /// Selects the bounded source-relevant subtrees while still parsing the complete durable JSON document.
+    void initialize_child_frame(Frame& child) {
+        if (mode_ != Mode::source_materialization)
+            return;
+        if (frames_.empty()) {
+            child.context = SourceContext::root;
+            return;
+        }
+        auto& parent = frames_.back();
+        if (parent.discarded || parent.skip_next_value) {
+            child.discarded = true;
+            if (parent.skip_next_value) {
+                parent.skip_next_value = false;
+                parent.pending_key.reset();
+            }
+            return;
+        }
+        const auto key = parent.pending_key ? std::string_view{*parent.pending_key} : std::string_view{};
+        if (parent.context == SourceContext::root && key == "rpcBuildInput")
+            child.context = SourceContext::rpc_build_input;
+        else if (parent.context == SourceContext::rpc_build_input && parent.object_mode && key == "markupNodes")
+            child.context = SourceContext::markup_nodes;
+        else if (parent.context == SourceContext::rpc_build_input && parent.object_mode && key == "pcodeOperations")
+            child.context = SourceContext::pcode_operations;
+        else if (!parent.object_mode && parent.context == SourceContext::markup_nodes)
+            child.context = SourceContext::markup_node;
+        else if (!parent.object_mode && parent.context == SourceContext::pcode_operations)
+            child.context = SourceContext::pcode_operation;
+    }
+
+    /// Returns whether one member belongs in the source-only durable view.
+    [[nodiscard]] static bool keep_source_member(SourceContext context, std::string_view key) noexcept {
+        switch (context) {
+            case SourceContext::root:
+                return key == "readRevision" || key == "recoveredSignature" || key == "rpcArtifact" ||
+                       key == "rpcBuildInput";
+            case SourceContext::rpc_build_input:
+                return key == "version" || key == "cSource" || key == "hasHiddenReturnParameter" ||
+                       key == "hiddenReturnParameterName" || key == "markupNodes" || key == "varnodes" ||
+                       key == "recoveredVariables" || key == "pcodeOperations";
+            case SourceContext::markup_node:
+                return key == "varnodeRef";
+            case SourceContext::pcode_operation:
+                return key == "opcode" || key == "addressSpace" || key == "address" ||
+                       key == "callTargetSpace" || key == "callTargetAddress";
+            case SourceContext::ordinary:
+            case SourceContext::markup_nodes:
+            case SourceContext::pcode_operations:
+                return true;
+        }
+        return true;
+    }
 
     /// Adds one completed scalar or container to its parent while enforcing a single document root.
     /// @param value JSON value to encode, validate, or store.
@@ -360,12 +458,19 @@ private:
             return true;
         }
         auto& frame = frames_.back();
+        if (frame.discarded)
+            return true;
         if (!frame.object_mode) {
             frame.elements.push_back(std::move(value));
             return true;
         }
         if (!frame.pending_key)
             return fail("object value appeared without a key");
+        if (frame.skip_next_value) {
+            frame.pending_key.reset();
+            frame.skip_next_value = false;
+            return true;
+        }
         const bool inserted = frame.members.emplace(std::move(*frame.pending_key), std::move(value)).second;
         frame.pending_key.reset();
         return inserted || fail("duplicate object key");
@@ -381,6 +486,8 @@ private:
 
     /// Non-owning view of the JSON input text used during parsing.
     std::string_view source_;
+    /// Optional internal projection for source-only materialization of durable artifacts.
+    Mode mode_{Mode::full};
     /// Stack frames captured for the selected thread.
     std::vector<Frame> frames_;
     /// Value assembled at the root of the parsed JSON document.
@@ -392,6 +499,370 @@ private:
 };
 
 namespace {
+
+/// Copies only the bounded source-builder projection of a durable artifact.
+/// The decompilation snapshot can contain hundreds of megabytes of debugger-only JSON. The previous SAX filter
+/// discarded those values after nlohmann had already tokenized and decoded every string and number. This scanner
+/// validates their JSON structure while walking the bytes once, and sends only renderer inputs to the DOM parser.
+class SourceMaterializationProjector final {
+public:
+    explicit SourceMaterializationProjector(std::string_view source) : source_(source) {
+        output_.reserve(std::min<std::size_t>(source.size(), 1U * 1024U * 1024U));
+    }
+
+    /// Returns compact JSON with only the fields used by source materialization.
+    [[nodiscard]] std::string project() {
+        skip_whitespace();
+        if (position_ >= source_.size() || source_[position_] != '{')
+            throw std::runtime_error("source materialization artifact root must be an object");
+        project_object(Context::root);
+        skip_whitespace();
+        if (position_ != source_.size())
+            fail();
+        return std::move(output_);
+    }
+
+private:
+    enum class Context : std::uint8_t {
+        ordinary, root, rpc_artifact, rpc_build_input, markup_nodes, markup_node, pcode_operations, pcode_operation
+    };
+
+    /// Skips JSON whitespace without allocating token strings.
+    void skip_whitespace() noexcept {
+        while (position_ < source_.size()) {
+            const char value = source_[position_];
+            if (value != ' ' && value != '\t' && value != '\r' && value != '\n')
+                break;
+            ++position_;
+        }
+    }
+
+    /// Throws a sanitized parse diagnostic without copying any part of the durable artifact into the message.
+    [[noreturn]] void fail() const {
+        throw std::runtime_error("invalid JSON document at byte " + std::to_string(position_));
+    }
+
+    /// Validates and advances over one JSON string token while retaining no decoded copy.
+    void skip_string() {
+        if (position_ >= source_.size() || source_[position_] != '"')
+            fail();
+        ++position_;
+        while (position_ < source_.size()) {
+            const auto value = static_cast<unsigned char>(source_[position_++]);
+            if (value == '"')
+                return;
+            if (value < 0x20U)
+                fail();
+            if (value != '\\')
+                continue;
+            if (position_ >= source_.size())
+                fail();
+            const char escape = source_[position_++];
+            if (escape == '"' || escape == '\\' || escape == '/' || escape == 'b' || escape == 'f' ||
+                escape == 'n' || escape == 'r' || escape == 't')
+                continue;
+            if (escape != 'u' || source_.size() - position_ < 4U)
+                fail();
+            for (std::size_t digit = 0U; digit < 4U; ++digit) {
+                const char code = source_[position_++];
+                if (!((code >= '0' && code <= '9') || (code >= 'a' && code <= 'f') ||
+                      (code >= 'A' && code <= 'F')))
+                    fail();
+            }
+        }
+        fail();
+    }
+
+    /// Checks an unescaped canonical JSON member key against a source-builder field name.
+    [[nodiscard]] bool key_equals(std::size_t begin, std::size_t end, std::string_view key) const noexcept {
+        if (end < begin + 2U || source_[begin] != '"' || source_[end - 1U] != '"' ||
+            end - begin - 2U != key.size())
+            return false;
+        return source_.substr(begin + 1U, key.size()) == key;
+    }
+
+    /// Determines whether an object member is part of the bounded source projection.
+    [[nodiscard]] static Context child_context(Context parent, std::size_t key_begin, std::size_t key_end,
+                                               const SourceMaterializationProjector& projector) noexcept {
+        const auto matches = [&](std::string_view key) { return projector.key_equals(key_begin, key_end, key); };
+        switch (parent) {
+            case Context::root:
+                if (matches("readRevision") || matches("recoveredSignature"))
+                    return Context::ordinary;
+                if (matches("rpcArtifact"))
+                    return Context::rpc_artifact;
+                return matches("rpcBuildInput") ? Context::rpc_build_input : Context::ordinary;
+            case Context::rpc_artifact:
+                return Context::ordinary;
+            case Context::rpc_build_input:
+                if (matches("version") || matches("cSource") || matches("hasHiddenReturnParameter") ||
+                    matches("hiddenReturnParameterName") || matches("varnodes") ||
+                    matches("recoveredVariables"))
+                    return Context::ordinary;
+                if (matches("markupNodes"))
+                    return Context::markup_nodes;
+                return matches("pcodeOperations") ? Context::pcode_operations : Context::ordinary;
+            case Context::markup_node:
+                return matches("varnodeRef") ? Context::ordinary : Context::ordinary;
+            case Context::pcode_operation:
+                return Context::ordinary;
+            case Context::ordinary:
+            case Context::markup_nodes:
+            case Context::pcode_operations:
+                return Context::ordinary;
+        }
+        return Context::ordinary;
+    }
+
+    /// Returns whether a member should be copied in the current structural context.
+    [[nodiscard]] static bool keep_member(Context context, std::size_t key_begin, std::size_t key_end,
+                                          const SourceMaterializationProjector& projector) noexcept {
+        const auto matches = [&](std::string_view key) { return projector.key_equals(key_begin, key_end, key); };
+        switch (context) {
+            case Context::root:
+                return matches("readRevision") || matches("recoveredSignature") || matches("rpcArtifact") ||
+                       matches("rpcBuildInput");
+            case Context::rpc_artifact:
+                // Source-only file publication reads the cached source/ABI/local-type projection and exact callee
+                // dependencies. Debugger graph, CFG, instruction-map and global arrays are rebuilt from native
+                // rpcBuildInput only when required; parsing them on the common source-text path is wasted work.
+                return matches("schemaVersion") || matches("source") || matches("hasHiddenReturnParameter") ||
+                       matches("cLinkage") || matches("signature") || matches("calleeDependencies") ||
+                       matches("highPcodeLocalVariables") || matches("sourceLocalTypes");
+            case Context::rpc_build_input:
+                return matches("version") || matches("cSource") || matches("hasHiddenReturnParameter") ||
+                       matches("hiddenReturnParameterName") || matches("markupNodes") || matches("varnodes") ||
+                    matches("recoveredVariables") || matches("pcodeOperations");
+            case Context::markup_node:
+                return matches("varnodeRef");
+            case Context::pcode_operation:
+                return matches("opcode") || matches("addressSpace") || matches("address") ||
+                       matches("callTargetSpace") || matches("callTargetAddress");
+            case Context::ordinary:
+            case Context::markup_nodes:
+            case Context::pcode_operations:
+                return true;
+        }
+        return true;
+    }
+
+    /// Projects one object, copying selected raw member values and structurally skipping the rest.
+    void project_object(Context context) {
+        if (position_ >= source_.size() || source_[position_] != '{')
+            fail();
+        ++position_;
+        output_.push_back('{');
+        skip_whitespace();
+        if (position_ < source_.size() && source_[position_] == '}') {
+            ++position_;
+            output_.push_back('}');
+            return;
+        }
+        bool first = true;
+        for (;;) {
+            skip_whitespace();
+            const auto key_begin = position_;
+            skip_string();
+            const auto key_end = position_;
+            skip_whitespace();
+            if (position_ >= source_.size() || source_[position_++] != ':')
+                fail();
+            skip_whitespace();
+            if (keep_member(context, key_begin, key_end, *this)) {
+                if (!first)
+                    output_.push_back(',');
+                first = false;
+                output_.append(source_.substr(key_begin, key_end - key_begin));
+                output_.push_back(':');
+                project_value(child_context(context, key_begin, key_end, *this));
+            } else {
+                skip_value();
+            }
+            skip_whitespace();
+            if (position_ >= source_.size())
+                fail();
+            const char delimiter = source_[position_++];
+            if (delimiter == '}') {
+                output_.push_back('}');
+                return;
+            }
+            if (delimiter != ',')
+                fail();
+        }
+    }
+
+    /// Projects arrays containing markup or P-Code objects; unrelated arrays are copied as bounded raw spans.
+    void project_array(Context context) {
+        if (position_ >= source_.size() || source_[position_] != '[')
+            fail();
+        ++position_;
+        output_.push_back('[');
+        skip_whitespace();
+        if (position_ < source_.size() && source_[position_] == ']') {
+            ++position_;
+            output_.push_back(']');
+            return;
+        }
+        bool first = true;
+        for (;;) {
+            skip_whitespace();
+            if (!first)
+                output_.push_back(',');
+            first = false;
+            if (context == Context::markup_nodes && position_ < source_.size() && source_[position_] == '{')
+                project_object(Context::markup_node);
+            else if (context == Context::pcode_operations && position_ < source_.size() &&
+                     source_[position_] == '{')
+                project_object(Context::pcode_operation);
+            else
+                project_value(Context::ordinary);
+            skip_whitespace();
+            if (position_ >= source_.size())
+                fail();
+            const char delimiter = source_[position_++];
+            if (delimiter == ']') {
+                output_.push_back(']');
+                return;
+            }
+            if (delimiter != ',')
+                fail();
+        }
+    }
+
+    /// Copies a useful value, recursively projecting only the durable source-renderer inputs.
+    void project_value(Context context) {
+        skip_whitespace();
+        if ((context == Context::rpc_artifact || context == Context::rpc_build_input) &&
+            position_ < source_.size() && source_[position_] == '{') {
+            project_object(context);
+            return;
+        }
+        if ((context == Context::markup_nodes || context == Context::pcode_operations) &&
+            position_ < source_.size() && source_[position_] == '[') {
+            project_array(context);
+            return;
+        }
+        if ((context == Context::markup_node || context == Context::pcode_operation) &&
+            position_ < source_.size() && source_[position_] == '{') {
+            project_object(context);
+            return;
+        }
+        const auto begin = position_;
+        skip_value();
+        output_.append(source_.substr(begin, position_ - begin));
+    }
+
+    /// Validates and skips one complete JSON value without allocating decoded strings or numeric tokens.
+    void skip_value(std::size_t depth = 0U) {
+        constexpr std::size_t maximum_depth = 512U;
+        if (depth > maximum_depth)
+            fail();
+        skip_whitespace();
+        if (position_ >= source_.size())
+            fail();
+        const char value = source_[position_];
+        if (value == '"') {
+            skip_string();
+            return;
+        }
+        if (value == '{') {
+            ++position_;
+            skip_whitespace();
+            if (position_ < source_.size() && source_[position_] == '}') {
+                ++position_;
+                return;
+            }
+            for (;;) {
+                skip_whitespace();
+                skip_string();
+                skip_whitespace();
+                if (position_ >= source_.size() || source_[position_++] != ':')
+                    fail();
+                skip_value(depth + 1U);
+                skip_whitespace();
+                if (position_ >= source_.size())
+                    fail();
+                const char delimiter = source_[position_++];
+                if (delimiter == '}')
+                    return;
+                if (delimiter != ',')
+                    fail();
+            }
+        }
+        if (value == '[') {
+            ++position_;
+            skip_whitespace();
+            if (position_ < source_.size() && source_[position_] == ']') {
+                ++position_;
+                return;
+            }
+            for (;;) {
+                skip_value(depth + 1U);
+                skip_whitespace();
+                if (position_ >= source_.size())
+                    fail();
+                const char delimiter = source_[position_++];
+                if (delimiter == ']')
+                    return;
+                if (delimiter != ',')
+                    fail();
+            }
+        }
+        if (source_.substr(position_, 4U) == "true") {
+            position_ += 4U;
+            return;
+        }
+        if (source_.substr(position_, 5U) == "false") {
+            position_ += 5U;
+            return;
+        }
+        if (source_.substr(position_, 4U) == "null") {
+            position_ += 4U;
+            return;
+        }
+        skip_number();
+    }
+
+    /// Validates the JSON number grammar directly on the source view.
+    void skip_number() {
+        const auto digits = [this] {
+            const auto begin = position_;
+            while (position_ < source_.size() && source_[position_] >= '0' && source_[position_] <= '9')
+                ++position_;
+            return position_ != begin;
+        };
+        if (position_ < source_.size() && source_[position_] == '-')
+            ++position_;
+        if (position_ >= source_.size())
+            fail();
+        if (source_[position_] == '0') {
+            ++position_;
+            if (position_ < source_.size() && source_[position_] >= '0' && source_[position_] <= '9')
+                fail();
+        } else if (source_[position_] >= '1' && source_[position_] <= '9') {
+            if (!digits())
+                fail();
+        } else {
+            fail();
+        }
+        if (position_ < source_.size() && source_[position_] == '.') {
+            ++position_;
+            if (!digits())
+                fail();
+        }
+        if (position_ < source_.size() && (source_[position_] == 'e' || source_[position_] == 'E')) {
+            ++position_;
+            if (position_ < source_.size() && (source_[position_] == '+' || source_[position_] == '-'))
+                ++position_;
+            if (!digits())
+                fail();
+        }
+    }
+
+    std::string_view source_;
+    std::size_t position_{};
+    std::string output_;
+};
 
 /// Escapes one UTF-8 string for compact JSON output.
 /// @param output Output destination or value produced by the operation.
@@ -486,6 +957,12 @@ void append_value(std::string& output, const JsonValue& value) {
 /// @param source Source text to inspect or transform.
 JsonValue JsonValue::parse(std::string_view source) {
     return Parser{source}.document();
+}
+
+/// Parses the bounded source-generation projection of one durable artifact.
+JsonValue JsonValue::parse_source_materialization(std::string_view source) {
+    const auto projected = SourceMaterializationProjector{source}.project();
+    return Parser{projected, Parser::Mode::source_materialization}.document();
 }
 
 /// Validates one object snapshot without allocating the object and member DOM used by `parse`.

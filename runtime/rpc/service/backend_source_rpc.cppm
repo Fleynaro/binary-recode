@@ -409,7 +409,10 @@ private:
     called_functions(const core::FunctionSnapshot& function,
                      std::span<const core::Instruction> instruction_snapshot = {},
                      std::shared_ptr<const core::contracts::IProjectQuery> query_override = {},
-                     std::span<const core::Address> decompiler_call_targets = {}) const;
+                     std::span<const core::Address> decompiler_call_targets = {},
+                     std::span<const core::Address> decompiler_call_sites = {},
+                     std::span<const core::Address> decompiler_indirect_call_sites = {},
+                     bool decompiler_callsite_provenance_complete = false) const;
 
     /// Loads the exact direct callee IDs captured with the caller's decompilation, if that snapshot is complete.
     /// A missing/partial marker means the caller must retain the bounded instruction-query fallback.
@@ -451,6 +454,11 @@ private:
     /// @param envelope Parsed artifact object that may contain `rpcBuildInput.pcodeOperations`.
     /// @return Deduplicated bounded targets that can be matched to current in-project function entries.
     [[nodiscard]] static std::vector<core::Address> durable_pcode_call_targets(const JsonValue& envelope);
+
+    /// Reads exact CALL/CALLIND operation addresses from durable P-Code, if its operation list is present/valid.
+    /// The pair contains all callsites followed by indirect callsites; `nullopt` means listing fallback is required.
+    [[nodiscard]] static std::optional<std::pair<std::vector<core::Address>, std::vector<core::Address>>>
+    durable_pcode_call_sites(const JsonValue& envelope);
 
     /// Reads the small source-dependency list without restoring the much larger debugger presentation graph.
     /// @param presentation Durable generated-function presentation object.

@@ -63,18 +63,34 @@ BackendSourceRpcService::source_project_metadata(const std::shared_ptr<const cor
 }
 
 [[nodiscard]] std::vector<core::FunctionSnapshot>
-BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function, std::span<const core::Instruction> instruction_snapshot, std::shared_ptr<const core::contracts::IProjectQuery> query_override, std::span<const core::Address> decompiler_call_targets) const {
+BackendSourceRpcService::called_functions(
+    const core::FunctionSnapshot& function, std::span<const core::Instruction> instruction_snapshot,
+    std::shared_ptr<const core::contracts::IProjectQuery> query_override,
+    std::span<const core::Address> decompiler_call_targets,
+    std::span<const core::Address> decompiler_call_sites,
+    std::span<const core::Address> decompiler_indirect_call_sites,
+    bool decompiler_callsite_provenance_complete) const {
     telemetry::Span span{"rpc.backend.source.called_functions", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "source"};
     span.attribute("recode.function.id", function.key.entity.value());
     const auto live_query = query_override ? std::move(query_override) : context_.query_state.project_query;
     const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
     const ProjectSourceMaterializationQueryProvider project_provider{query};
+    std::vector<core::FunctionSnapshot> indexed_callees;
+    bool used_indexed_callee_snapshot{};
     if (query) {
-        if (decompiler_call_targets.empty()) {
+        if (instruction_snapshot.empty() && decompiler_callsite_provenance_complete) {
             if (const auto indexed_identities = source_callee_identities_from_index(function)) {
-                const auto result = source_callee_function_snapshots_from_identities(
-                    function, query, *indexed_identities);
+                auto result = source_callee_function_snapshots_from_identities(function, query, *indexed_identities);
+                if (result.size() == indexed_identities->size()) {
+                    indexed_callees = std::move(result);
+                    used_indexed_callee_snapshot = true;
+                }
+            }
+        } else if (instruction_snapshot.empty() && decompiler_call_targets.empty()) {
+            // Existing callers without durable callsite evidence keep the established complete-index shortcut.
+            if (const auto indexed_identities = source_callee_identities_from_index(function)) {
+                auto result = source_callee_function_snapshots_from_identities(function, query, *indexed_identities);
                 span.attribute("recode.function.instruction_source", "decompilation_dependency_index");
                 span.attribute("recode.function.indexed_callee_count",
                                static_cast<std::int64_t>(indexed_identities->size()));
@@ -127,6 +143,22 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
                        static_cast<std::int64_t>(instruction_snapshot.size()));
         for (const auto& instruction : instruction_snapshot)
             add_callee(instruction);
+    } else if (used_indexed_callee_snapshot) {
+        span.attribute("recode.function.instruction_source",
+                       "decompilation_dependency_index_with_pcode_callsite_provenance");
+        span.attribute("recode.function.indexed_callee_count",
+                       static_cast<std::int64_t>(indexed_callees.size()));
+        span.attribute("recode.function.body_instruction_count", std::int64_t{0});
+        span.attribute("recode.function.pcode_callsite_count",
+                       static_cast<std::int64_t>(decompiler_call_sites.size()));
+        span.attribute("recode.function.pcode_indirect_callsite_count",
+                       static_cast<std::int64_t>(decompiler_indirect_call_sites.size()));
+        for (const auto& callsite : decompiler_call_sites)
+            callsites_by_space[callsite.space.name()].try_emplace(callsite.offset, callsite);
+        for (const auto& callsite : decompiler_indirect_call_sites) {
+            indirect_callsites.insert(callsite);
+            indirect_import_reference_sources.insert(callsite);
+        }
     } else if (query) {
         const auto owned_instructions = project_provider.instructions_in(function.body);
         span.attribute("recode.function.instruction_source", "indexed_body_range");
@@ -263,7 +295,11 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
 
     std::vector<core::FunctionSnapshot> result;
     std::unordered_set<std::string> seen_identities;
-    seen_identities.reserve(target_count);
+    seen_identities.reserve(target_count + indexed_callees.size());
+    for (auto& callee : indexed_callees) {
+        if (seen_identities.emplace(callee.key.entity.value()).second)
+            result.push_back(std::move(callee));
+    }
     if (query) {
         constexpr auto batch_size = core::contracts::maximum_function_prototype_lookup_batch_size;
         for (const auto& [unused_space, targets] : targets_by_space) {
@@ -297,7 +333,9 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
                 }
             }
         }
-        span.attribute("recode.function.callee_lookup", "indexed_prototype_batches");
+        span.attribute("recode.function.callee_lookup",
+                       used_indexed_callee_snapshot ? "decompilation_index_and_indexed_prototype_batches"
+                                                    : "indexed_prototype_batches");
     } else {
         // Compatibility fallback for lightweight test contexts without a project query provider.
         for (const auto& [unused_space, targets] : targets_by_space) {
@@ -318,8 +356,9 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
     });
     span.attribute("recode.function.called_function_count", static_cast<std::int64_t>(result.size()));
     span.result(!instruction_snapshot.empty() ? "decompiler_snapshot"
-                : query                       ? "indexed_body_range"
-                                              : "legacy_snapshot_scan");
+                : used_indexed_callee_snapshot ? "decompilation_index_with_pcode_callsites"
+                : query                        ? "indexed_body_range"
+                                               : "legacy_snapshot_scan");
     return result;
 }
 
@@ -487,6 +526,50 @@ BackendSourceRpcService::current_callee_source_dependencies_from_index(const cor
             unique_targets.emplace(core::Address{core::AddressSpaceId{space->string()}, offset});
     }
     return {unique_targets.begin(), unique_targets.end()};
+}
+
+[[nodiscard]] std::optional<std::pair<std::vector<core::Address>, std::vector<core::Address>>>
+BackendSourceRpcService::durable_pcode_call_sites(const JsonValue& envelope) {
+    const auto* input = envelope.find("rpcBuildInput");
+    const auto* operations = input != nullptr && input->is_object() ? input->find("pcodeOperations") : nullptr;
+    if (operations == nullptr || !operations->is_array())
+        return std::nullopt;
+
+    constexpr std::size_t maximum_call_sites{32'768U};
+    std::set<core::Address> callsites;
+    std::set<core::Address> indirect_callsites;
+    for (const auto& operation : operations->array()) {
+        if (!operation.is_object())
+            return std::nullopt;
+        const auto* opcode = operation.find("opcode");
+        if (opcode == nullptr || !opcode->is_string())
+            return std::nullopt;
+        const auto& opcode_text = opcode->string();
+        const bool indirect = opcode_text == "CALLIND" || opcode_text == "callind";
+        if (!indirect && opcode_text != "CALL" && opcode_text != "call")
+            continue;
+
+        const auto* space = operation.find("addressSpace");
+        const auto* address = operation.find("address");
+        if (space == nullptr || !space->is_string() || space->string().empty() || address == nullptr ||
+            !address->is_string())
+            return std::nullopt;
+        std::uint64_t offset{};
+        const auto& text = address->string();
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), offset);
+        if (error != std::errc{} || end != text.data() + text.size())
+            return std::nullopt;
+
+        const core::Address callsite{core::AddressSpaceId{space->string()}, offset};
+        callsites.emplace(callsite);
+        if (indirect)
+            indirect_callsites.emplace(callsite);
+        if (callsites.size() > maximum_call_sites || indirect_callsites.size() > maximum_call_sites)
+            return std::nullopt;
+    }
+    return std::pair{
+        std::vector<core::Address>{callsites.begin(), callsites.end()},
+        std::vector<core::Address>{indirect_callsites.begin(), indirect_callsites.end()}};
 }
 
 [[nodiscard]] std::optional<std::vector<source::GeneratedFunctionCalleeDependency>>

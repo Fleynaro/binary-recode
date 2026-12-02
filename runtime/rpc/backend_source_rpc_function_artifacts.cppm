@@ -476,7 +476,10 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                 telemetry::Span envelope_parse_span{"source.function.durable_envelope_parse",
                                                     telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                                     "source"};
-                const auto envelope = JsonValue::parse(durable->value().artifact_json);
+                const auto envelope = build_mode == source::GeneratedFunctionArtifactBuildMode::source_text
+                                           ? JsonValue::parse_source_materialization(
+                                                 durable->value().artifact_json)
+                                           : JsonValue::parse(durable->value().artifact_json);
                 envelope_parse_span.attribute("recode.source.function.durable_artifact_bytes",
                                               static_cast<std::int64_t>(durable->value().artifact_json.size()));
                 envelope_parse_span.result("durable_envelope_parsed");
@@ -944,30 +947,53 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
         }
     }
     std::vector<core::Address> pcode_call_targets;
+    std::vector<core::Address> pcode_call_sites;
+    std::vector<core::Address> pcode_indirect_call_sites;
+    bool pcode_callsite_provenance_complete{};
     constexpr std::size_t maximum_pcode_call_targets{32'768U};
     std::set<core::Address> unique_pcode_call_targets;
+    std::set<core::Address> unique_pcode_call_sites;
+    std::set<core::Address> unique_pcode_indirect_call_sites;
     if (result->pcode_provenance.empty() && durable_envelope) {
         // Source-text restoration deliberately skips the full debugger graph. Retain just the bounded, already
-        // persisted call-target addresses so API/import resolution still uses the decompiler's exact IAT evidence.
+        // persisted call-target and callsite addresses so source dependencies and import resolution can use the
+        // decompiler's exact evidence without reopening the caller's full listing body.
         for (const auto& target : durable_pcode_call_targets(*durable_envelope)) {
             if (unique_pcode_call_targets.size() >= maximum_pcode_call_targets)
                 break;
             unique_pcode_call_targets.emplace(target);
         }
+        if (const auto call_sites = durable_pcode_call_sites(*durable_envelope)) {
+            unique_pcode_call_sites.insert(call_sites->first.begin(), call_sites->first.end());
+            unique_pcode_indirect_call_sites.insert(call_sites->second.begin(), call_sites->second.end());
+            pcode_callsite_provenance_complete = true;
+        }
     } else {
+        pcode_callsite_provenance_complete = !result->pcode_provenance.empty();
         for (const auto& operation : result->pcode_provenance) {
-            if (unique_pcode_call_targets.size() >= maximum_pcode_call_targets)
-                break;
-            if ((operation.opcode != "CALL" && operation.opcode != "CALLIND" && operation.opcode != "call" &&
-                 operation.opcode != "callind") ||
-                !operation.call_target_address ||
-                !operation.call_target_space)
+            const bool indirect = operation.opcode == "CALLIND" || operation.opcode == "callind";
+            const bool is_call = indirect || operation.opcode == "CALL" || operation.opcode == "call";
+            if (!is_call)
                 continue;
-            unique_pcode_call_targets.emplace(
-                core::Address{core::AddressSpaceId{*operation.call_target_space}, *operation.call_target_address});
+            if (operation.address_space.empty()) {
+                pcode_callsite_provenance_complete = false;
+            } else {
+                const core::Address callsite{core::AddressSpaceId{operation.address_space}, operation.address};
+                unique_pcode_call_sites.emplace(callsite);
+                if (indirect)
+                    unique_pcode_indirect_call_sites.emplace(callsite);
+            }
+            if (operation.call_target_address && operation.call_target_space &&
+                unique_pcode_call_targets.size() < maximum_pcode_call_targets)
+                unique_pcode_call_targets.emplace(
+                    core::Address{core::AddressSpaceId{*operation.call_target_space},
+                                  *operation.call_target_address});
         }
     }
     pcode_call_targets.assign(unique_pcode_call_targets.begin(), unique_pcode_call_targets.end());
+    pcode_call_sites.assign(unique_pcode_call_sites.begin(), unique_pcode_call_sites.end());
+    pcode_indirect_call_sites.assign(unique_pcode_indirect_call_sites.begin(),
+                                     unique_pcode_indirect_call_sites.end());
     // Keep the artifact builder's mutable name maps local to this function. A bounded prefix snapshot is enough
     // for local-name fallback; the shared maps are merged below under their mutex so parallel source tasks do not
     // mutate std::map internals concurrently.
@@ -1328,8 +1354,11 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                 return std::string{};
             return context_.project_state.facade->register_name(space, offset, size);
         },
-        .called_functions = [this, query, source_map_instructions, pcode_call_targets](const auto& target) {
-            return called_functions(target, source_map_instructions, query, pcode_call_targets);
+        .called_functions = [this, query, source_map_instructions, pcode_call_targets, pcode_call_sites,
+                             pcode_indirect_call_sites, pcode_callsite_provenance_complete](const auto& target) {
+            return called_functions(target, source_map_instructions, query, pcode_call_targets,
+                                    pcode_call_sites, pcode_indirect_call_sites,
+                                    pcode_callsite_provenance_complete);
         },
         .function_source_relative_path =
             [this, query](const auto& target, std::string_view extension) {

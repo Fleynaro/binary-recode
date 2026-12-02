@@ -2775,51 +2775,101 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
                        telemetry::Field{"recode.source.global_definition.companion_count",
                                         static_cast<std::int64_t>(companion_outputs.size())}});
     if (!definition_members.empty()) {
+        constexpr auto owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
         auto current_query = context_.project_state.facade->query();
         auto current_provider = recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{
             current_query, context_.project_state.facade};
         std::map<core::GeneratedSourceFileMember, std::string> owners_by_member;
-        constexpr auto owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
-        for (std::size_t offset{}; offset < definition_members.size(); offset += owner_batch_size) {
-            const auto count = std::min(owner_batch_size, definition_members.size() - offset);
-            const auto owners = current_provider.generated_source_member_owners(
-                std::span<const core::GeneratedSourceFileMember>{definition_members}.subspan(offset, count));
-            if (!owners)
-                throw RpcError{-32001, "Unable to resolve global definition ownership: " + owners.error().message};
-            for (const auto& owner : *owners)
-                owners_by_member.insert_or_assign(owner.member, owner.file_id);
-        }
         std::vector<core::GeneratedSourceFileMember> unowned;
-        for (const auto& member : definition_members)
-            if (!owners_by_member.contains(member))
-                unowned.push_back(member);
+        const auto refresh_definition_owners = [&] {
+            current_query = context_.project_state.facade->query();
+            if (!current_query)
+                throw RpcError{-32001, "Unable to refresh global definition ownership."};
+            current_provider = recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{
+                current_query, context_.project_state.facade};
+            owners_by_member.clear();
+            for (std::size_t offset{}; offset < definition_members.size(); offset += owner_batch_size) {
+                const auto count = std::min(owner_batch_size, definition_members.size() - offset);
+                const auto owners = current_provider.generated_source_member_owners(
+                    std::span<const core::GeneratedSourceFileMember>{definition_members}.subspan(offset, count));
+                if (!owners)
+                    throw RpcError{-32001,
+                                   "Unable to resolve global definition ownership: " + owners.error().message};
+                for (const auto& owner : *owners)
+                    owners_by_member.insert_or_assign(owner.member, owner.file_id);
+            }
+            unowned.clear();
+            for (const auto& member : definition_members)
+                if (!owners_by_member.contains(member))
+                    unowned.push_back(member);
+        };
+        refresh_definition_owners();
         if (!unowned.empty()) {
             auto default_path = core::generated_global_definition_relative_path(file.relative_path).generic_string();
             if (default_path.empty())
                 default_path = "globals/default.cpp";
-            const auto existing = current_provider.generated_source_file_by_path(default_path);
-            if (!existing)
-                throw RpcError{-32001, "Unable to inspect the default global definition layout: " +
-                                           existing.error().message};
-            core::GeneratedSourceFile layout;
-            if (existing->has_value()) {
-                layout = existing->value();
-            } else {
-                layout.id = core::generated_source_file_identity(default_path).id;
-                layout.relative_path = default_path;
-                layout.kind = core::GeneratedSourceFileKind::implementation;
+            constexpr std::size_t maximum_revision_conflict_retries{40U};
+            const auto retry_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+            std::size_t revision_conflict_retries{};
+            for (;;) {
+                const auto existing = current_provider.generated_source_file_by_path(default_path);
+                if (!existing)
+                    throw RpcError{-32001, "Unable to inspect the default global definition layout: " +
+                                               existing.error().message};
+                core::GeneratedSourceFile layout;
+                if (existing->has_value()) {
+                    layout = existing->value();
+                } else {
+                    layout.id = core::generated_source_file_identity(default_path).id;
+                    layout.relative_path = default_path;
+                    layout.kind = core::GeneratedSourceFileKind::implementation;
+                }
+                for (const auto& member : unowned)
+                    if (std::ranges::find(layout.members, member) == layout.members.end())
+                        layout.members.push_back(member);
+                const auto committed = context_.project_state.facade->mutate_generated_source_files(
+                    {layout}, {}, current_provider.current_revision());
+                if (committed) {
+                    current_query = context_.project_state.facade->query();
+                    if (!current_query)
+                        throw RpcError{-32001,
+                                       "Unable to refresh the project after persisting the default global layout."};
+                    current_provider =
+                        recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{
+                            current_query, context_.project_state.facade};
+                    break;
+                }
+                const auto& error = committed.error();
+                const bool revision_changed = error.code == core::DiagnosticCode::conflict &&
+                                              error.message.find("Project revision changed before commit") !=
+                                                  std::string::npos;
+                if (!revision_changed || revision_conflict_retries >= maximum_revision_conflict_retries ||
+                    std::chrono::steady_clock::now() >= retry_deadline) {
+                    if (global_definition_span)
+                        global_definition_span->attribute(
+                            "recode.source.global_definition.layout_revision_conflict_retries",
+                            static_cast<std::int64_t>(revision_conflict_retries));
+                    throw RpcError{-32001, "Unable to persist the default global definition layout: " +
+                                               error.message};
+                }
+                ++revision_conflict_retries;
+                refresh_definition_owners();
+                if (unowned.empty())
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds{25});
             }
-            for (const auto& member : unowned)
-                if (std::ranges::find(layout.members, member) == layout.members.end())
-                    layout.members.push_back(member);
-            const auto committed = context_.project_state.facade->mutate_generated_source_files(
-                {layout}, {}, current_provider.current_revision());
-            if (!committed)
-                throw RpcError{-32001, "Unable to persist the default global definition layout: " +
-                                           committed.error().message};
-            current_query = context_.project_state.facade->query();
-            current_provider = recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{
-                current_query, context_.project_state.facade};
+            if (global_definition_span) {
+                global_definition_span->attribute(
+                    "recode.source.global_definition.layout_revision_conflict_retries",
+                    static_cast<std::int64_t>(revision_conflict_retries));
+                if (revision_conflict_retries != 0U)
+                    telemetry::log(
+                        telemetry::Severity::warning, "source",
+                        "Retried a concurrent project revision change while publishing a default global layout",
+                        std::array{telemetry::Field{"recode.source.global_definition.path", default_path},
+                                   telemetry::Field{"recode.source.global_definition.layout_revision_conflict_retries",
+                                                    static_cast<std::int64_t>(revision_conflict_retries)}});
+            }
         }
         std::set<std::string, std::less<>> definition_file_ids;
         for (std::size_t offset{}; offset < definition_members.size(); offset += owner_batch_size) {
