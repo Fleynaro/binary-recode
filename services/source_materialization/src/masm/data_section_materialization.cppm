@@ -1009,6 +1009,45 @@ public:
         }
         for (const auto offset : relocations_with_interior_labels)
             relocations_at.erase(offset);
+        std::set<std::uint64_t> grouped_import_slot_offsets;
+        for (const auto& [offset, slot] : imports_at) {
+            const auto end = offset + slot->width;
+            if (slot->width > 16U)
+                continue;
+            const auto interior_symbol = symbols_at.upper_bound(offset);
+            if (interior_symbol != symbols_at.end() && interior_symbol->first < end)
+                continue;
+            const auto interior_relocation = relocations_at.lower_bound(offset);
+            if (interior_relocation != relocations_at.end() && interior_relocation->first < end)
+                continue;
+            const auto interior_slot = std::next(imports_at.find(offset));
+            if (interior_slot != imports_at.end() && interior_slot->first < end)
+                continue;
+            const auto overlapping_unresolved = unresolved_references_at.lower_bound(offset);
+            if (overlapping_unresolved != unresolved_references_at.end() && overlapping_unresolved->first < end)
+                continue;
+            const auto preceding_unresolved = unresolved_references_at.lower_bound(offset);
+            if (preceding_unresolved != unresolved_references_at.begin()) {
+                const auto& [previous_offset, previous] = *std::prev(preceding_unresolved);
+                if (previous_offset + previous->width > offset)
+                    continue;
+            }
+            const auto interior_layout_comment = layout_comments_at.lower_bound(offset);
+            if (interior_layout_comment != layout_comments_at.end() && interior_layout_comment->first < end)
+                continue;
+            bool contains_oversized_data_root{};
+            for (auto root = data_objects_at.lower_bound(offset);
+                 root != data_objects_at.end() && root->first < end; ++root) {
+                if (std::ranges::any_of(root->second, [&](const DataObjectRoot* item) {
+                        return data_object_declared_size(*item) > end - item->offset;
+                    })) {
+                    contains_oversized_data_root = true;
+                    break;
+                }
+            }
+            if (!contains_oversized_data_root)
+                grouped_import_slot_offsets.emplace(offset);
+        }
         const auto section_start_label = section_address_anchor(input.section_name, input.section_file_backed);
         const auto section_end_label = "recode_" + safe_section + "_end";
         const auto offset_macro = "CHECK_OFFSET";
@@ -1125,6 +1164,7 @@ public:
             const auto offset = static_cast<std::uint64_t>(cursor);
             std::erase_if(active_layout_ranges, [offset](const auto& range) { return range.first <= offset; });
             const bool symbol_starts_here = symbol_position != symbols_at.end() && symbol_position->first == offset;
+            const bool grouped_import_slot = grouped_import_slot_offsets.contains(offset);
             if (typed_root_end_position != typed_root_ends.end() && *typed_root_end_position == offset) {
                 if ((!last_checked_offset || *last_checked_offset != offset) && !append_offset_check(offset))
                     return output_limit_error();
@@ -1133,7 +1173,8 @@ public:
                 separator_before_next_block = true;
                 ++typed_root_end_position;
             }
-            if (data_object_position != data_objects_at.end() && data_object_position->first == offset) {
+            if (!grouped_import_slot && data_object_position != data_objects_at.end() &&
+                data_object_position->first == offset) {
                 const auto labels = symbols_at.find(offset);
                 const bool has_global_label =
                     labels != symbols_at.end() &&
@@ -1256,14 +1297,46 @@ public:
                     return std::max(depth, range.second);
                 });
             if (import_position != import_comments.end() && import_position->first == offset) {
-                for (const auto* slot : import_position->second)
+                for (const auto* slot : import_position->second) {
                     if (!append_tabs(layout_depth) || !assembly.append("; IAT slot for imported API: ") ||
-                        !assembly.append(safe_comment(slot->library_name)) || !assembly.append('!') ||
-                        !assembly.append(safe_comment(slot->api_name)) ||
-                        !assembly.append("; original bytes retained.\n"))
+                        (!slot->library_name.empty() &&
+                         (!assembly.append(safe_comment(slot->library_name)) || !assembly.append('!'))) ||
+                        !assembly.append(safe_comment(slot->api_name)) || !assembly.append(" (") ||
+                        !assembly.append_decimal(slot->width) || !assembly.append(" bytes); original bytes retained.\n")
+                    )
                         return output_limit_error();
+                }
                 separator_before_next_block = false;
                 ++import_position;
+            }
+
+            if (grouped_import_slot) {
+                const auto* slot = imports_at.at(offset);
+                const auto slot_end = offset + slot->width;
+                if (!ensure_byte_window(offset) || slot_end > byte_window_start + byte_window_size)
+                    return byte_read_error ? std::unexpected(*byte_read_error) : output_limit_error();
+                if (!append_tabs(layout_depth) || !assembly.append("DB "))
+                    return output_limit_error();
+                for (auto byte_offset = offset; byte_offset < slot_end; ++byte_offset) {
+                    const auto byte = byte_window[static_cast<std::size_t>(byte_offset - byte_window_start)];
+                    if ((byte_offset != offset && !assembly.append(',')) || !assembly.append_byte_hex(byte) ||
+                        !assembly.append('h'))
+                        return output_limit_error();
+                }
+                if (!append_trailing_address_comment(offset) || !assembly.append('\n') ||
+                    !append_offset_check(slot_end, layout_depth) ||
+                    (slot_end < render_end && !assembly.append('\n')))
+                    return output_limit_error();
+                output.raw_byte_count += slot->width;
+                cursor = static_cast<std::size_t>(slot_end);
+                while (data_object_position != data_objects_at.end() && data_object_position->first < slot_end)
+                    ++data_object_position;
+                while (typed_root_end_position != typed_root_ends.end() && *typed_root_end_position < slot_end)
+                    ++typed_root_end_position;
+                while (layout_position != layout_comments_at.end() && layout_position->first < slot_end)
+                    ++layout_position;
+                separator_before_next_block = slot_end < render_end;
+                continue;
             }
 
             if (relocation_position != relocations_at.end() && relocation_position->first == offset) {

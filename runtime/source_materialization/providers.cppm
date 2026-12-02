@@ -281,9 +281,17 @@ struct SourceMasmRangeReferenceCaptureStats final {
     std::size_t reference_row_count{};
 };
 
-/// Bounded data/label symbols whose addresses lie in one initialized MASM section.
+/// An existing imported data symbol whose address lies in one initialized MASM section.
+struct SourceMasmImportedGlobal final {
+    std::string entity_id;
+    core::Address address;
+    std::string symbol_name;
+};
+
+/// Bounded data/label symbols and import names captured from one initialized MASM section.
 struct SourceMasmSectionSymbolCapture final {
     std::vector<std::pair<std::string, core::Address>> symbols_by_identity;
+    std::vector<SourceMasmImportedGlobal> imported_globals;
     std::size_t page_count{};
 };
 
@@ -1932,6 +1940,9 @@ public:
                     (symbol.kind != core::SymbolKind::data && symbol.kind != core::SymbolKind::label))
                     continue;
                 capture.symbols_by_identity.emplace_back(symbol.id.value(), *symbol.address);
+                if (symbol.kind == core::SymbolKind::data && symbol.source == core::SymbolSource::import &&
+                    symbol.name.starts_with("__imp_") && symbol.name.size() > 6U)
+                    capture.imported_globals.push_back({symbol.id.value(), *symbol.address, symbol.name});
                 if (capture.symbols_by_identity.size() > maximum_symbols) {
                     auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                    "MASM data section exceeds its 131072-symbol capture limit");
@@ -1961,6 +1972,13 @@ public:
             std::unique(capture.symbols_by_identity.begin(), capture.symbols_by_identity.end(),
                         [](const auto& left, const auto& right) { return left.first == right.first; }),
             capture.symbols_by_identity.end());
+        std::ranges::sort(capture.imported_globals, [](const auto& left, const auto& right) {
+            return std::tie(left.address, left.entity_id) < std::tie(right.address, right.entity_id);
+        });
+        capture.imported_globals.erase(
+            std::unique(capture.imported_globals.begin(), capture.imported_globals.end(),
+                        [](const auto& left, const auto& right) { return left.entity_id == right.entity_id; }),
+            capture.imported_globals.end());
         span.attribute("recode.source.provider.page_count", static_cast<std::int64_t>(capture.page_count));
         span.attribute("recode.source.provider.symbol_count",
                        static_cast<std::int64_t>(capture.symbols_by_identity.size()));

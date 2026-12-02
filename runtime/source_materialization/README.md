@@ -234,8 +234,11 @@ each validated root to the service's MASM input and truncates comments before
 retaining them. `capture_masm_section_symbols` reads data/label symbols in the
 same section through indexed pages of at most 512 rows, validates page shape and
 cursor progress, applies the same 131,072-row cap, and returns sorted unique
-symbol identities with page/count telemetry. RPC no longer owns either of these
-database cursor loops. `capture_masm_references_in_range` streams an inclusive
+symbol identities with page/count telemetry. It also retains bounded names and
+identities for import-source data symbols named `__imp_<API>`. Section rendering
+uses these facts to annotate and group each original-width IAT byte sequence
+without changing its bytes or adding linker declarations. RPC no longer owns
+either database cursor loop. `capture_masm_references_in_range` streams an inclusive
 address range through bounded keyset pages (up to 8,192 rows, with smaller pages
 available for tight working sets), checks range/order/cursor integrity, honors
 cancellation, and stops after 1,048,576 examined rows. `has_masm_references_in_range`

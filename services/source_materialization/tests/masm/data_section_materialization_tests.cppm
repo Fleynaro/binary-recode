@@ -654,7 +654,9 @@ TEST(MasmDataSectionMaterialization, KeepsImportedIatBytesAndAddsConciseEnglishC
     input.start = {core::AddressSpaceId{"ram"}, 0x140040000U};
     input.original_bytes = {0x01U, 0x02U, 0x10U, 0x20U, 0x30U, 0x40U, 0x50U, 0x60U,
                             0x70U, 0x80U, 0x90U, 0x05U, 0x06U, 0x07U, 0x08U, 0x09U};
-    input.import_slots.push_back({2U, 8U, "kernel32.dll", "GetTickCount"});
+    input.import_slots.push_back({2U, 8U, {}, "GetTickCount", "ghidra-import-iat:GetTickCount"});
+    for (std::uint64_t offset = 2U; offset < 10U; ++offset)
+        input.data_objects.push_back({offset, 1U, {}, "void_t*", false, false, {}});
     input.relocations.push_back({2U, 8U, data_sections::RelocationEncoding::pointer, "__imp_GetTickCount",
                                  data_sections::SymbolKind::function, "GetTickCount", 0});
 
@@ -664,12 +666,19 @@ TEST(MasmDataSectionMaterialization, KeepsImportedIatBytesAndAddsConciseEnglishC
     EXPECT_TRUE(output->compile_ready);
     EXPECT_EQ(output->relocation_count, 0U);
     EXPECT_EQ(output->raw_byte_count, input.original_bytes.size());
-    EXPECT_NE(output->content.find("; IAT slot for imported API: kernel32.dll!GetTickCount; original bytes retained."),
+    EXPECT_NE(output->content.find("; IAT slot for imported API: GetTickCount (8 bytes); original bytes retained."),
               std::string::npos);
-    EXPECT_NE(output->content.find("DB 10h,20h,30h,40h,50h,60h,70h,80h,90h,5h,6h,7h,8h,9h ; Address: 0x140040002"),
-              std::string::npos);
+    EXPECT_NE(output->content.find("; IAT slot for imported API: GetTickCount (8 bytes); original bytes retained.\n"
+                                   "DB 10h,20h,30h,40h,50h,60h,70h,80h ; Address: 0x140040002\n"
+                                   "CHECK_OFFSET recode_rdata_start, 0Ah\n"),
+              std::string::npos)
+        << output->content;
+    EXPECT_EQ(output->content.find("void_t*"), std::string::npos);
     EXPECT_EQ(output->content.find("EXTERN __imp_GetTickCount"), std::string::npos);
     EXPECT_EQ(output->content.find("PUBLIC __imp_GetTickCount"), std::string::npos);
+    EXPECT_EQ(output->content.find("IMAGEREL __imp_GetTickCount"), std::string::npos);
+    EXPECT_EQ(output->content.find("OFFSET __imp_GetTickCount"), std::string::npos);
+    EXPECT_NE(output->content.find("DB 90h,5h,6h,7h,8h,9h ; Address: 0x14004000A"), std::string::npos);
 }
 
 TEST(MasmDataSectionMaterialization, RetainsBytesAndReportsOverlappingRelocations) {

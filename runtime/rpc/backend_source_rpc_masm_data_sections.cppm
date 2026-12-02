@@ -261,6 +261,28 @@ BackendSourceRpcService::regenerate_masm_data_section(
     auto symbol_capture = project_provider.capture_masm_section_symbols(capture_range, stop);
     if (!symbol_capture)
         return fail(symbol_capture.error(), "capture_section_symbols");
+    std::map<std::uint64_t, const source_materialization::SourceMasmImportedGlobal*> imported_globals_by_offset;
+    std::set<std::uint64_t> ambiguous_import_offsets;
+    for (const auto& imported : symbol_capture->imported_globals) {
+        if (imported.address.space != region.range.start.space ||
+            imported.address.offset < capture_range.start.offset ||
+            imported.address.offset > capture_range.end.offset ||
+            !imported.symbol_name.starts_with("__imp_") || imported.symbol_name.size() <= 6U)
+            continue;
+        const auto relative_offset = imported.address.offset - region.range.start.offset;
+        if (ambiguous_import_offsets.contains(relative_offset))
+            continue;
+        const auto [existing, inserted] = imported_globals_by_offset.try_emplace(relative_offset, &imported);
+        if (!inserted && (existing->second->entity_id != imported.entity_id ||
+                          existing->second->symbol_name != imported.symbol_name)) {
+            imported_globals_by_offset.erase(existing);
+            ambiguous_import_offsets.insert(relative_offset);
+        }
+    }
+    for (const auto& [offset, imported] : imported_globals_by_offset) {
+        input.import_slots.push_back({offset, input.pointer_size, {}, imported->symbol_name.substr(6U),
+                                      imported->entity_id});
+    }
     auto section_symbols = std::move(symbol_capture->symbols_by_identity);
     std::vector<std::string> section_global_ids;
     std::vector<core::Address> section_symbol_addresses;
@@ -730,7 +752,12 @@ BackendSourceRpcService::regenerate_masm_data_section(
     if (!overlays)
         return fail(overlays.error(), "plan_section_relocations");
     input.relocations = std::move(overlays->relocations);
-    input.import_slots = std::move(overlays->import_slots);
+    for (auto& slot : overlays->import_slots) {
+        const auto existing = std::ranges::find(input.import_slots, slot.offset, &data_sections::ImportSlot::offset);
+        if (existing == input.import_slots.end() && !slot.api_name.empty())
+            input.import_slots.push_back(std::move(slot));
+    }
+    std::ranges::sort(input.import_slots, {}, &data_sections::ImportSlot::offset);
     input.unresolved_reference_fields = std::move(overlays->unresolved_fields);
 
     if (input.relocations.size() > input.maximum_relocations ||
