@@ -4274,6 +4274,21 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
     initial_events.push_back(
         core::events::function_state_changed(project, overloaded_function, correlation, "runtime-test"));
 
+    core::FunctionSnapshot undefined_shared_function;
+    undefined_shared_function.key = core::FunctionKey{
+        core::EntityId{"indexed-undefined-shared-function"},
+        core::Address{core::AddressSpaceId{"ram"}, 0x7210U}};
+    undefined_shared_function.name = "indexed_undefined_shared_function";
+    undefined_shared_function.undefined = true;
+    undefined_shared_function.body.add(core::AddressRange{
+        core::Address{core::AddressSpaceId{"ram"}, 0x7204U},
+        core::Address{core::AddressSpaceId{"ram"}, 0x7205U}});
+    undefined_shared_function.body.add(core::AddressRange{
+        undefined_shared_function.key.entry,
+        core::Address{undefined_shared_function.key.entry.space, undefined_shared_function.key.entry.offset + 1U}});
+    initial_events.push_back(
+        core::events::function_state_changed(project, undefined_shared_function, correlation, "runtime-test"));
+
     core::Instruction instruction;
     instruction.key = core::InstructionKey{core::EntityId{"indexed-instruction"},
                                            core::Address{core::AddressSpaceId{"ram"}, 0x7201U}};
@@ -4561,7 +4576,21 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
         std::get<std::vector<core::FunctionSnapshot>>(next_function_cursor_page->rows);
     ASSERT_EQ(next_function_cursor_rows.size(), 1U);
     EXPECT_EQ(next_function_cursor_rows.front().key.entity, overloaded_function.key.entity);
-    EXPECT_FALSE(next_function_cursor_page->has_more);
+    EXPECT_TRUE(next_function_cursor_page->has_more);
+    ASSERT_TRUE(next_function_cursor_page->next_cursor);
+    const core::contracts::ProjectModelAddressCursorPageRequest final_function_cursor_request{
+        core::contracts::ProjectModelAddressPageKind::function_entries, std::nullopt,
+        next_function_cursor_page->next_cursor, 1U};
+    const auto final_function_cursor_page = pinned->project_model_address_cursor_page(final_function_cursor_request);
+    ASSERT_TRUE(final_function_cursor_page)
+        << (final_function_cursor_page ? "" : final_function_cursor_page.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_address_cursor_page(
+        *final_function_cursor_page, final_function_cursor_request));
+    const auto& final_function_cursor_rows =
+        std::get<std::vector<core::FunctionSnapshot>>(final_function_cursor_page->rows);
+    ASSERT_EQ(final_function_cursor_rows.size(), 1U);
+    EXPECT_EQ(final_function_cursor_rows.front().key.entity, undefined_shared_function.key.entity);
+    EXPECT_FALSE(final_function_cursor_page->has_more);
     const core::contracts::ProjectModelFunctionCursorPageRequest first_pinned_function_page_request{
         std::nullopt, 1U};
     const auto first_pinned_function_page =
@@ -4583,7 +4612,18 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
         *next_pinned_function_page, next_pinned_function_page_request));
     ASSERT_EQ(next_pinned_function_page->functions.size(), 1U);
     EXPECT_EQ(next_pinned_function_page->functions.front().key.entity, overloaded_function.key.entity);
-    EXPECT_FALSE(next_pinned_function_page->has_more);
+    EXPECT_TRUE(next_pinned_function_page->has_more);
+    const core::contracts::ProjectModelFunctionCursorPageRequest final_pinned_function_page_request{
+        next_pinned_function_page->next_cursor, 1U};
+    const auto final_pinned_function_page =
+        pinned->project_model_function_cursor_page(final_pinned_function_page_request);
+    ASSERT_TRUE(final_pinned_function_page)
+        << (final_pinned_function_page ? "" : final_pinned_function_page.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_function_cursor_page(
+        *final_pinned_function_page, final_pinned_function_page_request));
+    ASSERT_EQ(final_pinned_function_page->functions.size(), 1U);
+    EXPECT_EQ(final_pinned_function_page->functions.front().key.entity, undefined_shared_function.key.entity);
+    EXPECT_FALSE(final_pinned_function_page->has_more);
     const core::contracts::ProjectModelAddressPageRequest symbol_address_page_request{
         core::contracts::ProjectModelAddressPageKind::symbols,
         core::AddressRange{core::Address{core::AddressSpaceId{"register"}, 0x200U},
@@ -4651,7 +4691,7 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
     const auto first_function_page = pinned->project_model_enumeration_page(function_enumeration, 0U, 1U);
     ASSERT_TRUE(first_function_page) << (first_function_page ? "" : first_function_page.error().message);
     ASSERT_TRUE(core::contracts::validate_project_model_enumeration_page(
-        *first_function_page, function_enumeration.kind, 0U, 1U, 2U));
+        *first_function_page, function_enumeration.kind, 0U, 1U, 3U));
     const auto& first_function_rows = std::get<std::vector<core::FunctionSnapshot>>(first_function_page->rows);
     ASSERT_EQ(first_function_rows.size(), 1U);
     EXPECT_EQ(first_function_rows.front().key.entity, function.key.entity);
@@ -4705,22 +4745,29 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
         core::Address{function.key.entry.space, function.key.entry.offset + 4U});
     ASSERT_TRUE(disconnected_candidates)
         << (disconnected_candidates ? "" : disconnected_candidates.error().message);
-    ASSERT_EQ(disconnected_candidates->size(), 1U);
+    ASSERT_EQ(disconnected_candidates->size(), 2U);
     EXPECT_EQ(disconnected_candidates->front().key.entity, function.key.entity);
     const std::array owner_addresses{
         core::Address{function.key.entry.space, function.key.entry.offset + 1U},
         core::Address{function.key.entry.space, function.key.entry.offset + 2U},
-        core::Address{function.key.entry.space, function.key.entry.offset + 4U}};
+        core::Address{function.key.entry.space, function.key.entry.offset + 4U},
+        core::Address{function.key.entry.space, 0x7210U}};
     const auto function_owners = pinned->function_candidates_containing_batch(owner_addresses);
     ASSERT_TRUE(function_owners) << (function_owners ? "" : function_owners.error().message);
-    ASSERT_EQ(function_owners->size(), 2U);
+    ASSERT_EQ(function_owners->size(), 3U);
     EXPECT_EQ(function_owners->front().address_index, 0U);
     EXPECT_EQ(function_owners->front().function.key.entity, function.key.entity);
-    EXPECT_EQ(function_owners->back().address_index, 2U);
-    EXPECT_EQ(function_owners->back().function.key.entity, function.key.entity);
+    EXPECT_EQ((*function_owners)[1].address_index, 2U);
+    EXPECT_EQ((*function_owners)[1].function.key.entity, function.key.entity);
+    EXPECT_EQ(function_owners->back().address_index, 3U);
+    EXPECT_EQ(function_owners->back().function.key.entity, undefined_shared_function.key.entity);
     const auto function_owner_flags = pinned->function_owner_flags_batch(owner_addresses);
     ASSERT_TRUE(function_owner_flags) << (function_owner_flags ? "" : function_owner_flags.error().message);
-    EXPECT_EQ(*function_owner_flags, (std::vector<std::uint8_t>{1U, 0U, 1U}));
+    EXPECT_EQ(*function_owner_flags, (std::vector<std::uint8_t>{1U, 0U, 1U, 1U}));
+    const auto concrete_function_owner_flags = pinned->function_non_undefined_owner_flags_batch(owner_addresses);
+    ASSERT_TRUE(concrete_function_owner_flags)
+        << (concrete_function_owner_flags ? "" : concrete_function_owner_flags.error().message);
+    EXPECT_EQ(*concrete_function_owner_flags, (std::vector<std::uint8_t>{1U, 0U, 1U, 0U}));
     const std::array function_entry_addresses{
         function.key.entry, function.key.entry,
         core::Address{function.key.entry.space, 0xDEADBEEFU},

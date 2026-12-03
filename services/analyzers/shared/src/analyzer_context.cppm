@@ -4597,6 +4597,34 @@ public:
         return *flags;
     }
 
+    /// Checks whether persisted body ownership includes a non-undefined function for a bounded address batch.
+    /// @param addresses At most 512 addresses in the RAM space.
+    /// @return Aligned flags; providers without an ownership-classification query conservatively treat every owner as
+    ///         non-undefined so inferred bodies cannot cross a concrete-function boundary.
+    [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string>
+    project_function_non_undefined_owner_flags(std::span<const Address> addresses) const {
+        constexpr std::size_t maximum_batch =
+            recode::core::contracts::maximum_project_model_enumeration_page_size;
+        if (addresses.size() > maximum_batch)
+            return std::unexpected(std::string{"Project non-undefined owner lookup exceeds 512 addresses"});
+        const auto* query = project_query();
+        if (query == nullptr) {
+            if (project_model_read_source_ && project_model_read_source_->has_function_owner)
+                return project_model_read_source_->has_function_owner(addresses);
+            return std::vector<std::uint8_t>(addresses.size(), 0U);
+        }
+        std::vector<recode::core::Address> project_addresses;
+        project_addresses.reserve(addresses.size());
+        for (const Address address : addresses)
+            project_addresses.emplace_back(recode::core::AddressSpaceId{"ram"}, address);
+        const auto flags = query->function_non_undefined_owner_flags_batch(project_addresses);
+        if (!flags)
+            return std::unexpected(flags.error().message);
+        if (flags->size() != addresses.size())
+            return std::unexpected(std::string{"Project query returned misaligned non-undefined owner flags"});
+        return *flags;
+    }
+
     /// Checks exact persisted function entries for a bounded batch of RAM addresses.
     /// @param entries At most 512 candidate function entries.
     /// @return Aligned exact-entry flags; contexts without a project query return zero flags.
@@ -6074,7 +6102,8 @@ public:
                                                         std::span<const Address> instruction_starts,
                                                         std::string analysis_provenance,
                                                         std::string* rejection_reason,
-                                                        bool undefined) {
+                                                        bool undefined,
+                                                        bool allow_shared_undefined_body = false) {
         MutationScope mutation{*this, "function"};
         const auto reject = [&](std::string_view reason) {
             if (rejection_reason != nullptr)
@@ -6104,7 +6133,8 @@ public:
             } else {
                 normalized.push_back(range);
             }
-            if (function_body_overlaps_range(range.start, range.end))
+            if (allow_shared_undefined_body ? function_body_range_has_non_undefined_owner(range.start, range.end)
+                                            : function_body_overlaps_range(range.start, range.end))
                 return reject("existing_function_owner");
         }
         if (!std::ranges::any_of(normalized, [entry](const AddressRange& range) { return range.contains(entry); }))
@@ -6124,10 +6154,27 @@ public:
                 return reject("persisted_owner_query_failed");
             if (owners->size() != count)
                 return reject("persisted_owner_query_misaligned");
-            if (std::ranges::any_of(*owners, [](std::uint8_t owner) { return owner != 0U; }))
-                return reject("existing_function_owner");
-            if (std::ranges::any_of(batch, [this](Address address) { return function_containing(address) != nullptr; }))
-                return reject("existing_function_owner");
+            if (!allow_shared_undefined_body) {
+                if (std::ranges::any_of(*owners, [](std::uint8_t owner) { return owner != 0U; }))
+                    return reject("existing_function_owner");
+                if (std::ranges::any_of(batch,
+                                        [this](Address address) { return function_containing(address) != nullptr; }))
+                    return reject("existing_function_owner");
+                continue;
+            }
+            const auto concrete_owners = project_function_non_undefined_owner_flags(batch);
+            if (!concrete_owners)
+                return reject("persisted_owner_classification_query_failed");
+            if (concrete_owners->size() != count)
+                return reject("persisted_owner_classification_query_misaligned");
+            for (std::size_t index{}; index < count; ++index) {
+                const Address address = batch[index];
+                if (((*owners)[index] != 0U &&
+                     ((*concrete_owners)[index] != 0U || address == entry)) ||
+                    function_body_has_non_undefined_owner(address) ||
+                    (address == entry && function_containing(address) != nullptr))
+                    return reject("existing_function_owner");
+            }
         }
 
         // Persisted decoded Listing evidence takes precedence for function ownership. Earlier legacy callbacks can
@@ -9663,6 +9710,47 @@ public:
             if (owners != function_body_page_owners_.end()) {
                 for (const Function* function : owners->second) {
                     if (function == nullptr)
+                        continue;
+                    if (std::ranges::any_of(function->body_ranges, [start, end](const AddressRange& range) {
+                            return range.start <= end && start <= range.end;
+                        }))
+                        return true;
+                }
+            }
+            if (page == last_page)
+                break;
+        }
+        return false;
+    }
+
+    /// Returns whether a live concrete (non-undefined) function body contains one address.
+    /// @param address Address to inspect in the bounded body-page index.
+    /// @return True when any live non-undefined body owns the address.
+    [[nodiscard]] bool function_body_has_non_undefined_owner(Address address) const noexcept {
+        const auto owners = function_body_page_owners_.find(address >> 12U);
+        if (owners == function_body_page_owners_.end())
+            return false;
+        return std::ranges::any_of(owners->second, [address](const Function* function) {
+            return function != nullptr && !function->undefined && function_body_contains_address(*function, address);
+        });
+    }
+
+    /// Returns whether a live concrete function body intersects one inclusive range.
+    /// @param start First proposed body byte.
+    /// @param end Inclusive final proposed body byte.
+    /// @return True when an existing non-undefined body overlaps any byte in the range.
+    /// @remarks This is the ownership guard used by UndefinedFunctionCoverage's Ghidra-compatible shared-tail
+    ///          mode; undefined owners may share code, while concrete functions remain exclusive.
+    [[nodiscard]] bool function_body_range_has_non_undefined_owner(Address start, Address end) const noexcept {
+        if (start > end)
+            return false;
+        const std::uint64_t first_page = start >> 12U;
+        const std::uint64_t last_page = end >> 12U;
+        for (std::uint64_t page = first_page;; ++page) {
+            const auto owners = function_body_page_owners_.find(page);
+            if (owners != function_body_page_owners_.end()) {
+                for (const Function* function : owners->second) {
+                    if (function == nullptr || function->undefined)
                         continue;
                     if (std::ranges::any_of(function->body_ranges, [start, end](const AddressRange& range) {
                             return range.start <= end && start <= range.end;

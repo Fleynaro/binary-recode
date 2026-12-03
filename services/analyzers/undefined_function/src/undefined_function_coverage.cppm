@@ -836,6 +836,9 @@ private:
         candidate_span.attribute("recode.analysis.undefined_function.staged_fallthrough_predecessor_hit_count",
                                  static_cast<std::int64_t>(
                                      graph_read_stats.staged_fallthrough_predecessor_hit_count));
+        candidate_span.attribute("recode.analysis.undefined_function.shared_undefined_owner_instruction_count",
+                                 static_cast<std::int64_t>(
+                                     graph_read_stats.shared_undefined_owner_instruction_count));
         candidate_span.attribute("recode.analysis.undefined_function.listing_instruction_fallback_address_count",
                                  static_cast<std::int64_t>(
                                      graph_read_stats.listing_instruction_fallback_address_count));
@@ -1060,6 +1063,20 @@ private:
         return *owners;
     }
 
+    /// Checks persisted non-undefined owners for the same bounded candidate graph page.
+    [[nodiscard]] static std::vector<std::uint8_t> persisted_non_undefined_owner_flags(
+        const AnalysisContext& context, std::span<const Address> addresses) {
+        std::vector<std::uint8_t> result(addresses.size(), 0U);
+        if (addresses.empty())
+            return result;
+        const auto owners = context.project_function_non_undefined_owner_flags(addresses);
+        if (!owners)
+            throw std::runtime_error("Persisted non-undefined owner query failed: " + owners.error());
+        if (owners->size() != addresses.size())
+            throw std::runtime_error("Persisted non-undefined owner query returned a misaligned address batch");
+        return *owners;
+    }
+
     struct GraphInstruction final {
         Address address{};
         Address end{};
@@ -1079,6 +1096,7 @@ private:
         std::uint64_t staged_instruction_hit_count{};
         std::uint64_t staged_instruction_miss_count{};
         std::uint64_t staged_fallthrough_predecessor_hit_count{};
+        std::uint64_t shared_undefined_owner_instruction_count{};
         std::uint64_t listing_instruction_fallback_address_count{};
         std::uint64_t listing_instruction_fallback_batch_count{};
         std::uint64_t listing_fallthrough_fallback_target_count{};
@@ -1130,6 +1148,24 @@ private:
         return GraphInstruction{instruction.address,
                                 instruction.address + static_cast<Address>(instruction.length - 1U),
                                 instruction.has_fallthrough};
+    }
+
+    /// Selects already-owned undefined instructions that need an indexed Listing read outside uncovered staging.
+    [[nodiscard]] static std::vector<Address> shared_undefined_owner_addresses(
+        std::span<const Address> addresses, const std::map<Address, bool>& owners,
+        const std::map<Address, bool>& non_undefined_owners) {
+        std::vector<Address> result;
+        result.reserve(addresses.size());
+        for (const Address address : addresses) {
+            const auto owner = owners.find(address);
+            const auto concrete_owner = non_undefined_owners.find(address);
+            if (owner != owners.end() && owner->second &&
+                (concrete_owner == non_undefined_owners.end() || !concrete_owner->second))
+                result.push_back(address);
+        }
+        std::ranges::sort(result);
+        result.erase(std::unique(result.begin(), result.end()), result.end());
+        return result;
     }
 
     struct EdgeCandidate final {
@@ -1218,7 +1254,8 @@ private:
     graph_instructions_at(
         const AnalysisContext& context, std::span<const Address> addresses,
         const std::vector<std::vector<UncoveredProjectInstruction>>* staged_uncovered = nullptr,
-        bool staged_index_complete = false, CandidateGraphReadStats* read_stats = nullptr) {
+        bool staged_index_complete = false, CandidateGraphReadStats* read_stats = nullptr,
+        std::span<const Address> persisted_fallback_addresses = {}) {
         std::map<Address, GraphInstruction> result;
         std::set<Address> requested(addresses.begin(), addresses.end());
         std::set<Address> missing = requested;
@@ -1242,7 +1279,8 @@ private:
                 if (staged == nullptr) {
                     if (read_stats != nullptr)
                         ++read_stats->staged_instruction_miss_count;
-                    if (!staged_index_complete)
+                    if (!staged_index_complete ||
+                        std::ranges::binary_search(persisted_fallback_addresses, address))
                         listing_fallback.push_back(address);
                     continue;
                 }
@@ -1286,7 +1324,8 @@ private:
     graph_fallthrough_predecessors(
         const AnalysisContext& context, std::span<const Address> targets,
         const std::vector<std::vector<UncoveredProjectInstruction>>* staged_uncovered = nullptr,
-        bool staged_index_complete = false, CandidateGraphReadStats* read_stats = nullptr) {
+        bool staged_index_complete = false, CandidateGraphReadStats* read_stats = nullptr,
+        std::span<const Address> persisted_fallback_targets = {}) {
         std::map<Address, std::vector<GraphInstruction>> result;
         std::set<Address> requested(targets.begin(), targets.end());
         recode::core::AddressRangeSet ranges;
@@ -1326,7 +1365,9 @@ private:
                 if (found_staged_predecessor && read_stats != nullptr)
                     ++read_stats->staged_fallthrough_predecessor_hit_count;
             }
-            if (staged_index_complete || start >= target)
+            const bool needs_persisted_fallback =
+                std::ranges::binary_search(persisted_fallback_targets, target);
+            if ((staged_index_complete && !needs_persisted_fallback) || start >= target)
                 continue;
             const recode::core::Address first{recode::core::AddressSpaceId{"ram"}, start};
             const recode::core::Address last{recode::core::AddressSpaceId{"ram"}, target - 1U};
@@ -1343,8 +1384,13 @@ private:
                 static_cast<Address>(instruction.length) > std::numeric_limits<Address>::max() - *source)
                 continue;
             const Address next = *source + static_cast<Address>(instruction.length);
-            if (requested.contains(next))
-                result[next].push_back(GraphInstruction{*source, next - 1U, true});
+            if (!requested.contains(next))
+                continue;
+            auto& predecessors = result[next];
+            if (std::ranges::none_of(predecessors, [source](const GraphInstruction& existing) {
+                    return existing.address == *source;
+                }))
+                predecessors.push_back(GraphInstruction{*source, next - 1U, true});
         }
         return result;
     }
@@ -1430,7 +1476,8 @@ private:
     }
 
     [[nodiscard]] static std::expected<void, std::string> cache_graph_owners(
-        const AnalysisContext& context, std::span<const Address> addresses, std::map<Address, bool>& owners) {
+        const AnalysisContext& context, std::span<const Address> addresses, std::map<Address, bool>& owners,
+        std::map<Address, bool>& non_undefined_owners) {
         std::vector<Address> missing;
         missing.reserve(addresses.size());
         for (const Address address : addresses)
@@ -1442,8 +1489,13 @@ private:
             const std::size_t count = std::min<std::size_t>(512U, missing.size() - base);
             const auto batch = std::span<const Address>{missing.data() + base, count};
             const auto persisted = persisted_owner_flags(context, batch);
-            for (std::size_t index{}; index < count; ++index)
+            const auto persisted_concrete = persisted_non_undefined_owner_flags(context, batch);
+            for (std::size_t index{}; index < count; ++index) {
                 owners.emplace(batch[index], persisted[index] != 0U || context.function_containing(batch[index]) != nullptr);
+                non_undefined_owners.emplace(
+                    batch[index], persisted_concrete[index] != 0U ||
+                                      context.function_body_has_non_undefined_owner(batch[index]));
+            }
         }
         return {};
     }
@@ -1456,6 +1508,7 @@ private:
         bool staged_index_complete = false, CandidateGraphReadStats* read_stats = nullptr) {
         CandidateGraph candidate;
         std::map<Address, bool> owners;
+        std::map<Address, bool> non_undefined_owners;
         std::set<Address> scheduled{target};
         std::set<Address> expanded;
         std::vector<Address> frontier{target};
@@ -1498,12 +1551,14 @@ private:
                 candidate.reached_component.assign(scheduled.begin(), scheduled.end());
                 return candidate;
             }
-            if (const auto cached = cache_graph_owners(context, active, owners); !cached)
+            if (const auto cached = cache_graph_owners(context, active, owners, non_undefined_owners); !cached)
                 return std::unexpected(cached.error());
-            std::erase_if(active, [&](Address address) { return owners[address] ||
+            std::erase_if(active, [&](Address address) { return non_undefined_owners[address] ||
                                                                !graph_address_is_executable(context, address); });
+            const auto active_shared_owned = shared_undefined_owner_addresses(active, owners, non_undefined_owners);
             const auto active_instructions =
-                graph_instructions_at(context, active, staged_uncovered, staged_index_complete, read_stats);
+                graph_instructions_at(context, active, staged_uncovered, staged_index_complete, read_stats,
+                                      active_shared_owned);
             std::vector<Address> valid_active;
             valid_active.reserve(active_instructions.size());
             for (const auto& [address, instruction] : active_instructions) {
@@ -1515,13 +1570,17 @@ private:
             }
             if (valid_active.empty())
                 continue;
+            if (read_stats != nullptr) {
+                read_stats->shared_undefined_owner_instruction_count += static_cast<std::uint64_t>(
+                    std::ranges::count_if(valid_active, [&](Address address) { return owners[address]; }));
+            }
 
             const auto incoming = graph_flow_edges(context, valid_active, true);
             const auto outgoing = graph_flow_edges(context, valid_active, false);
             if (!incoming || !outgoing)
                 return std::unexpected(!incoming ? incoming.error() : outgoing.error());
             const auto predecessors = graph_fallthrough_predecessors(
-                context, valid_active, staged_uncovered, staged_index_complete, read_stats);
+                context, valid_active, staged_uncovered, staged_index_complete, read_stats, active_shared_owned);
             std::vector<EdgeCandidate> edges;
             edges.reserve(incoming->size() + outgoing->size() + valid_active.size() * 2U);
             for (const auto& edge : *incoming) {
@@ -1552,10 +1611,13 @@ private:
                 endpoints.push_back(edge.source);
                 endpoints.push_back(edge.target);
             }
-            if (const auto cached = cache_graph_owners(context, endpoints, owners); !cached)
+            if (const auto cached = cache_graph_owners(context, endpoints, owners, non_undefined_owners); !cached)
                 return std::unexpected(cached.error());
+            const auto endpoint_shared_owned =
+                shared_undefined_owner_addresses(endpoints, owners, non_undefined_owners);
             const auto endpoint_instructions =
-                graph_instructions_at(context, endpoints, staged_uncovered, staged_index_complete, read_stats);
+                graph_instructions_at(context, endpoints, staged_uncovered, staged_index_complete, read_stats,
+                                      endpoint_shared_owned);
             for (const auto& [address, instruction] : endpoint_instructions)
                 candidate.instructions.insert_or_assign(address, instruction);
             for (const auto& candidate_edge : edges) {
@@ -1568,7 +1630,7 @@ private:
                         candidate.graph.add(edge);
                     continue;
                 }
-                if (owners[edge.source] || owners[edge.target] ||
+                if (non_undefined_owners[edge.source] || non_undefined_owners[edge.target] ||
                     !graph_address_is_executable(context, edge.source) ||
                     !graph_address_is_executable(context, edge.target) ||
                     !endpoint_instructions.contains(edge.source) || !endpoint_instructions.contains(edge.target))
@@ -1681,7 +1743,7 @@ private:
                                                      : "selected_entry_has_qualifying_reference");
             if (context.create_project_coverage_function(plan.entry, std::move(plan.ranges),
                                                          std::move(plan.body_instructions),
-                                                         std::move(plan.provenance), nullptr, true))
+                                                         std::move(plan.provenance), nullptr, true, true))
                 ++inferred;
         }
         return {};

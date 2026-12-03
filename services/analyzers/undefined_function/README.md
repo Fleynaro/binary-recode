@@ -14,9 +14,13 @@ that every executable byte has been disassembled or that every fallback body mat
 2. Candidate entries come from indirect call/jump targets and address-valued data references that point at decoded,
    executable, currently unowned instructions. The persisted-project pass reads these candidates using the pinned
    project query; same-run instructions and references overlay the pinned snapshot.
-3. `build_candidate_graph` traverses only executable, unowned instruction starts. It reads instruction and control-flow
-   reference pages in bounded batches and derives sequential fallthrough predecessors with an x86 maximum-instruction
-   length look-behind. Direct calls mark possible isolated entries but are not traversed into a candidate body.
+3. `build_candidate_graph` traverses executable instruction starts that are unowned or owned only by existing undefined
+   functions. Concrete-function-owned code remains a boundary. This preserves Ghidra's shared cold-tail behavior when
+   a previous undefined function already claimed the tail, while excluding ordinary functions. The graph reads
+   instruction and control-flow reference pages in bounded batches. The uncovered-instruction staging intentionally
+   omits already-owned code, so when a candidate reaches an undefined-owned node the graph fetches only that node's
+   instruction from the pinned `ProjectQuery`; sequential predecessors use the corresponding bounded look-behind
+   range. Direct calls mark possible isolated entries but are not traversed into a candidate body.
 4. `find_function_using_simple_block_model` performs Ghidra's reverse predecessor walk, ignoring call and indirect
    edges when proving an entry. If it finds no source-less block, `find_function_using_isolated_block_model` builds the
    multiple-entry component, identifies source-less/call-target entries, and selects the isolated body containing the
@@ -34,8 +38,10 @@ that every executable byte has been disassembled or that every fallback body mat
    this confidence filter. The same gate applies to the first instruction of a residual coverage fallback. The
    persisted Listing scan already gathers reference-backed starts into a sorted address list, so this adds no
    per-instruction database query.
-6. ReCode stores all reachable body instruction extents as the function body. Before the write, context checks reject
-   an existing function entry and any exact body-range overlap with persisted or same-run functions.
+6. ReCode stores all reachable body instruction extents as the function body. Before the write, context rejects an
+   already-owned entry and any overlap with a concrete function. A body may overlap another undefined function's body,
+   matching Ghidra's isolated model for shared code. Persisted ownership is classified through a bounded indexed query
+   over body ranges and the existing SQLite `is_undefined` flag; same-run owners use the live page index.
 7. The residual coverage pass walks ordered Listing instructions and groups only adjacent instructions connected by
    fallthrough. It stops at existing owners, terminal flow, discontinuities, or a 64 KiB body limit. With the default
    strict entry-reference option, a residual component without a qualifying reference at its first instruction is
@@ -45,14 +51,19 @@ that every executable byte has been disassembled or that every fallback body mat
    Trace results distinguish `left_uncovered_without_entry_reference` from actual function-creation failures.
 
 The graph uses instruction starts as vertices as a practical approximation of Ghidra `CodeBlock` starts. It does not
-reimplement Ghidra's language-specific block construction, delay-slot rules, or overlapping/shared-body model. This
-difference is intentional and is detailed in [`GHIDRA_PORT.md`](GHIDRA_PORT.md).
+reimplement Ghidra's language-specific block construction or delay-slot rules. Shared bodies are retained only among
+undefined functions; concrete function ownership remains exclusive. These differences are detailed in
+[`GHIDRA_PORT.md`](GHIDRA_PORT.md).
 
 ## Resource bounds and persistence
 
-- Persisted Listing scans use ordered batches of at most 512 instructions. Owner and incoming-reference flag lookups
-  also use batches of at most 512 addresses; selected-entry checks use set-oriented indexed queries for at most 32
-  exact entries and pages of at most 64 reference rows, and graph reference pages contain at most 64 references.
+- Persisted Listing scans use ordered batches of at most 512 instructions. Owner, non-undefined-owner, and
+  incoming-reference flag lookups use batches of at most 512 addresses; the two ownership queries use the indexed
+  `function_current_by_range_address` ranges, and concrete-owner classification joins the existing current-function
+  `is_undefined` flag. Shared undefined-owner instruction reads are limited to addresses encountered in one graph page
+  (at most 512); their fallthrough look-behind spans no more than 15 bytes per target. Selected-entry checks use
+  set-oriented indexed queries for at most 32 exact entries and pages of at most 64 reference rows, and graph
+  reference pages contain at most 64 references.
   Current-run incoming references are resolved from the snapshot index without a query.
 - One candidate graph is capped at 65,536 instruction vertices and 262,144 edges. A candidate exceeding either cap is
   not partially persisted; the residual pass can provide a bounded coverage owner only when its entry-reference

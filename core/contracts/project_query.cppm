@@ -2483,6 +2483,17 @@ public:
         return flags;
     }
 
+    /// Returns addresses owned by at least one non-undefined function body.
+    /// @param addresses Addresses whose concrete function ownership is queried in one bounded Listing page.
+    /// @return One byte per input (`1` if any non-undefined function owns it); unsupported providers fail closed
+    ///         through the generic owner-presence query, which conservatively treats every owner as concrete.
+    /// @remarks Persistent providers should answer with an indexed range query and the current function's
+    ///          `is_undefined` projection flag, without decoding function events.
+    [[nodiscard]] virtual Result<std::vector<std::uint8_t>>
+    function_non_undefined_owner_flags_batch(std::span<const Address> addresses) const {
+        return function_owner_flags_batch(addresses);
+    }
+
     /// Returns one compact flag per exact function entry without hydrating function snapshots.
     /// @param addresses Entry addresses to check; duplicates preserve their input positions.
     /// @return One byte per address (`1` when at least one current function starts there), or a bounded-query error.

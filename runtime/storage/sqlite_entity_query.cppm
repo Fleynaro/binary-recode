@@ -5725,6 +5725,95 @@ public:
         return flags;
     }
 
+    /// Returns exact body addresses owned by any currently defined (non-undefined) function.
+    /// @param addresses Distinct or repeated addresses in one bounded Listing page.
+    /// @return One byte per input, set when at least one current concrete function body contains that address.
+    /// @remarks Uses the body-range address index and the current `is_undefined` projection flag; it does not
+    ///          hydrate function events or materialize all owners of an address.
+    [[nodiscard]] core::Result<std::vector<std::uint8_t>>
+    function_non_undefined_owner_flags_batch(std::span<const core::Address> addresses) const {
+        telemetry::Span span{"storage.sqlite_entity_query.function_non_undefined_owner_flags_batch",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.project_query.requested_count", static_cast<std::int64_t>(addresses.size()));
+        if (!connection_ || addresses.size() > contracts::maximum_listing_query_page_size) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Non-undefined function-owner flags require a reader and no more than one bounded Listing page");
+            span.fail(error, "validate_address_batch");
+            return std::unexpected(error);
+        }
+        std::vector<std::uint8_t> flags(addresses.size(), 0U);
+        if (addresses.empty()) {
+            span.result("empty_address_batch");
+            return flags;
+        }
+
+        // Two address binds per row plus one project bind stays below SQLite's historical 999-variable limit.
+        constexpr std::size_t address_batch_size{300U};
+        for (std::size_t offset{}; offset < addresses.size(); offset += address_batch_size) {
+            const auto count = std::min(address_batch_size, addresses.size() - offset);
+            std::string sql{"WITH requested(ordinal,space,address_key) AS (VALUES "};
+            std::vector<std::string> parameters;
+            parameters.reserve(count * 2U + 1U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql += '(' + std::to_string(index) + ",?,?)";
+                parameters.push_back(addresses[offset + index].space.name());
+                parameters.push_back(padded_decimal(addresses[offset + index].offset));
+            }
+            sql += "), bounds AS MATERIALIZED (SELECT space,MIN(address_key) AS min_key,"
+                   "MAX(address_key) AS max_key FROM requested GROUP BY space), "
+                   "candidates AS MATERIALIZED (SELECT range.space,range.start_key,range.end_key "
+                   "FROM bounds CROSS JOIN function_current_by_range AS range "
+                   "INDEXED BY function_current_by_range_address JOIN current_entity_events AS current "
+                   "ON current.project_id=range.project_id AND current.aggregate_kind='function' "
+                   "AND current.entity_id=range.entity_id AND current.event_id=range.event_id "
+                   "JOIN function_current_by_name AS name ON name.project_id=range.project_id "
+                   "AND name.entity_id=range.entity_id AND name.event_id=range.event_id "
+                   "WHERE range.project_id=? AND range.space=bounds.space AND name.is_undefined=0 "
+                   "AND range.start_key<=bounds.max_key AND range.end_key>=bounds.min_key) "
+                   "SELECT requested.ordinal FROM requested WHERE EXISTS (SELECT 1 FROM candidates "
+                   "WHERE candidates.space=requested.space AND candidates.start_key<=requested.address_key "
+                   "AND candidates.end_key>=requested.address_key) ORDER BY requested.ordinal;";
+            parameters.push_back(project_.value());
+            const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+            if (!rows) {
+                span.fail(rows.error(), "select_non_undefined_owner_flags");
+                return std::unexpected(rows.error());
+            }
+            std::optional<std::size_t> previous_ordinal;
+            for (const auto& row : *rows) {
+                std::size_t local_ordinal{};
+                if (row.size() != 1U || row.front().empty()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Non-undefined function-owner query returned a malformed row");
+                    span.fail(error, "validate_non_undefined_owner_row");
+                    return std::unexpected(error);
+                }
+                const auto [end, parse_error] =
+                    std::from_chars(row.front().data(), row.front().data() + row.front().size(), local_ordinal);
+                if (parse_error != std::errc{} || end != row.front().data() + row.front().size() ||
+                    local_ordinal >= count || (previous_ordinal && local_ordinal <= *previous_ordinal)) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Non-undefined function-owner query returned unordered or out-of-range ordinals");
+                    span.fail(error, "validate_non_undefined_owner_ordinal");
+                    return std::unexpected(error);
+                }
+                previous_ordinal = local_ordinal;
+                flags[offset + local_ordinal] = 1U;
+            }
+        }
+        const auto conflict_count = static_cast<std::int64_t>(std::ranges::count(flags, std::uint8_t{1U}));
+        span.attribute("recode.project_query.returned_count", conflict_count);
+        span.result(conflict_count == 0 ? "no_concrete_owners" : "concrete_owner_flags_loaded");
+        return flags;
+    }
+
     /// Resolves exact function-entry presence through the current function-entry index.
     /// @param addresses Requested addresses; repeated addresses retain distinct result positions.
     /// @return One byte per input address without reading function events or bodies.

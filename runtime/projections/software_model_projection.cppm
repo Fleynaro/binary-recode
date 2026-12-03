@@ -3426,6 +3426,63 @@ public:
         return flags;
     }
 
+    /// Resolves concrete function owners without decoding function events or enumerating all overlapping bodies.
+    /// @param addresses Listing addresses whose non-undefined body ownership is queried.
+    /// @return One aligned conflict flag per input address.
+    [[nodiscard]] core::Result<std::vector<std::uint8_t>>
+    function_non_undefined_owner_flags_batch(std::span<const core::Address> addresses) const override {
+        telemetry::Span span{"projection.function_non_undefined_owner_flags_batch",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.project_query.requested_count", static_cast<std::int64_t>(addresses.size()));
+        if (addresses.size() > core::contracts::maximum_listing_query_page_size) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Non-undefined owner lookup exceeds the 512-address page limit");
+            span.fail(error, "validate_address_batch");
+            return std::unexpected(error);
+        }
+        if (addresses.empty()) {
+            span.result("empty_address_batch");
+            return std::vector<std::uint8_t>{};
+        }
+
+        const auto query = entity_query_handle();
+        if (!query) {
+            if (pinned_entity_query_ || reference_store_) {
+                log_entity_query_failure("function_non_undefined_owner_flags_batch", query.error());
+                span.fail(query.error(), "open_entity_reader");
+                return std::unexpected(query.error());
+            }
+            // Without the indexed undefined flag, conservatively treat any owner as concrete.
+            const auto owners = function_owner_flags_batch(addresses);
+            if (!owners) {
+                span.fail(owners.error(), "resolve_conservative_owner_flags");
+                return std::unexpected(owners.error());
+            }
+            span.attribute("recode.project_query.returned_count",
+                           static_cast<std::int64_t>(std::ranges::count(*owners, std::uint8_t{1U})));
+            span.result("conservative_in_memory_owner_flags_loaded");
+            return *owners;
+        }
+
+        const auto flags = (*query)->function_non_undefined_owner_flags_batch(addresses);
+        if (!flags) {
+            log_entity_query_failure("function_non_undefined_owner_flags_batch", flags.error());
+            span.fail(flags.error(), "select_non_undefined_owner_flags");
+            return std::unexpected(flags.error());
+        }
+        if (flags->size() != addresses.size()) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "SQLite non-undefined function-owner query returned a misaligned address batch");
+            span.fail(error, "validate_owner_flag_count");
+            return std::unexpected(error);
+        }
+        const auto conflicts = static_cast<std::int64_t>(std::ranges::count(*flags, std::uint8_t{1U}));
+        span.attribute("recode.project_query.returned_count", conflicts);
+        span.result(conflicts == 0 ? "no_concrete_owners" : "concrete_owner_flags_loaded");
+        return *flags;
+    }
+
     /// Returns compact exact-entry presence from the pinned current-function projection.
     /// @param addresses Candidate entries whose exact persisted existence should be checked.
     /// @return One aligned byte flag per entry; durable reads fail closed when SQLite cannot answer.

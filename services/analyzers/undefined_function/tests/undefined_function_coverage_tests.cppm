@@ -49,6 +49,20 @@ TEST(UndefinedFunctionBlockModelTest, IsolatedModelSplitsAtCallEntryAndFindsItsB
               (std::set<Address>{0x3020U, 0x3030U}));
 }
 
+/// Ghidra's isolated model allows multiple entries to retain the same reachable tail block.
+TEST(UndefinedFunctionBlockModelTest, IsolatedEntriesRetainACommonTailInBothBodies) {
+    UndefinedFunctionGraph graph;
+    graph.add({0x4000U, 0x4010U, UndefinedFunctionEdgeKind::direct_jump});
+    graph.add({0x4020U, 0x4010U, UndefinedFunctionEdgeKind::direct_jump});
+    graph.add({0x4010U, 0x4030U, UndefinedFunctionEdgeKind::fallthrough});
+
+    const std::set<Address> entries{0x4000U, 0x4020U};
+    EXPECT_EQ(collect_undefined_function_body(graph, 0x4000U, entries),
+              (std::set<Address>{0x4000U, 0x4010U, 0x4030U}));
+    EXPECT_EQ(collect_undefined_function_body(graph, 0x4020U, entries),
+              (std::set<Address>{0x4010U, 0x4020U, 0x4030U}));
+}
+
 /// Sequential LEA and RET instruction starts belong to one fallthrough component and therefore one body.
 TEST(UndefinedFunctionBlockModelTest, GroupsSequentialLeaAndRetInstructionsIntoOneBody) {
     UndefinedFunctionGraph graph;
@@ -654,6 +668,152 @@ TEST(UndefinedFunctionCoverageTest, DoesNotCreateAnInferredEntryInsideALiveFunct
 
     EXPECT_EQ(context.function_at(*target_address), nullptr);
     EXPECT_EQ(context.function_containing(*target_address), existing_owner);
+}
+
+/// Inferred functions may share Ghidra-style cold code only with undefined owners, never concrete functions.
+TEST(UndefinedFunctionCoverageTest, AllowsSharedUndefinedBodyAndRejectsSharedConcreteBody) {
+    auto context = load_fixture("function_start_search");
+    prepare_fixture_listing(context);
+    std::vector<Address> executable_instructions;
+    for (const auto& [address, instruction] : context.instructions()) {
+        static_cast<void>(instruction);
+        if (context.image().is_executable(address) && context.function_containing(address) == nullptr)
+            executable_instructions.push_back(address);
+        if (executable_instructions.size() == 9U)
+            break;
+    }
+    ASSERT_EQ(executable_instructions.size(), 9U) << "fixture should provide nine unowned executable instructions";
+    const Address first_entry = executable_instructions[0];
+    const Address second_entry = executable_instructions[2];
+    const Address shared_tail = executable_instructions[4];
+    const Address concrete_entry = executable_instructions[6];
+    const Address rejected_entry = executable_instructions[8];
+
+    const std::array first_starts{first_entry, shared_tail};
+    ASSERT_TRUE(context.create_project_coverage_function(
+        first_entry, std::vector<AddressRange>{{first_entry, first_entry}, {shared_tail, shared_tail}}, first_starts,
+        "test-undefined-shared-tail", nullptr, true));
+
+    const std::array second_starts{second_entry, shared_tail};
+    EXPECT_FALSE(context.create_project_coverage_function(
+        second_entry, std::vector<AddressRange>{{second_entry, second_entry}, {shared_tail, shared_tail}},
+        second_starts, "test-undefined-shared-tail-strict", nullptr, true));
+    ASSERT_TRUE(context.create_project_coverage_function(
+        second_entry, std::vector<AddressRange>{{second_entry, second_entry}, {shared_tail, shared_tail}},
+        second_starts, "test-undefined-shared-tail", nullptr, true, true));
+    ASSERT_TRUE(context.function_at(first_entry)->undefined);
+    ASSERT_TRUE(context.function_at(second_entry)->undefined);
+    EXPECT_NE(context.function_containing(shared_tail), nullptr);
+
+    const std::array concrete_starts{concrete_entry};
+    ASSERT_TRUE(context.create_project_coverage_function(
+        concrete_entry, std::vector<AddressRange>{{concrete_entry, concrete_entry}}, concrete_starts,
+        "test-concrete-owner", nullptr, false));
+    const std::array rejected_starts{rejected_entry, concrete_entry};
+    EXPECT_FALSE(context.create_project_coverage_function(
+        rejected_entry, std::vector<AddressRange>{{rejected_entry, rejected_entry},
+                                                  {concrete_entry, concrete_entry}},
+        rejected_starts, "test-shared-concrete-owner", nullptr, true, true));
+}
+
+/// A new candidate can traverse a tail body already owned by an earlier undefined-function pass.
+TEST(UndefinedFunctionCoverageTest, TraversesPreviouslyOwnedUndefinedTailWhenBuildingAnotherBody) {
+    auto context = load_fixture("function_start_search");
+    prepare_fixture_listing(context);
+    context.options().undefined_function_coverage = true;
+    context.options().undefined_function_require_entry_reference = false;
+
+    const auto has_non_call_flow_predecessor = [&](Address target) {
+        if (const auto* incoming = context.reference_indices_to(target); incoming != nullptr) {
+            for (const std::size_t index : *incoming) {
+                if (index >= context.references().size())
+                    return true;
+                const Reference& reference = context.references()[index];
+                if (reference.kind == ReferenceKind::fallthrough ||
+                    reference.kind == ReferenceKind::conditional_jump ||
+                    reference.kind == ReferenceKind::unconditional_jump ||
+                    reference.kind == ReferenceKind::computed_jump)
+                    return true;
+            }
+        }
+        auto prior = context.instructions().lower_bound(target);
+        while (prior != context.instructions().begin()) {
+            --prior;
+            if (target - prior->first > 15U)
+                break;
+            const auto& instruction = prior->second.instruction;
+            if (instruction.flow.has_fallthrough && instruction.length != 0U &&
+                static_cast<Address>(instruction.length) <= std::numeric_limits<Address>::max() - prior->first &&
+                prior->first + static_cast<Address>(instruction.length) == target)
+                return true;
+        }
+        return false;
+    };
+
+    std::vector<Address> unowned_executable;
+    std::optional<Address> second_entry;
+    for (const auto& [address, instruction] : context.instructions()) {
+        static_cast<void>(instruction);
+        if (!context.image().is_executable(address) || context.function_containing(address) != nullptr)
+            continue;
+        unowned_executable.push_back(address);
+        if (!second_entry && !has_non_call_flow_predecessor(address))
+            second_entry = address;
+    }
+    ASSERT_TRUE(second_entry) << "fixture should contain a predecessor-free unowned executable instruction";
+    ASSERT_GE(unowned_executable.size(), 3U);
+
+    std::optional<Address> first_entry;
+    std::optional<Address> shared_tail;
+    for (const Address address : unowned_executable) {
+        if (address == *second_entry)
+            continue;
+        if (!first_entry)
+            first_entry = address;
+        else if (address != *first_entry) {
+            shared_tail = address;
+            break;
+        }
+    }
+    ASSERT_TRUE(first_entry);
+    ASSERT_TRUE(shared_tail);
+    const std::array prior_body_starts{*first_entry, *shared_tail};
+    ASSERT_TRUE(context.create_project_coverage_function(
+        *first_entry, std::vector<AddressRange>{{*first_entry, *first_entry}, {*shared_tail, *shared_tail}},
+        prior_body_starts, "test-prior-undefined-shared-tail", nullptr, true));
+
+    const auto source = std::ranges::find_if(context.instructions(), [&](const auto& row) {
+        return context.image().is_executable(row.first) && context.function_containing(row.first) != nullptr;
+    });
+    ASSERT_NE(source, context.instructions().end());
+
+    Reference existing_tail_jump;
+    existing_tail_jump.source = *first_entry;
+    existing_tail_jump.target = *shared_tail;
+    existing_tail_jump.kind = ReferenceKind::unconditional_jump;
+    ASSERT_TRUE(context.add_reference(std::move(existing_tail_jump)));
+
+    Reference new_tail_jump;
+    new_tail_jump.source = *second_entry;
+    new_tail_jump.target = *shared_tail;
+    new_tail_jump.kind = ReferenceKind::unconditional_jump;
+    ASSERT_TRUE(context.add_reference(std::move(new_tail_jump)));
+
+    Reference entry_reference;
+    entry_reference.source = source->first;
+    entry_reference.target = *second_entry;
+    entry_reference.kind = ReferenceKind::computed_call;
+    ASSERT_TRUE(context.add_reference(std::move(entry_reference)));
+
+    UndefinedFunctionCoverageAnalyzer analyzer;
+    analyzer.analysis_ended(context, false);
+
+    const Function* inferred = context.function_at(*second_entry);
+    ASSERT_NE(inferred, nullptr);
+    EXPECT_TRUE(inferred->undefined);
+    EXPECT_TRUE(std::ranges::any_of(inferred->body_ranges, [&](const AddressRange& range) {
+        return range.contains(*shared_tail);
+    })) << "the new body must retain the instruction already owned by the earlier undefined function";
 }
 
 /// Rechecks persisted Listing rows through bounded callbacks without inserting them into the PE context map.
