@@ -368,6 +368,8 @@ struct Input final {
     std::size_t section_size{};
     std::vector<std::uint8_t> original_bytes;
     std::vector<Symbol> symbols;
+    /// Link names defined by sibling parts of this same section; metadata only, never layout roots or extents.
+    std::vector<std::string> sibling_part_symbol_link_names;
     /// Selected typed or string Listing roots that have no generated global label at their exact address.
     std::vector<DataObjectRoot> data_objects;
     /// Pinned type closure borrowed for the duration of materialization; no descriptors are copied.
@@ -566,6 +568,7 @@ public:
         std::map<std::uint64_t, const UnresolvedReferenceField*> unresolved_references_at;
         bool has_unresolved_reference_error{};
         std::map<std::string, SymbolKind, std::less<>> external_names;
+        std::set<std::string, std::less<>> section_owned_link_names;
 
         for (const auto& symbol : input.symbols) {
             if (!valid_masm_identifier(symbol.link_name) || symbol.offset >= extent)
@@ -581,10 +584,17 @@ public:
                 continue;
             }
             section_defined_names.emplace(symbol.link_name, symbol.offset);
+            section_owned_link_names.emplace(symbol.link_name);
             if (symbol.offset >= render_begin && symbol.offset < render_end) {
                 defined_names.emplace(symbol.link_name, symbol.offset);
                 symbols_at[symbol.offset].push_back(std::addressof(symbol));
             }
+        }
+        for (const auto& link_name : input.sibling_part_symbol_link_names) {
+            if (!valid_masm_identifier(link_name))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "MASM sibling-part symbol has an invalid linker name"));
+            section_owned_link_names.emplace(link_name);
         }
         for (auto& [offset, labels] : symbols_at) {
             static_cast<void>(offset);
@@ -1051,11 +1061,15 @@ public:
         const auto section_start_label = section_address_anchor(input.section_name, input.section_file_backed);
         const auto section_end_label = "recode_" + safe_section + "_end";
         const auto offset_macro = "CHECK_OFFSET";
-        if (part && part->begin_offset != 0U)
-            external_names.try_emplace(section_start_label, SymbolKind::global);
+        // Every continuation is textually included after part one defines this same-section anchor. Treating it as an
+        // external in the included text redeclares a locally defined symbol in MASM; only cross-section targets belong
+        // in this part's EXTERN set.
         for (const auto& [offset, relocation] : relocations_at) {
             static_cast<void>(offset);
-            if (!defined_names.contains(relocation->target_link_name) &&
+            // Same-section symbols can be defined by any included part of this assembly module, so only names absent
+            // from the complete section symbol set are true externals. Sibling names are metadata only and do not
+            // participate in this part's layout or boundary validation.
+            if (!section_owned_link_names.contains(relocation->target_link_name) &&
                 relocation->target_link_name != section_start_label)
                 external_names.try_emplace(relocation->target_link_name, relocation->target_kind);
         }

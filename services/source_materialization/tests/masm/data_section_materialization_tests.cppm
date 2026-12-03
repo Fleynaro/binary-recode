@@ -1076,6 +1076,7 @@ TEST(MasmDataSectionChunking, DerivesGlobalObjectAndRelocationExtentsFromRendere
     }
 }
 
+/// Verifies chained part output omits same-section definitions from EXTERN while retaining cross-section imports.
 TEST(MasmDataSectionChunking, RendersIndependentChainPartsWithExactByteCoverage) {
     data_sections::Input input;
     input.section_name = ".rdata";
@@ -1121,8 +1122,13 @@ TEST(MasmDataSectionChunking, RendersIndependentChainPartsWithExactByteCoverage)
             part_text.append(fragment);
             return true;
         };
+        auto part_input = input;
+        if (!(range.begin_offset <= 5000U && 5000U < range.end_offset)) {
+            std::erase_if(part_input.symbols, [](const auto& symbol) { return symbol.link_name == "g_other_part"; });
+            part_input.sibling_part_symbol_link_names.push_back("g_other_part");
+        }
         const auto rendered = data_sections::MaterializationService{}.materialize_to(
-            input, read_bytes, write_text, range, static_cast<std::uint32_t>(plan->size()));
+            part_input, read_bytes, write_text, range, static_cast<std::uint32_t>(plan->size()));
         ASSERT_TRUE(rendered) << rendered.error().message;
         EXPECT_EQ(rendered->relative_path, data_sections::section_part_relative_path(".rdata", range.part_index));
         EXPECT_EQ(rendered->raw_byte_count, range.end_offset - range.begin_offset);
@@ -1144,8 +1150,11 @@ TEST(MasmDataSectionChunking, RendersIndependentChainPartsWithExactByteCoverage)
             EXPECT_EQ(part_text.find("CHECK_OFFSET_"), std::string::npos);
             EXPECT_EQ(part_text.find("PUBLIC recode_rdata_start"), std::string::npos);
         }
+        // All section-owned definitions are present in this one included assembly module; redeclaring them as EXTERN
+        // would either conflict with an earlier PUBLIC or misclassify a later local definition as another object.
+        EXPECT_EQ(part_text.find("EXTERN recode_rdata_start:BYTE"), std::string::npos);
         if (range.begin_offset <= 8190U && 8198U <= range.end_offset) {
-            EXPECT_NE(part_text.find("EXTERN g_other_part:BYTE"), std::string::npos);
+            EXPECT_EQ(part_text.find("EXTERN g_other_part:BYTE"), std::string::npos);
             EXPECT_NE(part_text.find("EXTERN outside_global:BYTE"), std::string::npos);
         } else {
             EXPECT_EQ(part_text.find("EXTERN g_other_part:BYTE"), std::string::npos);

@@ -649,12 +649,21 @@ BackendSourceRpcService::regenerate_masm_data_section(
         global_owner_candidates.push_back(
             {id, linkage->second.link_name, linkage->second.qualified_name,
              core::Address{core::AddressSpaceId{global.space}, global.address}, global.size});
-        if (core::Address{core::AddressSpaceId{global.space}, global.address}.space == region.range.start.space &&
-            global.address >= capture_range.start.offset && global.address <= capture_range.end.offset) {
-            input.symbols.push_back({global.address - region.range.start.offset,
-                                     data_sections::assembler_link_name(linkage->second.link_name),
-                                     data_sections::SymbolKind::global, linkage->second.qualified_name,
-                                     global.type_id, global.size, id});
+        const core::Address global_address{core::AddressSpaceId{global.space}, global.address};
+        const bool belongs_to_current_section = global_address.space == region.range.start.space &&
+                                                global_address.offset >= region.range.start.offset &&
+                                                global_address.offset <= region.range.end.offset;
+        if (belongs_to_current_section) {
+            const auto assembler_link_name = data_sections::assembler_link_name(linkage->second.link_name);
+            if (global.address >= capture_range.start.offset && global.address <= capture_range.end.offset) {
+                input.symbols.push_back({global.address - region.range.start.offset, assembler_link_name,
+                                         data_sections::SymbolKind::global, linkage->second.qualified_name,
+                                         global.type_id, global.size, id});
+            } else {
+                // Parts are rendered independently but assembled through a shared INCLUDE chain. Tell the renderer
+                // that this label is owned by a sibling part without treating its extent as local layout input.
+                input.sibling_part_symbol_link_names.push_back(assembler_link_name);
+            }
         }
     }
     if (input.symbols.size() > maximum_masm_data_section_symbols)
