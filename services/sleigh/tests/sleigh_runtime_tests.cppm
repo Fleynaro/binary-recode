@@ -96,6 +96,36 @@ TEST(SleighRuntime, DecodesRegisterMove) {
     expect_varnode(result->pcode[0].inputs[0], "register", 0x8U, 8U);
 }
 
+/// Verifies flow-only decoding matches full decode across ordinary, direct, conditional, and terminal flow.
+TEST(SleighRuntime, DecodesFlowWithoutMaterializingFullOperandsOrPcode) {
+    auto decoder = make_decoder();
+    const auto expect_flow_match = [&](std::uint64_t address, auto bytes) {
+        const auto full = decoder.decode(address, bytes, x86_64_context());
+        ASSERT_TRUE(full.has_value()) << full.error().message;
+        const auto flow = decoder.decode_flow(address, bytes, x86_64_context());
+        ASSERT_TRUE(flow.has_value()) << flow.error().message;
+        EXPECT_EQ(flow->address, full->address);
+        EXPECT_EQ(flow->length, full->length);
+        EXPECT_EQ(flow->flow.kind, full->flow.kind);
+        EXPECT_EQ(flow->flow.target, full->flow.target);
+        EXPECT_EQ(flow->flow.has_fallthrough, full->flow.has_fallthrough);
+        EXPECT_EQ(flow->flow.terminal, full->flow.terminal);
+    };
+
+    const std::array<std::uint8_t, 3> move_bytes{0x48, 0x8b, 0xd9};
+    expect_flow_match(0x140000100ULL, move_bytes);
+    const std::array<std::uint8_t, 2> jump_bytes{0xeb, 0x20};
+    expect_flow_match(0x140333262ULL, jump_bytes);
+    const std::array<std::uint8_t, 5> call_bytes{0xe8, 0xc6, 0x84, 0xff, 0xff};
+    expect_flow_match(0x140333229ULL, call_bytes);
+    const std::array<std::uint8_t, 5> conditional_bytes{0xf0, 0x48, 0x0f, 0xb1, 0x0b};
+    expect_flow_match(0x140100000ULL, conditional_bytes);
+    const std::array<std::uint8_t, 1> return_bytes{0xc3};
+    expect_flow_match(0x140001000ULL, return_bytes);
+    const std::array<std::uint8_t, 1> breakpoint_bytes{0xcc};
+    expect_flow_match(0x140001100ULL, breakpoint_bytes);
+}
+
 /// Verifies an isolated translator returns identical decoded semantics while avoiding the shared runtime lock.
 TEST(SleighRuntime, IsolatedRuntimeMatchesSharedDecoder) {
     auto shared = make_decoder();

@@ -100,6 +100,7 @@ void DataReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const An
         span.result("disabled");
         return;
     }
+    const auto flow_cache_before = context.instruction_flow_cache_statistics();
     // IMAGE_BASE_RELOCATION entries and their target cells are immutable for one analysis context. Cache their
     // normalized lookup once so later data events cannot make each callback repeat the full relocation-table walk.
     auto& relocated_data_cells = relocated_data_cells_;
@@ -498,6 +499,16 @@ void DataReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const An
         context.schedule_disassembly(scheduled_targets, code_callback_priority);
         data_source_code_targets_scheduled = scheduled_targets.size();
     }
+    const auto flow_cache_after = context.instruction_flow_cache_statistics();
+    const auto flow_cache_lookups = flow_cache_after.lookups - flow_cache_before.lookups;
+    const auto flow_cache_hits = flow_cache_after.hits - flow_cache_before.hits;
+    const auto flow_cache_misses = flow_cache_after.misses - flow_cache_before.misses;
+    const auto flow_cache_evictions = flow_cache_after.evictions - flow_cache_before.evictions;
+    span.attribute("recode.analyzer.flow_decode_cache.lookups", static_cast<std::int64_t>(flow_cache_lookups));
+    span.attribute("recode.analyzer.flow_decode_cache.hits", static_cast<std::int64_t>(flow_cache_hits));
+    span.attribute("recode.analyzer.flow_decode_cache.misses", static_cast<std::int64_t>(flow_cache_misses));
+    span.attribute("recode.analyzer.flow_decode_cache.evictions", static_cast<std::int64_t>(flow_cache_evictions));
+    span.attribute("recode.analyzer.flow_decode_cache.entries", static_cast<std::int64_t>(flow_cache_after.entries));
     span.attribute("recode.analyzer.relocation_entries_inspected",
                    static_cast<std::int64_t>(relocation_entries_inspected));
     span.attribute("recode.analyzer.absolute_relocations_ignored",
@@ -571,6 +582,14 @@ void DataReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const An
                                                static_cast<std::int64_t>(unowned_relocation_sources_ignored)},
                               telemetry::Field{"recode.analyzer.data_source_code_targets_scheduled",
                                                static_cast<std::int64_t>(data_source_code_targets_scheduled)},
+                              telemetry::Field{"recode.analyzer.flow_decode_cache_lookups",
+                                               static_cast<std::int64_t>(flow_cache_lookups)},
+                              telemetry::Field{"recode.analyzer.flow_decode_cache_hits",
+                                               static_cast<std::int64_t>(flow_cache_hits)},
+                              telemetry::Field{"recode.analyzer.flow_decode_cache_misses",
+                                               static_cast<std::int64_t>(flow_cache_misses)},
+                              telemetry::Field{"recode.analyzer.flow_decode_cache_evictions",
+                                               static_cast<std::int64_t>(flow_cache_evictions)},
                               telemetry::Field{"recode.analyzer.unmapped_targets",
                                                static_cast<std::int64_t>(unmapped_targets)}});
 }

@@ -383,5 +383,38 @@ TEST(CoreEventTest, ListingStatePayloadKeepsCanonicalOrderingForMultiDigitIndice
     EXPECT_EQ(decoded->operands.front().objects.size(), 12U);
 }
 
+/// Verifies analyzer reconciliation compares canonical facts directly and retains the wire comparison's derived-field
+/// exclusions.
+TEST(CoreEventTest, ListingReconciliationComparisonIgnoresOnlyDerivedPcodeAndObjectValues) {
+    Instruction decoded;
+    decoded.key = InstructionKey{EntityId{"instruction-reconcile"}, Address{AddressSpaceId{"ram"}, 0x7000U}};
+    decoded.length = 5U;
+    decoded.bytes = Bytes{std::vector<std::uint8_t>{0x48U, 0x89U, 0xD8U, 0x90U, 0x90U}};
+    decoded.mnemonic = "mov";
+    decoded.assembly = "RAX,RBX";
+    decoded.architecture = "x86";
+    decoded.provenance = "sleigh";
+    decoded.flow.kind = FlowKind::none;
+    InstructionOperand operand;
+    operand.text = "RAX";
+    operand.kind = OperandKind::register_value;
+    operand.scalar = Scalar{0x1234U, 64U, false, false, false};
+    operand.objects.push_back(OperandObject{OperandObject::Kind::scalar, 0x1234, true, false, false});
+    decoded.operands.push_back(std::move(operand));
+
+    auto persisted = decoded;
+    persisted.pcode.operations.resize(2U);
+    persisted.operands.front().objects.front().value = 0x5678;
+    EXPECT_TRUE(events::listing_state_equivalent_for_reconciliation(decoded, persisted));
+
+    persisted = decoded;
+    persisted.assembly = "RAX,RCX";
+    EXPECT_FALSE(events::listing_state_equivalent_for_reconciliation(decoded, persisted));
+
+    persisted = decoded;
+    persisted.operands.front().scalar->value += 1U;
+    EXPECT_FALSE(events::listing_state_equivalent_for_reconciliation(decoded, persisted));
+}
+
 } // namespace
 } // namespace recode::core::tests

@@ -88,6 +88,51 @@ private:
     std::vector<PcodeOp> operations_;
 };
 
+/// Retains only control-flow p-code entries and their original positions for temporary subroutine proofs.
+class FlowPcodeCapture final : public sleigh_runtime::ghidra::PcodeEmit {
+public:
+    /// Copies the first input only for flow operations; ordinary operations advance the original p-code index.
+    void dump(const sleigh_runtime::ghidra::Address&, sleigh_runtime::ghidra::OpCode opcode,
+              sleigh_runtime::ghidra::VarnodeData*, sleigh_runtime::ghidra::VarnodeData* inputs,
+              sleigh_runtime::ghidra::int4 input_count) override {
+        const auto pcode_index = operation_count_++;
+        const auto public_opcode = static_cast<PcodeOpcode>(opcode);
+        switch (public_opcode) {
+        case PcodeOpcode::branch:
+        case PcodeOpcode::cbranch:
+        case PcodeOpcode::branch_ind:
+        case PcodeOpcode::call:
+        case PcodeOpcode::call_ind:
+        case PcodeOpcode::return_op: {
+            PcodeOp operation{public_opcode, std::nullopt, {}};
+            if (input_count > 0) {
+                operation.inputs.push_back(materialize_varnode(inputs[0]));
+            }
+            operations_.push_back(std::move(operation));
+            operation_indices_.push_back(pcode_index);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    /// Returns the compact flow operations in their original emission order.
+    [[nodiscard]] std::span<const PcodeOp> operations() const noexcept {
+        return operations_;
+    }
+
+    /// Returns each retained operation's position in the complete p-code sequence.
+    [[nodiscard]] std::span<const std::size_t> operation_indices() const noexcept {
+        return operation_indices_;
+    }
+
+private:
+    std::size_t operation_count_{};
+    std::vector<PcodeOp> operations_;
+    std::vector<std::size_t> operation_indices_;
+};
+
 /// Stores a bounded instruction byte window for the standalone SleighLoadImage interface.
 // Ghidra reference: Ghidra/Features/Decompiler/src/decompile/cpp/loadimage.hh
 // LoadImage::loadFill().
@@ -263,7 +308,8 @@ private:
 /// Maps emitted p-code operations to instruction flow, honoring Ghidra's constructor-template classification for
 /// internal conditional branches such as the skip used to implement x86 CMOV and CMPXCHG semantics.
 [[nodiscard]] FlowInfo find_flow(std::span<const PcodeOp> operations, std::uint64_t instruction_address,
-                                 std::span<const std::uint8_t> conditional_branch_roles = {}) {
+                                 std::span<const std::uint8_t> conditional_branch_roles = {},
+                                 std::span<const std::size_t> original_pcode_indices = {}) {
     std::optional<Varnode> conditional_target;
     bool has_conditional_branch = false;
     bool has_branch_to_end = false;
@@ -343,8 +389,12 @@ private:
             if (kind == FlowKind::return_op && has_branch_to_end) {
                 flow.has_fallthrough = true;
             }
-            if (kind == FlowKind::indirect_call && index + 1U < operations.size() &&
-                operations[index + 1U].opcode == PcodeOpcode::return_op) {
+            const bool followed_immediately_by_return =
+                index + 1U < operations.size() && operations[index + 1U].opcode == PcodeOpcode::return_op &&
+                (original_pcode_indices.empty() ||
+                 (original_pcode_indices.size() == operations.size() &&
+                  original_pcode_indices[index + 1U] == original_pcode_indices[index] + 1U));
+            if (kind == FlowKind::indirect_call && followed_immediately_by_return) {
                 // x86 INT3 emits CALLIND followed by RETURN: Ghidra classifies that combination as a computed-call
                 // terminator, so preserve its call kind while preventing the disassembler from following dead bytes.
                 flow.has_fallthrough = false;
@@ -354,7 +404,7 @@ private:
         }
     }
     if (!conditional_branch_roles.empty() && conditional_branch_index != conditional_branch_roles.size()) {
-        return find_flow(operations, instruction_address);
+        return find_flow(operations, instruction_address, {}, original_pcode_indices);
     }
     if (has_conditional_branch) {
         // A cbranch without a following call or branch is itself the first
@@ -1106,6 +1156,58 @@ public:
         }
     }
 
+    /// Decodes only instruction length and flow, avoiding assembly, operand, mask, and full p-code materialization.
+    std::expected<InstructionFlow, DecodeError> decode_flow(std::uint64_t address,
+                                                            std::span<const std::uint8_t> bytes,
+                                                            const ProcessorContext& processor_context) {
+        if (bytes.empty())
+            return std::unexpected(DecodeError{"Cannot decode an empty byte sequence"});
+        if (bytes.size() > 16)
+            return std::unexpected(DecodeError{"Sleigh instruction input cannot exceed 16 bytes"});
+
+        try {
+            std::scoped_lock runtime_lock(runtime_->mutex);
+            auto& translator = *runtime_->translator_;
+            image_.set_bytes(address, bytes);
+            context_->reset();
+            translator.reset(&image_, context_.get());
+            for (const auto& [name, value] : processor_context.values)
+                context_->setVariableDefault(name, value);
+
+            const sleigh_runtime::ghidra::Address instruction_address(translator.getDefaultCodeSpace(), address);
+            FlowPcodeCapture flow_pcode;
+            translator.oneInstruction(flow_pcode, instruction_address);
+
+            auto* parser = translator.getParserContextForInstruction(instruction_address);
+            if (parser == nullptr)
+                return std::unexpected(DecodeError{"Sleigh did not produce an instruction parser context"});
+            const int length = parser->getLength();
+            if (length <= 0 || static_cast<std::size_t>(length) > bytes.size())
+                return std::unexpected(DecodeError{"Instruction bytes end before the decoded instruction"});
+
+            std::vector<std::uint8_t> conditional_branch_roles;
+            const bool roles_available =
+                collect_template_conditional_branches(parser->getBaseState(), conditional_branch_roles);
+            const bool branch_counts_match =
+                roles_available &&
+                std::ranges::count_if(flow_pcode.operations(), [](const PcodeOp& operation) {
+                    return operation.opcode == PcodeOpcode::cbranch;
+                }) == static_cast<std::ptrdiff_t>(conditional_branch_roles.size());
+            const FlowInfo flow = branch_counts_match
+                                      ? find_flow(flow_pcode.operations(), address, conditional_branch_roles,
+                                                  flow_pcode.operation_indices())
+                                      : find_flow(flow_pcode.operations(), address, {},
+                                                  flow_pcode.operation_indices());
+            return InstructionFlow{address, static_cast<std::size_t>(length), flow};
+        } catch (const sleigh_runtime::ghidra::LowlevelError& error) {
+            return std::unexpected(make_decode_error(error));
+        } catch (const sleigh_runtime::ghidra::DecoderError& error) {
+            return std::unexpected(DecodeError{error.explain});
+        } catch (const std::exception& error) {
+            return std::unexpected(DecodeError{error.what()});
+        }
+    }
+
     /// Resolves a register storage range through the shared compiled Sleigh translator.
     std::string register_name(std::string_view space_name, std::uint64_t offset, std::uint32_t size) {
         if (size == 0 || size > static_cast<std::uint32_t>(std::numeric_limits<sleigh_runtime::ghidra::int4>::max()))
@@ -1196,6 +1298,15 @@ std::expected<InstructionShape, DecodeError> Decoder::decode_shape(std::uint64_t
     if (!implementation_)
         return std::unexpected(DecodeError{"Cannot decode with a moved-from Decoder"});
     return implementation_->decode_shape(address, bytes, context);
+}
+
+/// Decodes only instruction length and flow without constructing the full decoded instruction value.
+std::expected<InstructionFlow, DecodeError> Decoder::decode_flow(std::uint64_t address,
+                                                                 std::span<const std::uint8_t> bytes,
+                                                                 const ProcessorContext& context) {
+    if (!implementation_)
+        return std::unexpected(DecodeError{"Cannot decode with a moved-from Decoder"});
+    return implementation_->decode_flow(address, bytes, context);
 }
 
 /// Returns names for the user-defined p-code operations declared by the loaded SLA.

@@ -49,6 +49,59 @@ namespace sqlite_listing_query_detail {
     return text;
 }
 
+/// Reads the boundary and flow prefix of a canonical RAM snapshot without decoding unused operand fields.
+/// A noncanonical prefix is declined so the caller can use the full snapshot decoder.
+[[nodiscard]] std::optional<contracts::ListingInstructionFlowFact>
+read_ram_flow_fact(std::string_view payload, std::uint64_t address, std::uint32_t length) {
+    // The chunk stores listing_state_payload() verbatim. Space and schema version belong to the event/chunk header,
+    // not to this payload, so only the canonical first field can be required here.
+    if (!payload.starts_with("address="))
+        return std::nullopt;
+    std::optional<core::FlowKind> kind;
+    std::optional<bool> fallthrough;
+    while (!payload.empty()) {
+        std::size_t end{};
+        // Text fields can contain escaped separators, including a literal semicolon before the flow fields.
+        for (;;) {
+            end = payload.find_first_of("\\;", end);
+            if (end == std::string_view::npos)
+                return std::nullopt;
+            if (payload[end] == ';')
+                break;
+            end += 2U;
+        }
+        const auto field = payload.substr(0U, end);
+        payload.remove_prefix(end + 1U);
+        const auto number_matches = [](std::string_view text, std::uint64_t expected) {
+            std::uint64_t value{};
+            const auto [last, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+            return error == std::errc{} && last == text.data() + text.size() && value == expected;
+        };
+        if (field.starts_with("address=")) {
+            if (!number_matches(field.substr(8U), address))
+                return std::nullopt;
+        } else if (field.starts_with("flow_fallthrough=")) {
+            const auto value = field.substr(std::string_view{"flow_fallthrough="}.size());
+            if (fallthrough.has_value() || (value != "0" && value != "1"))
+                return std::nullopt;
+            fallthrough = value == "1";
+        } else if (field.starts_with("flow_kind=")) {
+            const auto text = field.substr(std::string_view{"flow_kind="}.size());
+            unsigned value{};
+            const auto [last, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (kind || error != std::errc{} || last != text.data() + text.size() ||
+                value > std::to_underlying(core::FlowKind::return_op))
+                return std::nullopt;
+            kind = static_cast<core::FlowKind>(value);
+        } else if (field.starts_with("length=")) {
+            if (length == 0U || !kind || !fallthrough.has_value() || !number_matches(field.substr(7U), length))
+                return std::nullopt;
+            return contracts::ListingInstructionFlowFact{address, length, *kind, *fallthrough};
+        }
+    }
+    return std::nullopt;
+}
+
 /// Creates the stable cancellation diagnostic shared by page and point queries.
 /// @return Error explaining that the caller stopped the bounded read before completion.
 [[nodiscard]] core::Error cancelled_error() {
@@ -969,14 +1022,88 @@ public:
     [[nodiscard]] core::Result<void> for_each_instruction(
         const std::function<core::Result<void>(contracts::ListingQueryRecord&&)>& visitor,
         std::stop_token cancellation = {}) const {
-        std::scoped_lock lock(cache_mutex_);
         if (!visitor)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "A full Listing scan requires an instruction visitor"));
+        return for_each_instruction_batch(
+            [&](std::span<contracts::ListingQueryRecord> batch) -> core::Result<void> {
+                for (auto& row : batch) {
+                    if (cancellation.stop_requested())
+                        return std::unexpected(sqlite_listing_query_detail::cancelled_error());
+                    if (auto visited = visitor(std::move(row)); !visited)
+                        return visited;
+                }
+                return {};
+            },
+            cancellation);
+    }
+
+    /// Streams at most 512 ordered rows per callback while keeping one budgeted scope group across batches.
+    /// The callback owns its processing time outside the cache mutex and can move records out of the batch.
+    [[nodiscard]] core::Result<void> for_each_instruction_batch(
+        const std::function<core::Result<void>(std::span<contracts::ListingQueryRecord>)>& visitor,
+        std::stop_token cancellation = {}) const {
+        if (!visitor)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "A full Listing scan requires a batch visitor"));
+        return scan_instruction_batches<contracts::ListingQueryRecord>(
+            visitor,
+            [this](auto& group, const auto& record) {
+                return decode_record(group, record, contracts::QueryAccessPattern::sequential_scan);
+            },
+            cancellation);
+    }
+
+    /// Reads only the boundary and flow facts from the effective Listing in one address space.
+    [[nodiscard]] core::Result<void> for_each_instruction_flow_batch(
+        std::string_view space, const contracts::ListingInstructionFlowBatchVisitor& visitor,
+        std::stop_token cancellation = {}) const {
+        if (!visitor)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "A Listing flow scan requires a batch visitor"));
+        telemetry::Span span{"storage.sqlite_listing_query.instruction_flow_scan",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        std::size_t full_decode_count{};
+        const auto scanned = scan_instruction_batches<contracts::ListingInstructionFlowFact>(
+            visitor,
+            [&](auto& group, const auto& record) { return read_instruction_flow(group, record, full_decode_count); },
+            cancellation, space);
+        span.attribute("recode.listing.flow_full_decode_count", static_cast<std::int64_t>(full_decode_count));
+        if (!scanned) {
+            span.fail(scanned.error(), "scan_instruction_flow");
+            return std::unexpected(scanned.error());
+        }
+        span.result("listing_flow_facts_streamed");
+        return {};
+    }
+
+private:
+    /// Shares scope traversal and bounded callback delivery across full rows and compact facts.
+    template <class Row, class Visitor, class Materialize>
+    [[nodiscard]] core::Result<void> scan_instruction_batches(
+        const Visitor& visitor, Materialize&& materialize, std::stop_token cancellation,
+        std::optional<std::string_view> space = std::nullopt) const {
         if (cancellation.stop_requested())
             return std::unexpected(sqlite_listing_query_detail::cancelled_error());
+        std::unique_lock lock(cache_mutex_);
+        constexpr auto batch_limit = contracts::maximum_listing_query_page_size;
+        std::vector<Row> batch;
+        batch.reserve(batch_limit);
+        const auto flush = [&]() -> core::Result<void> {
+            if (batch.empty())
+                return {};
+            if (cancellation.stop_requested())
+                return std::unexpected(sqlite_listing_query_detail::cancelled_error());
+            // The local shared_ptr pins the current group's immutable records even if a callback evicts its LRU entry.
+            lock.unlock();
+            if (auto visited = visitor(std::span<Row>{batch}); !visited)
+                return visited;
+            batch.clear();
+            lock.lock();
+            return {};
+        };
         std::size_t visited_count{};
-        auto scope = next_stream_scope(std::nullopt, 0U);
+        auto scope = next_stream_scope(std::nullopt, 0U, space);
         if (!scope)
             return std::unexpected(scope.error());
         while (*scope) {
@@ -997,24 +1124,27 @@ public:
             for (const auto& record : (*group)->records) {
                 if (cancellation.stop_requested())
                     return std::unexpected(sqlite_listing_query_detail::cancelled_error());
-                auto candidate = decode_record(**group, record, contracts::QueryAccessPattern::sequential_scan);
+                auto candidate = materialize(**group, record);
                 if (!candidate)
                     return std::unexpected(candidate.error());
-                auto visited = visitor(std::move(*candidate));
-                if (!visited)
-                    return std::unexpected(visited.error());
                 if (visited_count == std::numeric_limits<std::size_t>::max())
                     return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                              "Listing candidate count exceeds the supported index"));
                 ++visited_count;
+                batch.push_back(std::move(*candidate));
+                if (batch.size() == batch_limit) {
+                    if (auto visited = flush(); !visited)
+                        return visited;
+                }
             }
-            scope = next_stream_scope((*scope)->address_space, (*scope)->scope_start);
+            scope = next_stream_scope((*scope)->address_space, (*scope)->scope_start, space);
             if (!scope)
                 return std::unexpected(scope.error());
         }
-        return {};
+        return flush();
     }
 
+public:
     /// Returns one bounded range page while preserving address-space identity and alternative boundaries.
     /// @param range Exact address-space interval, page offset, page size, and direction.
     /// @param cancellation Cooperative stop request checked between scope groups and while copying records.
@@ -1687,16 +1817,25 @@ private:
     /// Selects the next active Listing scope by its persistent address index, independent of positional rank state.
     /// @param after_space Last visited address space, or no value to start at the first visible scope.
     /// @param after_scope Last visited scope start; ignored when `after_space` is empty.
+    /// @param exact_space Restricts an analysis scan to one address space and its ordered scope keys.
     /// @return The next visible scope in stable address order, or no value after the final scope.
     [[nodiscard]] core::Result<std::optional<ListingStreamScope>>
-    next_stream_scope(std::optional<std::string_view> after_space, std::uint64_t after_scope) const {
+    next_stream_scope(std::optional<std::string_view> after_space, std::uint64_t after_scope,
+                      std::optional<std::string_view> exact_space = std::nullopt) const {
         std::vector<std::string> values{project_.value()};
         std::string sql{
             "SELECT a.space,a.scope_start FROM listing_active_publications AS a INDEXED BY listing_active_scope "
             "JOIN listing_scopes AS s ON s.project_id=a.project_id AND s.space=a.space AND "
             "s.module_id=a.module_id AND s.producer_id=a.producer_id AND s.scope_start=a.scope_start "
             "WHERE a.project_id=? AND s.visible=1"};
-        if (after_space) {
+        if (exact_space) {
+            sql += " AND a.space=?";
+            values.emplace_back(*exact_space);
+            if (after_space) {
+                sql += " AND a.scope_start_key>?";
+                values.push_back(sqlite_listing_query_detail::address_sort_key(after_scope));
+            }
+        } else if (after_space) {
             sql += " AND (a.space COLLATE BINARY>? OR (a.space=? AND a.scope_start_key>?))";
             values.emplace_back(*after_space);
             values.emplace_back(*after_space);
@@ -2498,6 +2637,37 @@ private:
         }
         load_span.result("scope_loaded");
         return loaded_group;
+    }
+
+    /// Reads the effective flow, honoring applied edits before inspecting the immutable base record.
+    [[nodiscard]] core::Result<contracts::ListingInstructionFlowFact>
+    read_instruction_flow(CachedGroup& group, const RecordReference& reference, std::size_t& full_decode_count) const {
+        const auto from_instruction = [](const core::Instruction& instruction)
+            -> core::Result<contracts::ListingInstructionFlowFact> {
+            if (instruction.length == 0U || instruction.length > std::numeric_limits<std::uint32_t>::max())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Listing flow contains an invalid instruction length"));
+            return contracts::ListingInstructionFlowFact{
+                instruction.key.address.offset, static_cast<std::uint32_t>(instruction.length),
+                instruction.flow.kind, instruction.flow.has_fallthrough};
+        };
+        if (reference.effective_record)
+            return from_instruction(reference.effective_record->instruction);
+        const auto& [metadata, chunk] = group.chunks[reference.chunk_index];
+        const auto& record = chunk.records()[reference.record_index];
+        if (metadata.address_space == "ram") {
+            const auto payload = listing::listing_snapshot_payload(record);
+            if (!payload)
+                return std::unexpected(payload.error());
+            if (auto fact = sqlite_listing_query_detail::read_ram_flow_fact(*payload, record.address_offset,
+                                                                          record.length))
+                return *fact;
+        }
+        ++full_decode_count;
+        auto decoded = decode_record(group, reference, contracts::QueryAccessPattern::sequential_scan);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        return from_instruction(decoded->instruction);
     }
 
     /// Decodes or reuses one candidate's compatibility value from its already verified chunk record.

@@ -2029,7 +2029,7 @@ public:
             std::optional<std::uint64_t> active_scope;
             bool active_scope_needs_publication{};
             std::size_t chunk_event_count{};
-            std::uint64_t project_listing_page_count{};
+            std::uint64_t project_listing_batch_count{};
             std::uint64_t existing_instruction_count{};
             std::uint64_t preserved_instruction_count{};
             std::uint64_t added_instruction_count{};
@@ -2055,58 +2055,6 @@ public:
                 span.fail(error, "publish_listing_chunks");
                 return std::unexpected(error);
             }
-
-            std::vector<core::contracts::ListingQueryRecord> existing_listing_page;
-            std::size_t existing_listing_page_index{};
-            std::optional<core::contracts::ListingQueryCursor> existing_listing_cursor;
-            bool listing_query_started{};
-            bool listing_query_finished{};
-            // Walk the already-persisted Listing in indexed pages. Retain only one 512-row page plus the current
-            // 16 KiB address scope, so migrated instructions absent from a fresh PE decode survive reanalysis.
-            const auto next_existing_instruction = [&]() -> core::Result<std::optional<core::contracts::ListingQueryRecord>> {
-                for (;;) {
-                    while (existing_listing_page_index < existing_listing_page.size()) {
-                        auto record = std::move(existing_listing_page[existing_listing_page_index++]);
-                        if (record.module_id != module_id || record.instruction.key.address.space.name() != "ram")
-                            continue;
-                        if (record.instruction.length == 0U ||
-                            record.instruction.length > std::numeric_limits<std::uint32_t>::max())
-                            return std::unexpected(core::Error::make(
-                                core::DiagnosticCode::event_corrupt,
-                                "Persisted Listing contains an invalid instruction while reconciling analyzer output"));
-                        return std::optional<core::contracts::ListingQueryRecord>{std::move(record)};
-                    }
-                    if (listing_query_finished)
-                        return std::optional<core::contracts::ListingQueryRecord>{};
-
-                    const std::optional<core::Address> start_address =
-                        listing_query_started ? std::nullopt
-                                               : std::optional<core::Address>{core::Address{core::AddressSpaceId{"ram"}, 0U}};
-                    const auto page = snapshot.query->listing_cursor_page(
-                        start_address, existing_listing_cursor, core::contracts::maximum_listing_query_page_size,
-                        core::contracts::ListingQueryDirection::forward, {},
-                        core::contracts::QueryAccessPattern::sequential_scan);
-                    if (!page)
-                        return std::unexpected(page.error());
-                    const bool page_has_records = !page->records.empty();
-                    if (page->records.size() > core::contracts::maximum_listing_query_page_size ||
-                        page_has_records != page->next_cursor.has_value() || (page->has_more && !page_has_records))
-                        return std::unexpected(core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "Persisted Listing returned an invalid bounded cursor page"));
-                    if (page->next_cursor && existing_listing_cursor &&
-                        page->next_cursor->address <= existing_listing_cursor->address)
-                        return std::unexpected(core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "Persisted Listing cursor did not advance during analyzer reconciliation"));
-                    ++project_listing_page_count;
-                    existing_listing_page = page->records;
-                    existing_listing_page_index = 0U;
-                    existing_listing_cursor = page->next_cursor;
-                    listing_query_started = true;
-                    listing_query_finished = !page->has_more;
-                }
-            };
 
             // Keep the adapter's instruction handoff to one aligned scope while preserving the normal commit lane.
             const auto flush_scope = [&]() -> core::Result<void> {
@@ -2150,13 +2098,6 @@ public:
                 return {};
             };
 
-            auto existing_instruction_result = next_existing_instruction();
-            if (!existing_instruction_result) {
-                chunk_span.fail(existing_instruction_result.error(), "read_existing_listing");
-                span.fail(existing_instruction_result.error(), "publish_listing_chunks");
-                return std::unexpected(existing_instruction_result.error());
-            }
-            auto existing_instruction = std::move(*existing_instruction_result);
             auto local_instruction = legacy_context.instructions().begin();
             const auto local_instruction_end = legacy_context.instructions().end();
             const auto matches_target_owner = [&](const core::contracts::ListingQueryRecord& record) {
@@ -2271,62 +2212,78 @@ public:
                        decoded.flow.has_fallthrough != persisted.flow.has_fallthrough ||
                        decoded.flow.terminal != persisted.flow.terminal || decoded.provenance != persisted.provenance;
             };
-            while (local_instruction != local_instruction_end || existing_instruction) {
-                const bool has_local = local_instruction != local_instruction_end;
-                const bool has_existing = existing_instruction.has_value();
-                const std::uint64_t local_address = has_local ? local_instruction->first : 0U;
-                const std::uint64_t existing_address =
-                    has_existing ? existing_instruction->instruction.key.address.offset : 0U;
-                core::Instruction instruction;
-                bool instruction_needs_publication{};
+            const auto append_instruction = [&](core::Instruction instruction,
+                                                bool needs_publication) -> core::Result<void> {
+                const auto address = instruction.key.address.offset;
+                const auto scope_start = address - address % listing::instruction_chunk_scope_size;
+                if (active_scope && *active_scope != scope_start) {
+                    if (auto flushed = flush_scope(); !flushed)
+                        return flushed;
+                }
+                if (!active_scope) {
+                    active_scope = scope_start;
+                    active_scope_needs_publication = false;
+                }
+                active_scope_needs_publication = active_scope_needs_publication || needs_publication;
+                scope_instructions.push_back(std::move(instruction));
+                return {};
+            };
+            const auto append_local_instruction = [&]() -> core::Result<void> {
+                auto decoded = core::materialize_decoded_instruction(
+                    local_instruction->second.instruction,
+                    core::Address{core::AddressSpaceId{"ram"}, local_instruction->first});
+                decoded.provenance = std::string{listing_producer};
+                ++local_instruction;
+                ++added_instruction_count;
+                return append_instruction(std::move(decoded), true);
+            };
+            const auto reconcile_instruction =
+                [&](const core::contracts::ListingQueryRecord& existing) -> core::Result<void> {
+                const auto existing_address = existing.instruction.key.address.offset;
+                while (local_instruction != local_instruction_end && local_instruction->first < existing_address) {
+                    if (auto appended = append_local_instruction(); !appended)
+                        return appended;
+                }
 
-                if (has_local && has_existing && local_address == existing_address) {
+                ++existing_instruction_count;
+                const bool same_owner = matches_target_owner(existing);
+                if (local_instruction != local_instruction_end && local_instruction->first == existing_address) {
                     auto decoded = core::materialize_decoded_instruction(
                         local_instruction->second.instruction,
-                        core::Address{core::AddressSpaceId{"ram"}, local_address});
+                        core::Address{core::AddressSpaceId{"ram"}, existing_address});
                     decoded.provenance = std::string{listing_producer};
-                    const bool fast_primary_difference =
-                        has_fast_primary_difference(decoded, existing_instruction->instruction);
+                    ++local_instruction;
+                    const bool fast_primary_difference = has_fast_primary_difference(decoded, existing.instruction);
                     std::vector<ListingPayloadDifference> instruction_differences;
-                    bool same_instruction = !fast_primary_difference;
                     if (fast_primary_difference) {
                         ++fast_primary_difference_count;
-                        // Keep one detailed sample for diagnostics; subsequent obvious differences need no payloads.
-                        if (!first_changed_instruction_field) {
-                            ++full_payload_comparison_count;
-                            const auto decoded_payload = core::events::listing_state_payload(decoded);
-                            const auto existing_payload =
-                                core::events::listing_state_payload(existing_instruction->instruction);
-                            instruction_differences =
-                                differing_listing_fields(decoded_payload, existing_payload, 8U);
-                        }
-                    } else {
+                    }
+                    const bool same_instruction =
+                        core::events::listing_state_equivalent_for_reconciliation(decoded, existing.instruction);
+                    // Serialize only the first changed instruction for a useful diagnostic. Comparing every
+                    // unchanged row through two temporary wire payloads was the dominant avoidable CPU/allocation
+                    // cost in complete-profile reconciliation.
+                    if (!same_instruction && !first_changed_instruction_field) {
                         ++full_payload_comparison_count;
                         const auto decoded_payload = core::events::listing_state_payload(decoded);
-                        const auto existing_payload =
-                            core::events::listing_state_payload(existing_instruction->instruction);
-                        instruction_differences = differing_listing_fields(
-                            decoded_payload, existing_payload, first_changed_instruction_field ? 1U : 8U);
-                        same_instruction = instruction_differences.empty();
+                        const auto existing_payload = core::events::listing_state_payload(existing.instruction);
+                        instruction_differences = differing_listing_fields(decoded_payload, existing_payload, 8U);
                     }
-                    const bool same_owner = matches_target_owner(*existing_instruction);
-                    instruction_needs_publication = !same_instruction || !same_owner;
                     if (!same_owner) {
                         ++owner_mismatch_count;
                         if (!first_mismatched_producer) {
-                            first_mismatched_producer = existing_instruction->producer_id;
-                            first_mismatched_candidate = existing_instruction->candidate_identity;
+                            first_mismatched_producer = existing.producer_id;
+                            first_mismatched_candidate = existing.candidate_identity;
                         }
                     }
                     if (same_instruction) {
                         // Retain freshly decoded P-code in the bounded scope buffer if another fact in this scope
                         // requires publication. The persisted Listing view intentionally carries no P-code ops.
-                        instruction = std::move(decoded);
                         ++preserved_instruction_count;
                     } else {
-                        if (!first_changed_instruction_field) {
+                        if (!first_changed_instruction_field && !instruction_differences.empty()) {
                             first_changed_instruction_field = instruction_differences.front().field;
-                            first_changed_instruction_address = local_address;
+                            first_changed_instruction_address = existing_address;
                             std::string details;
                             constexpr std::size_t maximum_diagnostic_difference_count{8U};
                             const auto difference_count =
@@ -2346,72 +2303,60 @@ public:
                                 details += "|...";
                             first_changed_instruction_detail = std::move(details);
                         }
-                        instruction = std::move(decoded);
                         ++changed_instruction_count;
                     }
-                    ++existing_instruction_count;
-                    ++local_instruction;
-                    auto next = next_existing_instruction();
-                    if (!next) {
-                        chunk_span.fail(next.error(), "read_existing_listing");
-                        span.fail(next.error(), "publish_listing_chunks");
-                        return std::unexpected(next.error());
-                    }
-                    existing_instruction = std::move(*next);
-                } else if (has_existing && (!has_local || existing_address < local_address)) {
-                    if (complete_profile && matches_target_owner(*existing_instruction)) {
-                        // A complete profile owns this producer scope. If its fresh analysis removed a decoded
-                        // instruction (for example, no-return flow repair cleared a call fallthrough), do not carry
-                        // the stale row forward. Replace the scope with the surviving decoded rows, or unpublish it
-                        // below when no rows remain. Other producers, including migrated Listing data, are retained.
-                        removed_owned_scopes.insert(existing_address -
-                                                    existing_address % listing::instruction_chunk_scope_size);
-                        ++existing_instruction_count;
-                        auto next = next_existing_instruction();
-                        if (!next) {
-                            chunk_span.fail(next.error(), "read_existing_listing");
-                            span.fail(next.error(), "publish_listing_chunks");
-                            return std::unexpected(next.error());
-                        }
-                        existing_instruction = std::move(*next);
-                        continue;
-                    }
-                    instruction_needs_publication = !matches_target_owner(*existing_instruction);
-                    instruction = std::move(existing_instruction->instruction);
-                    ++existing_instruction_count;
-                    ++preserved_instruction_count;
-                    auto next = next_existing_instruction();
-                    if (!next) {
-                        chunk_span.fail(next.error(), "read_existing_listing");
-                        span.fail(next.error(), "publish_listing_chunks");
-                        return std::unexpected(next.error());
-                    }
-                    existing_instruction = std::move(*next);
-                } else {
-                    instruction = core::materialize_decoded_instruction(
-                        local_instruction->second.instruction,
-                        core::Address{core::AddressSpaceId{"ram"}, local_address});
-                    instruction.provenance = std::string{listing_producer};
-                    instruction_needs_publication = true;
-                    ++added_instruction_count;
-                    ++local_instruction;
+                    return append_instruction(std::move(decoded), !same_instruction || !same_owner);
                 }
 
-                const auto address = instruction.key.address.offset;
-                const auto scope_start = address - address % listing::instruction_chunk_scope_size;
-                if (active_scope && *active_scope != scope_start) {
-                    if (const auto flushed = flush_scope(); !flushed) {
-                        chunk_span.fail(flushed.error(), "publish_scope");
-                        span.fail(flushed.error(), "publish_listing_chunks");
-                        return std::unexpected(flushed.error());
+                if (complete_profile && same_owner) {
+                    // A complete profile can withdraw an omitted row from its own scope. Other producers remain.
+                    removed_owned_scopes.insert(existing_address -
+                                                existing_address % listing::instruction_chunk_scope_size);
+                    return {};
+                }
+                ++preserved_instruction_count;
+                return append_instruction(existing.instruction, !same_owner);
+            };
+
+            const bool listing_scan_required = complete_profile || local_instruction != local_instruction_end;
+            if (listing_scan_required) {
+                // Merge both ordered inputs as the provider visits each immutable scope once. A selected profile
+                // with no decoded instruction output leaves the existing Listing ownership and rows untouched.
+                std::optional<std::uint64_t> last_persisted_address;
+                const auto scanned = snapshot.query->for_each_listing_instruction_batch(
+                    [&](std::span<const core::contracts::ListingQueryRecord> batch) -> core::Result<void> {
+                        ++project_listing_batch_count;
+                        if (batch.size() > core::contracts::maximum_listing_query_page_size)
+                            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                     "Persisted Listing exceeded its batch limit"));
+                        for (const auto& existing : batch) {
+                            const auto& address = existing.instruction.key.address;
+                            if (existing.module_id != module_id || address.space.name() != "ram")
+                                continue;
+                            if (existing.instruction.length == 0U ||
+                                existing.instruction.length > std::numeric_limits<std::uint32_t>::max() ||
+                                (last_persisted_address && address.offset <= *last_persisted_address))
+                                return std::unexpected(core::Error::make(
+                                    core::DiagnosticCode::event_corrupt,
+                                    "Persisted Listing contains an invalid or unordered instruction boundary"));
+                            last_persisted_address = address.offset;
+                            if (auto reconciled = reconcile_instruction(existing); !reconciled)
+                                return reconciled;
+                        }
+                        return {};
+                    });
+                if (!scanned) {
+                    chunk_span.fail(scanned.error(), "reconcile_listing_stream");
+                    span.fail(scanned.error(), "publish_listing_chunks");
+                    return std::unexpected(scanned.error());
+                }
+                while (local_instruction != local_instruction_end) {
+                    if (auto appended = append_local_instruction(); !appended) {
+                        chunk_span.fail(appended.error(), "publish_scope");
+                        span.fail(appended.error(), "publish_listing_chunks");
+                        return std::unexpected(appended.error());
                     }
                 }
-                if (!active_scope) {
-                    active_scope = scope_start;
-                    active_scope_needs_publication = false;
-                }
-                active_scope_needs_publication = active_scope_needs_publication || instruction_needs_publication;
-                scope_instructions.push_back(std::move(instruction));
             }
             if (const auto flushed = flush_scope(); !flushed) {
                 chunk_span.fail(flushed.error(), "publish_final_scope");
@@ -2430,8 +2375,8 @@ public:
             const auto reconciliation_duration_ms = std::chrono::duration<double, std::milli>(
                                                          std::chrono::steady_clock::now() - reconciliation_started)
                                                          .count();
-            chunk_span.attribute("recode.storage.listing.cursor_page_count",
-                                 static_cast<std::int64_t>(project_listing_page_count));
+            chunk_span.attribute("recode.storage.listing.stream_batch_count",
+                                 static_cast<std::int64_t>(project_listing_batch_count));
             chunk_span.attribute("recode.storage.listing.existing_instruction_count",
                                  static_cast<std::int64_t>(existing_instruction_count));
             chunk_span.attribute("recode.storage.listing.preserved_instruction_count",
@@ -2486,8 +2431,8 @@ public:
                                      reconciliation_duration_ms},
                     telemetry::Field{"recode.storage.listing.chunk_publication_duration_ms",
                                      chunk_publication_duration_ms},
-                    telemetry::Field{"recode.storage.listing.cursor_page_count",
-                                     static_cast<std::int64_t>(project_listing_page_count)},
+                    telemetry::Field{"recode.storage.listing.stream_batch_count",
+                                     static_cast<std::int64_t>(project_listing_batch_count)},
                     telemetry::Field{"recode.storage.listing.existing_instruction_count",
                                      static_cast<std::int64_t>(existing_instruction_count)},
                     telemetry::Field{"recode.storage.listing.preserved_instruction_count",
@@ -2518,7 +2463,7 @@ public:
                                "Legacy Listing reconciliation published instruction chunks",
                                listing_reconciliation_fields);
             }
-            chunk_span.result("bounded_scopes_prepared");
+            chunk_span.result(listing_scan_required ? "bounded_scopes_prepared" : "no_instruction_output");
             if (complete_profile) {
                 auto references = std::move(legacy_context).take_references();
                 auto prepared_references = prepare_complete_reference_publication(

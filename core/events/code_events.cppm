@@ -389,6 +389,60 @@ inline constexpr std::uint32_t listing_chunk_unpublished_event_schema_version{
     return payload;
 }
 
+/// Compares the persisted Listing facts used by analyzer promotion without building a wire payload.
+///
+/// The compatibility adapter uses encoded payloads to compare decoded instructions against an existing snapshot,
+/// while deliberately ignoring decoder-derived P-code counts and hash-derived operand-object values. Preserve those
+/// comparison semantics without allocating and sorting temporary field strings for every instruction.
+/// @param left First instruction snapshot.
+/// @param right Second instruction snapshot.
+/// @return True when canonical Listing facts match under analyzer-promotion comparison semantics.
+[[nodiscard]] inline bool listing_state_equivalent_for_reconciliation(const Instruction& left,
+                                                                      const Instruction& right) {
+    if (left.key != right.key || left.length != right.length || left.bytes != right.bytes ||
+        left.mnemonic != right.mnemonic || left.assembly != right.assembly ||
+        left.instruction_mask != right.instruction_mask || left.architecture != right.architecture ||
+        left.flow.kind != right.flow.kind || left.flow.target != right.flow.target ||
+        left.flow.indirect_target != right.flow.indirect_target ||
+        left.flow.has_fallthrough != right.flow.has_fallthrough || left.flow.terminal != right.flow.terminal ||
+        left.provenance != right.provenance || left.operands.size() != right.operands.size()) {
+        return false;
+    }
+
+    for (std::size_t operand_index{}; operand_index < left.operands.size(); ++operand_index) {
+        const auto& left_operand = left.operands[operand_index];
+        const auto& right_operand = right.operands[operand_index];
+        if (left_operand.text != right_operand.text || left_operand.kind != right_operand.kind ||
+            left_operand.scalar != right_operand.scalar || left_operand.address != right_operand.address ||
+            left_operand.value_mask != right_operand.value_mask ||
+            left_operand.objects.size() != right_operand.objects.size() ||
+            left_operand.register_value.has_value() != right_operand.register_value.has_value()) {
+            return false;
+        }
+        if (left_operand.register_value) {
+            const auto& left_register = *left_operand.register_value;
+            const auto& right_register = *right_operand.register_value;
+            if (left_register.name != right_register.name || left_register.storage != right_register.storage ||
+                left_register.display_name != right_register.display_name ||
+                left_register.parent != right_register.parent ||
+                left_register.bit_offset != right_register.bit_offset ||
+                left_register.bit_size != right_register.bit_size) {
+                return false;
+            }
+        }
+        for (std::size_t object_index{}; object_index < left_operand.objects.size(); ++object_index) {
+            const auto& left_object = left_operand.objects[object_index];
+            const auto& right_object = right_operand.objects[object_index];
+            if (left_object.kind != right_object.kind || left_object.whole_scalar != right_object.whole_scalar ||
+                left_object.address_scalar != right_object.address_scalar ||
+                left_object.relocated != right_object.relocated) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /// Validates the exact schema-two instruction snapshot, including all optional operand and flow subrecords.
 /// @param fields Decoded key/value payload to validate before projection or SQLite materialization.
 /// @return True only when identifiers, values, bounded counts, enums, and exact field membership are valid.

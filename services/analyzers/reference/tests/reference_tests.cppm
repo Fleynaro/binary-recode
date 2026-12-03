@@ -33,6 +33,28 @@ namespace {
     return AnalysisContext(std::move(*image), "x86-64.sla");
 }
 
+/// Verifies temporary flow proofs reuse one decoded instruction only inside their immutable analysis context.
+TEST(ReferenceFlowDecodeCache, ReusesFlowFactsWithinOneContext) {
+    auto context = load_reference_discovered_calls_fixture();
+    const auto entry = context.image().entry_point_va();
+    ASSERT_TRUE(entry.has_value());
+
+    const auto first = context.decode_flow(*entry);
+    ASSERT_TRUE(first.has_value()) << first.error().message;
+    const auto second = context.decode_flow(*entry);
+    ASSERT_TRUE(second.has_value()) << second.error().message;
+    EXPECT_EQ(second->address, first->address);
+    EXPECT_EQ(second->length, first->length);
+    EXPECT_EQ(second->flow.kind, first->flow.kind);
+    EXPECT_EQ(second->flow.target, first->flow.target);
+    const auto statistics = context.instruction_flow_cache_statistics();
+    EXPECT_EQ(statistics.lookups, 2U);
+    EXPECT_EQ(statistics.hits, 1U);
+    EXPECT_EQ(statistics.misses, 1U);
+    EXPECT_EQ(statistics.evictions, 0U);
+    EXPECT_EQ(statistics.entries, 1U);
+}
+
 /// Finds one null-terminated fixture literal in mapped bytes without depending on a linker-specific address.
 /// @param context PE-backed fixture whose mapped memory is searched in readable regions.
 /// @param value Visible ASCII bytes to locate; the helper also requires their trailing zero byte.

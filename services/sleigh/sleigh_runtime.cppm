@@ -46,6 +46,16 @@ struct InstructionShape final {
     std::vector<std::uint8_t> instruction_mask;
 };
 
+/// Carries only the instruction boundary and control-flow facts needed by temporary code proofs.
+struct InstructionFlow final {
+    /// Address at which the instruction begins.
+    std::uint64_t address{};
+    /// Number of bytes occupied by the instruction.
+    std::size_t length{};
+    /// Derived control-flow kind and optional destination.
+    FlowInfo flow;
+};
+
 /// Owns a compiled SLA runtime and decodes bounded instruction windows.
 class Decoder final {
 public:
@@ -88,6 +98,11 @@ public:
     [[nodiscard]] std::expected<InstructionShape, DecodeError>
     decode_shape(std::uint64_t address, std::span<const std::uint8_t> bytes,
                  const ProcessorContext& context = {});
+
+    /// Decodes instruction length and flow without formatting assembly or materializing full p-code operands.
+    [[nodiscard]] std::expected<InstructionFlow, DecodeError>
+    decode_flow(std::uint64_t address, std::span<const std::uint8_t> bytes,
+                const ProcessorContext& context = {});
 
     /// Returns the loaded language's user-defined p-code operation names in their stable SLA index order.
     /// @return Names indexed by the numeric CALLOTHER selector, with empty entries preserved when present.

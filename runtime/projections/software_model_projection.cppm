@@ -2111,7 +2111,7 @@ public:
                                      access);
     }
 
-    /// Streams the active Listing once and passes compact rows in bounded batches to the caller.
+    /// Streams the active Listing once and passes ordered rows in bounded batches to the caller.
     /// @param visitor Receives ordered batches whose maximum size is the public 512-row query bound.
     /// @param cancellation Cooperative stop request forwarded to SQLite and checked before every batch.
     /// @return Success after one complete pass, or the first storage, callback, or cancellation diagnostic.
@@ -2133,32 +2133,15 @@ public:
             return std::unexpected(query.error());
         }
 
-        constexpr std::size_t batch_limit{core::contracts::maximum_listing_query_page_size};
-        std::vector<core::contracts::ListingQueryRecord> batch;
-        batch.reserve(batch_limit);
         std::size_t visited_rows{};
         std::size_t batch_count{};
-        const auto flush = [&]() -> core::Result<void> {
-            if (batch.empty())
+        const auto scanned = (*query)->for_each_instruction_batch(
+            [&](std::span<core::contracts::ListingQueryRecord> batch) -> core::Result<void> {
+                if (auto delivered = visitor(batch); !delivered)
+                    return delivered;
+                visited_rows += batch.size();
+                ++batch_count;
                 return {};
-            if (cancellation.stop_requested())
-                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
-                                                         "Sequential Listing scan was cancelled"));
-            const auto delivered = visitor(std::span<const core::contracts::ListingQueryRecord>{batch});
-            if (!delivered)
-                return std::unexpected(delivered.error());
-            visited_rows += batch.size();
-            ++batch_count;
-            batch.clear();
-            return {};
-        };
-        const auto scanned = (*query)->for_each_instruction(
-            [&](core::contracts::ListingQueryRecord&& record) -> core::Result<void> {
-                if (cancellation.stop_requested())
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
-                                                             "Sequential Listing scan was cancelled"));
-                batch.push_back(std::move(record));
-                return batch.size() == batch_limit ? flush() : core::Result<void>{};
             },
             cancellation);
         if (!scanned) {
@@ -2166,13 +2149,53 @@ public:
             span.fail(scanned.error(), "stream_listing_rows");
             return std::unexpected(scanned.error());
         }
-        if (const auto delivered = flush(); !delivered) {
-            span.fail(delivered.error(), "deliver_final_listing_batch");
-            return std::unexpected(delivered.error());
-        }
         span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(visited_rows));
         span.attribute("recode.project_query.batch_count", static_cast<std::int64_t>(batch_count));
         span.result("listing_batches_streamed");
+        return {};
+    }
+
+    /// Reads compact analysis facts from the same pinned SQLite Listing as the full-row stream.
+    /// @param space Address space to scan without materializing other address-space records.
+    /// @param visitor Receives ordered batches whose maximum size is the public 512-row query bound.
+    /// @param cancellation Cooperative stop request checked by the SQLite and object reader.
+    /// @return Success after one complete pass, or a storage, validation, callback, or cancellation diagnostic.
+    [[nodiscard]] core::Result<void> for_each_listing_instruction_flow_batch(
+        const core::AddressSpaceId& space, const core::contracts::ListingInstructionFlowBatchVisitor& visitor,
+        std::stop_token cancellation = {}) const override {
+        telemetry::Span span{"projection.listing.instruction_flow_batch_scan", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        if (!visitor) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "A Listing flow scan requires a batch visitor");
+            span.fail(error, "validate_visitor");
+            return std::unexpected(error);
+        }
+        auto query = listing_query_handle();
+        if (!query) {
+            span.fail(query.error(), "open_listing_query");
+            return std::unexpected(query.error());
+        }
+        std::size_t visited_rows{};
+        std::size_t batch_count{};
+        const auto scanned = (*query)->for_each_instruction_flow_batch(
+            space.name(),
+            [&](std::span<const core::contracts::ListingInstructionFlowFact> batch) -> core::Result<void> {
+                if (auto delivered = visitor(batch); !delivered)
+                    return delivered;
+                visited_rows += batch.size();
+                ++batch_count;
+                return {};
+            },
+            cancellation);
+        if (!scanned) {
+            log_listing_query_failure("for_each_listing_instruction_flow_batch", scanned.error());
+            span.fail(scanned.error(), "stream_listing_flow");
+            return std::unexpected(scanned.error());
+        }
+        span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(visited_rows));
+        span.attribute("recode.project_query.batch_count", static_cast<std::int64_t>(batch_count));
+        span.result("listing_flow_batches_streamed");
         return {};
     }
 

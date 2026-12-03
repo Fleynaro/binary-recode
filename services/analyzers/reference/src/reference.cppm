@@ -824,7 +824,7 @@ struct ReferenceCodeProof final {
             proof.rejection_reason = "flow_target_not_disassemblable";
             return proof;
         }
-        const auto decoded = context.decode(address);
+        const auto decoded = context.decode_flow(address);
         if (!decoded || decoded->length == 0U ||
             decoded->length - 1U > std::numeric_limits<Address>::max() - address) {
             proof.valid = false;
@@ -1111,6 +1111,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         span.result("disabled");
         return;
     }
+    const auto flow_cache_before = context.instruction_flow_cache_statistics();
     const auto constant_fact_index_started = std::chrono::steady_clock::now();
     const auto& constant_facts = context.constant_facts();
     const bool reset_indexes = events.empty() || indexed_context_ != &context || indexed_fact_count_ > constant_facts.size();
@@ -2311,6 +2312,16 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         }
     }
     instructions_skipped_by_scope = context.instructions().size() - scoped_instructions;
+    const auto flow_cache_after = context.instruction_flow_cache_statistics();
+    const auto flow_cache_lookups = flow_cache_after.lookups - flow_cache_before.lookups;
+    const auto flow_cache_hits = flow_cache_after.hits - flow_cache_before.hits;
+    const auto flow_cache_misses = flow_cache_after.misses - flow_cache_before.misses;
+    const auto flow_cache_evictions = flow_cache_after.evictions - flow_cache_before.evictions;
+    span.attribute("recode.analyzer.flow_decode_cache.lookups", static_cast<std::int64_t>(flow_cache_lookups));
+    span.attribute("recode.analyzer.flow_decode_cache.hits", static_cast<std::int64_t>(flow_cache_hits));
+    span.attribute("recode.analyzer.flow_decode_cache.misses", static_cast<std::int64_t>(flow_cache_misses));
+    span.attribute("recode.analyzer.flow_decode_cache.evictions", static_cast<std::int64_t>(flow_cache_evictions));
+    span.attribute("recode.analyzer.flow_decode_cache.entries", static_cast<std::int64_t>(flow_cache_after.entries));
     span.attribute("recode.analyzer.broad_rescan", broad_rescan);
     span.attribute("recode.analyzer.scoped_instructions", static_cast<std::int64_t>(scoped_instructions));
     span.attribute("recode.analyzer.instructions_skipped_by_scope",
@@ -2464,6 +2475,14 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                                                static_cast<std::int64_t>(subroutine_targets_scheduled)},
                               telemetry::Field{"recode.analyzer.subroutine_instructions_disassembled",
                                                static_cast<std::int64_t>(subroutine_instructions_disassembled)},
+                              telemetry::Field{"recode.analyzer.flow_decode_cache_lookups",
+                                               static_cast<std::int64_t>(flow_cache_lookups)},
+                              telemetry::Field{"recode.analyzer.flow_decode_cache_hits",
+                                               static_cast<std::int64_t>(flow_cache_hits)},
+                              telemetry::Field{"recode.analyzer.flow_decode_cache_misses",
+                                               static_cast<std::int64_t>(flow_cache_misses)},
+                              telemetry::Field{"recode.analyzer.flow_decode_cache_evictions",
+                                               static_cast<std::int64_t>(flow_cache_evictions)},
                               telemetry::Field{"recode.analyzer.found_code_bookmarks_added",
                                                static_cast<std::int64_t>(subroutine_found_code_bookmarks)},
                               telemetry::Field{"recode.analyzer.pcode_resolution_failures",

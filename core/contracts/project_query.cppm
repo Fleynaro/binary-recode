@@ -9,6 +9,7 @@ import recode.core.address_range;
 import recode.core.data_object;
 import recode.core.function;
 import recode.core.function_signature;
+import recode.core.flow;
 import recode.core.identifiers;
 import recode.core.instruction;
 import recode.core.memory_region;
@@ -1310,6 +1311,18 @@ struct ListingQueryRecord final {
 using ListingInstructionBatchVisitor =
     std::function<Result<void>(std::span<const ListingQueryRecord>)>;
 
+/// Contains the instruction boundary and flow facts used by analysis in one requested address space.
+struct ListingInstructionFlowFact final {
+    std::uint64_t address{};
+    std::uint32_t length{};
+    FlowKind kind{};
+    bool has_fallthrough{};
+};
+
+/// Receives an ordered batch of flow facts valid only until the callback returns.
+using ListingInstructionFlowBatchVisitor =
+    std::function<Result<void>(std::span<const ListingInstructionFlowFact>)>;
+
 /// Identifies the semantic kind of one row in the complete virtualized Listing document.
 enum class ListingViewRowKind : std::uint8_t {
     /// Executable instruction, including its P-Code/source provenance snapshot.
@@ -2352,6 +2365,38 @@ public:
         return std::unexpected(Error::make(
             DiagnosticCode::unsupported,
             "This project query provider cannot stream the Listing in bounded instruction batches"));
+    }
+
+    /// Streams at most 512 boundary and flow facts per callback from one address space in the same pinned revision.
+    /// Providers with a compact representation can avoid constructing compatibility instruction snapshots.
+    [[nodiscard]] virtual Result<void>
+    for_each_listing_instruction_flow_batch(const AddressSpaceId& space,
+                                           const ListingInstructionFlowBatchVisitor& visitor,
+                                           std::stop_token cancellation = {}) const {
+        if (!visitor)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "A Listing flow scan requires a batch visitor"));
+        std::vector<ListingInstructionFlowFact> facts;
+        facts.reserve(maximum_listing_query_page_size);
+        return for_each_listing_instruction_batch(
+            [&](std::span<const ListingQueryRecord> rows) -> Result<void> {
+                if (rows.size() > maximum_listing_query_page_size)
+                    return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                                       "Listing stream exceeded its instruction batch limit"));
+                facts.clear();
+                for (const auto& row : rows) {
+                    const auto& instruction = row.instruction;
+                    if (instruction.key.address.space != space)
+                        continue;
+                    if (instruction.length == 0U || instruction.length > std::numeric_limits<std::uint32_t>::max())
+                        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                                           "Listing stream contains an invalid instruction length"));
+                    facts.push_back({instruction.key.address.offset, static_cast<std::uint32_t>(instruction.length),
+                                     instruction.flow.kind, instruction.flow.has_fallthrough});
+                }
+                return facts.empty() ? Result<void>{} : visitor(facts);
+            },
+            cancellation);
     }
 
     /// Reads a bounded address-space-specific interval of unique instruction boundaries.

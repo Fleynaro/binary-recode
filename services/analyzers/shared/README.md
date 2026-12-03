@@ -136,6 +136,18 @@ build; Condense Filler Bytes integration and the next full-suite rerun remain pe
 
 `AnalysisContext::add_stack_variable()` follows `NewFunctionStackAnalysisCmd.accumulateVariable()` for equal-width overlaps: it retains the first intersecting variable when that variable already has the incoming access width. The Stack fixture documents this compatibility edge case in [`../stack/tests/data/README.md`](../stack/tests/data/README.md).
 
+## Bounded pseudo-instruction flow memoization
+
+`AnalysisContext::decode_flow()` retains successful compact flow results for pseudo-subroutine validation. The cache is
+local to one context and its immutable PE image, keyed by instruction address, capped at 65,536 entries, and FIFO
+evicted; failures are not retained. The cap bounds retained state independently of the 200k-function/10M-instruction
+planning baseline. A conservative estimate is up to about 11 MiB per active context including the FIFO address queue,
+with no disk growth. Reference and
+Data Reference completion logs/spans report per-callback lookups, hits, misses, evictions, and current entries so the
+change can be rejected if the real workload has too few duplicate decodes to pay for the bounded memory. The focused
+`ReferenceFlowDecodeCache.ReusesFlowFactsWithinOneContext` test checks same-context reuse; flow classification itself
+continues to be validated against full Sleigh decode by the [`sleigh` tests](../../sleigh).
+
 ## JSONL execution traces
 
 Tracing is disabled unless `RECODE_ANALYZER_JSONL_TRACE_DIR` is set to a directory. For example, from the repository

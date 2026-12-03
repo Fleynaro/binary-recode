@@ -80,6 +80,20 @@ export struct AnalysisContextArtifactStatistics final {
     std::size_t external_no_return_symbols{};
 };
 
+/// Reports exact counters for the bounded per-context pseudo-instruction flow cache.
+export struct InstructionFlowCacheStatistics final {
+    /// Number of flow-decode requests served through the cache boundary.
+    std::uint64_t lookups{};
+    /// Number of requests satisfied from a retained flow fact.
+    std::uint64_t hits{};
+    /// Number of requests that invoked Sleigh after a cache miss.
+    std::uint64_t misses{};
+    /// Number of older facts evicted to preserve the fixed entry bound.
+    std::uint64_t evictions{};
+    /// Number of currently retained address facts.
+    std::size_t entries{};
+};
+
 /// Owns PE memory, Sleigh decoding, and all mutable analysis artifacts.
 ///
 /// The implementation follows the observable contracts of Ghidra's
@@ -104,6 +118,17 @@ private:
         std::size_t overlap_rejected{};
         /// Number of calls rejected by validation or missing prerequisites.
         std::size_t rejected{};
+    };
+
+    /// Holds compact instruction-flow facts for the immutable image owned by this analysis context.
+    struct InstructionFlowCache final {
+        std::mutex mutex;
+        std::unordered_map<Address, sleigh_runtime::InstructionFlow> facts;
+        std::deque<Address> insertion_order;
+        std::uint64_t lookups{};
+        std::uint64_t hits{};
+        std::uint64_t misses{};
+        std::uint64_t evictions{};
     };
 
     /// Exact duplicate key matching the relation fields used by add_reference before access refinement.
@@ -2702,6 +2727,9 @@ private:
     /// Resolved SLA path retained so read-only analyzer workers can own independent decoder runtimes.
     std::filesystem::path decoder_specification_path_;
     mutable sleigh_runtime::Decoder decoder_;
+    /// Per-analysis flow facts are FIFO-evicted at 65,536 entries; this is a fixed, image-local memory ceiling.
+    static constexpr std::size_t maximum_instruction_flow_cache_entries = 65'536U;
+    mutable std::unique_ptr<InstructionFlowCache> instruction_flow_cache_{std::make_unique<InstructionFlowCache>()};
     /// Machine-independent SLA filename retained as a bounded decode-assumption identity for candidate recipes.
     std::string decoder_identity_;
     /// Canonical CLI profile digest used to prevent a phase checkpoint from crossing different analyzer options.
@@ -4260,32 +4288,32 @@ public:
             return std::unexpected(std::string{"Analysis context has no pinned project query"});
         }
         const recode::core::AddressSpaceId ram_space{"ram"};
-        const auto scanned = query->for_each_listing_instruction_batch(
-            [&](std::span<const recode::core::contracts::ListingQueryRecord> rows) -> recode::core::Result<void> {
+        std::vector<ProjectCoverageInstruction> batch;
+        batch.reserve(recode::core::contracts::maximum_listing_query_page_size);
+        const auto scanned = query->for_each_listing_instruction_flow_batch(
+            ram_space,
+            [&](std::span<const recode::core::contracts::ListingInstructionFlowFact> rows)
+                -> recode::core::Result<void> {
                 if (is_cancelled())
                     return std::unexpected(recode::core::Error::make(
                         recode::core::DiagnosticCode::cancelled, "Project Listing scan was cancelled"));
-                std::vector<ProjectCoverageInstruction> batch;
-                batch.reserve(rows.size());
+                if (rows.size() > recode::core::contracts::maximum_listing_query_page_size)
+                    return std::unexpected(recode::core::Error::make(
+                        recode::core::DiagnosticCode::event_corrupt, "Project Listing flow batch exceeded 512 rows"));
+                batch.clear();
                 for (const auto& row : rows) {
                     if (is_cancelled())
                         return std::unexpected(recode::core::Error::make(
                             recode::core::DiagnosticCode::cancelled, "Project Listing scan was cancelled"));
-                    const auto& address = row.instruction.key.address;
-                    if (address.space != ram_space)
-                        continue;
-                    if (row.instruction.length == 0U ||
-                        row.instruction.length > std::numeric_limits<std::uint32_t>::max())
+                    if (row.length == 0U)
                         return std::unexpected(recode::core::Error::make(
                             recode::core::DiagnosticCode::event_corrupt,
                             "Persisted Listing contains an invalid instruction length"));
-                    const auto flow = row.instruction.flow.kind;
-                    const bool call_flow = flow == recode::core::FlowKind::conditional_call ||
-                                           flow == recode::core::FlowKind::call ||
-                                           flow == recode::core::FlowKind::indirect_call;
-                    batch.push_back(project_coverage_instruction(
-                        address.offset, static_cast<std::uint32_t>(row.instruction.length), call_flow,
-                        row.instruction.flow.has_fallthrough));
+                    const bool call_flow = row.kind == recode::core::FlowKind::conditional_call ||
+                                           row.kind == recode::core::FlowKind::call ||
+                                           row.kind == recode::core::FlowKind::indirect_call;
+                    batch.push_back(project_coverage_instruction(row.address, row.length, call_flow,
+                                                                 row.has_fallthrough));
                 }
                 if (batch.empty())
                     return {};
@@ -5149,6 +5177,57 @@ public:
             return std::unexpected(sleigh_runtime::DecodeError{bytes.error().message});
         }
         return decoder_.decode(address, *bytes, processor_context_);
+    }
+
+    /// Decodes only instruction length and flow for temporary proofs that do not consume operands or p-code.
+    [[nodiscard]] std::expected<sleigh_runtime::InstructionFlow, sleigh_runtime::DecodeError>
+    decode_flow(Address address) const {
+        auto& cache = *instruction_flow_cache_;
+        {
+            std::scoped_lock cache_lock(cache.mutex);
+            ++cache.lookups;
+            if (const auto cached = cache.facts.find(address); cached != cache.facts.end()) {
+                ++cache.hits;
+                return cached->second;
+            }
+            ++cache.misses;
+        }
+        const auto bytes = image_->read_memory_window(address, 16U, options_.restrict_disassembly_to_execute_memory);
+        if (!bytes) {
+            return std::unexpected(sleigh_runtime::DecodeError{bytes.error().message});
+        }
+        auto decoded = decoder_.decode_flow(address, *bytes, processor_context_);
+        if (!decoded) {
+            return decoded;
+        }
+        {
+            std::scoped_lock cache_lock(cache.mutex);
+            if (const auto raced = cache.facts.find(address); raced != cache.facts.end()) {
+                return raced->second;
+            }
+            if (cache.facts.size() >= maximum_instruction_flow_cache_entries) {
+                const Address oldest = cache.insertion_order.front();
+                cache.insertion_order.pop_front();
+                cache.facts.erase(oldest);
+                ++cache.evictions;
+            }
+            cache.insertion_order.push_back(address);
+            try {
+                cache.facts.emplace(address, *decoded);
+            } catch (...) {
+                cache.insertion_order.pop_back();
+                throw;
+            }
+        }
+        return decoded;
+    }
+
+    /// Returns exact cache counters to attribute repeated proof work in analyzer diagnostics.
+    [[nodiscard]] InstructionFlowCacheStatistics instruction_flow_cache_statistics() const {
+        auto& cache = *instruction_flow_cache_;
+        std::scoped_lock cache_lock(cache.mutex);
+        return InstructionFlowCacheStatistics{cache.lookups, cache.hits, cache.misses, cache.evictions,
+                                              cache.facts.size()};
     }
 
     /// Decodes only the byte signature needed by hash scans through the same image and processor context.

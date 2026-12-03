@@ -583,9 +583,9 @@ private:
                                      " query failed: " + detail);
         };
 
-        // A Listing visitor runs under SqliteListingQuery's cache lock. Candidate graph construction performs
-        // instructions_in() queries against that same query object, so collect compact targets and residual facts
-        // first, then build CFGs after the scan returns. The residual staging is capped at 10 million rows (the
+        // Collect compact targets and residual instruction facts in one ordered Listing pass. Build CFGs afterwards,
+        // when the staging index covers the whole scan and can answer graph reads without reopening Listing scopes.
+        // The residual staging is capped at 10 million rows (the
         // large-binary instruction planning baseline) in 65,536-row blocks: reserved capacity is at most 153 MiB.
         // Larger projects use the bounded second-pass fallback instead.
         constexpr std::size_t uncovered_stage_block_rows{65'536U};
