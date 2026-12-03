@@ -361,6 +361,8 @@ struct UnresolvedReferenceField final {
 /// All bounded facts required to render one initialized data-like region.
 struct Input final {
     std::string section_name;
+    /// Stable artifact stem for this region's source-file chain; defaults to section_name for standalone callers.
+    std::string artifact_name;
     SectionKind kind{SectionKind::writable};
     core::Address start;
     bool section_file_backed{true};
@@ -372,6 +374,12 @@ struct Input final {
     std::vector<Symbol> symbols;
     /// Link names defined by sibling parts of this same section; metadata only, never layout roots or extents.
     std::vector<std::string> sibling_part_symbol_link_names;
+    /// Link names defined by supporting code procedures emitted into this section's assembly module.
+    std::vector<std::string> local_code_target_link_names;
+    /// Additional validated EXTERN declarations required by supporting decoded code procedures.
+    std::vector<std::string> supporting_code_extern_declarations;
+    /// Decoded supporting code definitions that belong to this independently rendered section part.
+    std::string supporting_code_definitions;
     /// Selected typed or string Listing roots that have no generated global label at their exact address.
     std::vector<DataObjectRoot> data_objects;
     /// Pinned type closure borrowed for the duration of materialization; no descriptors are copied.
@@ -485,12 +493,12 @@ struct StreamSummary final {
     bool compile_ready{};
 };
 
-/// Returns the physical path for one independently generated section-chain part.
-[[nodiscard]] inline std::string section_part_relative_path(std::string_view section_name, std::uint32_t part_index) {
-    const auto safe_section = safe_section_file_stem(section_name);
+/// Returns the physical path for one independently generated artifact-chain part.
+[[nodiscard]] inline std::string section_part_relative_path(std::string_view artifact_name, std::uint32_t part_index) {
+    const auto safe_artifact = safe_section_file_stem(artifact_name);
     if (part_index == 1U)
-        return "asm/" + safe_section + ".asm";
-    return "asm/" + safe_section + "_part_" + std::to_string(part_index) + ".inc";
+        return "asm/" + safe_artifact + ".asm";
+    return "asm/" + safe_artifact + "_part_" + std::to_string(part_index) + ".inc";
 }
 
 /// Database-free deterministic generator for standalone data-section MASM objects.
@@ -542,6 +550,7 @@ public:
             section_size == 0U || section_size > input.maximum_section_bytes || !read_bytes || !write_text ||
             (!input.original_bytes.empty() && input.original_bytes.size() != section_size) ||
             input.maximum_output_bytes == 0U || (input.pointer_size != 4U && input.pointer_size != 8U) ||
+            (!input.artifact_name.empty() && input.artifact_name.size() > 128U) ||
             input.symbols.size() > input.maximum_symbols || input.data_objects.size() > input.maximum_data_objects ||
             input.relocations.size() > input.maximum_relocations ||
             input.import_slots.size() > input.maximum_import_slots ||
@@ -552,6 +561,9 @@ public:
 
         StreamSummary output;
         const auto safe_section = safe_section_file_stem(input.section_name);
+        const auto artifact_name = input.artifact_name.empty() ? std::string_view{input.section_name}
+                                                               : std::string_view{input.artifact_name};
+        const auto safe_artifact = safe_section_file_stem(artifact_name);
         const auto extent = static_cast<std::uint64_t>(section_size);
         const auto render_begin = part ? part->begin_offset : 0U;
         const auto render_end = part ? part->end_offset : extent;
@@ -559,8 +571,8 @@ public:
             (part && (part->part_index == 0U || part->part_index > part_count)) || (!part && part_count != 1U))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "MASM output part has an invalid range or index"));
-        output.relative_path = part ? section_part_relative_path(input.section_name, part->part_index)
-                                    : "asm/" + safe_section + ".asm";
+        output.relative_path = part ? section_part_relative_path(artifact_name, part->part_index)
+                                    : "asm/" + safe_artifact + ".asm";
         std::map<std::uint64_t, std::vector<const Symbol*>> symbols_at;
         std::map<std::uint64_t, std::vector<const DataObjectRoot*>> data_objects_at;
         std::map<std::string, std::uint64_t, std::less<>> section_defined_names;
@@ -598,6 +610,26 @@ public:
                                                          "MASM sibling-part symbol has an invalid linker name"));
             section_owned_link_names.emplace(link_name);
         }
+        for (const auto& link_name : input.local_code_target_link_names) {
+            if (!valid_masm_identifier(link_name))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "MASM supporting code target has an invalid linker name"));
+            section_owned_link_names.emplace(link_name);
+        }
+        for (const auto& declaration : input.supporting_code_extern_declarations)
+            if (!declaration.starts_with("EXTERN ") || declaration.size() > 8192U ||
+                declaration.find_first_of("\r\n") != std::string::npos ||
+                (!declaration.ends_with(":PROC") && !declaration.ends_with(":QWORD") &&
+                 !declaration.ends_with(":BYTE")))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "MASM supporting code has an invalid external declaration"));
+        if (input.supporting_code_definitions.size() > input.maximum_output_bytes ||
+            input.supporting_code_definitions.find("\nEND\n") != std::string::npos ||
+            input.supporting_code_definitions.find(".ERR <") != std::string::npos)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "MASM supporting code definitions contain an invalid terminator or unresolved-reference error"));
         for (auto& [offset, labels] : symbols_at) {
             static_cast<void>(offset);
             std::ranges::sort(labels, {},
@@ -1094,7 +1126,24 @@ public:
                 !assembly.append(kind == SymbolKind::function ? ":PROC\n" : ":BYTE\n"))
                 return output_limit_error();
         }
+        std::set<std::string, std::less<>> supporting_external_names;
+        for (const auto& declaration : input.supporting_code_extern_declarations) {
+            const auto name_begin = std::string_view{"EXTERN "}.size();
+            const auto name_end = declaration.find(':', name_begin);
+            if (name_end == std::string::npos)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "MASM supporting code has an external declaration without a symbol type"));
+            const auto name = std::string_view{declaration}.substr(name_begin, name_end - name_begin);
+            if (section_owned_link_names.contains(name) || name == section_start_label ||
+                external_names.contains(name) || !supporting_external_names.emplace(name).second)
+                continue;
+            if (!assembly.append(declaration) || !assembly.append('\n'))
+                return output_limit_error();
+        }
         if (!external_names.empty() && !assembly.append('\n'))
+            return output_limit_error();
+        if (!supporting_external_names.empty() && !assembly.append('\n'))
             return output_limit_error();
 
         const auto segment_name = "recode_" + safe_section + " SEGMENT ALIGN(16) " +
@@ -1529,13 +1578,22 @@ public:
              (!assembly.append(section_end_label) || !assembly.append(" LABEL BYTE\n"))) ||
             !assembly.append("recode_") || !assembly.append(safe_section) || !assembly.append(" ENDS\n"))
             return assembly.error_or_output_limit();
-        if (part && part->part_index < part_count) {
-            if (!assembly.append("\nINCLUDE asm\\") || !assembly.append(safe_section) ||
-                !assembly.append("_part_") || !assembly.append_decimal(part->part_index + 1U) ||
-                !assembly.append(".inc\n"))
-                return assembly.error_or_output_limit();
-        } else if (!assembly.append("\nEND\n")) {
+        if (!part || part->part_index == 1U) {
+            // MASM limits nested INCLUDE depth. Keep the sections in one assembly module and preserve byte order,
+            // but include every continuation directly from part one instead of building a recursive include chain.
+            for (std::uint32_t continuation_part{2U}; continuation_part <= part_count; ++continuation_part)
+                if (!assembly.append("\nINCLUDE asm\\") || !assembly.append(safe_artifact) ||
+                    !assembly.append("_part_") || !assembly.append_decimal(continuation_part) ||
+                    !assembly.append(".inc\n"))
+                    return assembly.error_or_output_limit();
+        }
+        if (!input.supporting_code_definitions.empty() &&
+            (!assembly.append('\n') || !assembly.append(input.supporting_code_definitions) ||
+             (!input.supporting_code_definitions.ends_with('\n') && !assembly.append('\n'))))
             return assembly.error_or_output_limit();
+        if (!part || part->part_index == 1U) {
+            if (!assembly.append("\nEND\n"))
+                return assembly.error_or_output_limit();
         }
         if (!assembly.finish())
             return assembly.error_or_output_limit();
@@ -1671,7 +1729,8 @@ private:
     }
 
     [[nodiscard]] static std::string safe_string_comment(std::string_view value) {
-        constexpr std::size_t maximum_output{512U};
+        // Keep the entire MASM comment line, including its type prefix and byte-count suffix, below ml64's line limit.
+        constexpr std::size_t maximum_output{448U};
         constexpr char hex_digits[]{"0123456789ABCDEF"};
         std::string result;
         result.reserve(std::min(value.size(), maximum_output));

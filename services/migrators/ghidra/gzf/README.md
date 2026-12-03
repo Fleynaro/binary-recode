@@ -30,6 +30,8 @@ Generated type-header paths include the filename in the 220-byte relative-path b
 
 GZF can store an IAT association as an external DATA reference (`RefType.DATA`, value 100) or an explicit `__imp_<name>` Symbol. The extractor uses those saved records to assign imported functions to their IAT addresses. When the archive has no explicit `__imp_<name>` symbol, it creates a searchable `GLOBAL_VAR` symbol at the same address. If neither record gives an IAT address, migration fails instead of keeping a synthetic external-space address. No PE parsing or PDB data is used. Source materialization already suppresses `__imp_*` declarations in generated `.cpp` files.
 
+`GzfProgramAddressDecoder` also preserves Ghidra's typed AddressMapDB spaces for register, stack, external, variable, and hash keys. Stack offsets remain signed, and nonzero legacy namespace IDs remain distinct in the resulting space names. Unknown address-key tags stay opaque. See [`GHIDRA_PORT.md`](GHIDRA_PORT.md) for the mapping and its compatibility boundary.
+
 ## Checked-in archive inventory
 
 The [`integration fixture`](../../../../tests/data/test_analyzers_integration.exe.gzf) currently yields 455 functions, 5,263 symbols, 4,841 datatype entities, namespace-grouped header bindings, 2,968 defined-data rows, 806 string-family items, 13,588 instructions, 20 bookmarks, 946 comments, 10 memory blocks, 11 memory sub-blocks, one File Bytes record, and initialized memory-byte entities. Ghidra's `StringDataInstance`/`ArrayStringable` rules identify the string-family items; this excludes `AlignmentDataType` false positives from a broad `hasStringValue()` query. Counts are saved database rows and can differ from older public-API snapshots.

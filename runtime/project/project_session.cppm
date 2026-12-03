@@ -2555,7 +2555,9 @@ make_regenerate_masm_data_section_task_request(const RegenerateMasmDataSectionTa
         resource = section_resource;
     // Completed outputs from the former ownership/cursor rules must not coalesce with a requested regeneration.
     const auto fingerprint = recode::core::sha256_digest_hex(
-        "masm-data-section-input-v5;" + resource + ";" + std::to_string(project_revision) + ";" +
+        // Bump this input generation when section rendering or artifact-chain naming changes. Completed queue rows
+        // with an unchanged fingerprint are satisfied outputs and intentionally are not rerendered by inventory refresh.
+        "masm-data-section-input-v13;" + resource + ";" + std::to_string(project_revision) + ";" +
         std::to_string(task.source_overlay_revision) + ";" +
         task.region.content_object_id + ";" + task.artifact_name + ";" +
         std::to_string(task.region.range.start.offset) + ";" +
@@ -2745,8 +2747,9 @@ make_regenerate_masm_companion_task_request(const RegenerateMasmCompanionTask& t
                                             std::uint64_t forced_generation_id = 0U) {
     const auto resource_key = source_file_task_resource_key(task.identity);
     const nlohmann::json parameters{{"fileId", task.identity.id}};
+    // Bump when companion capture or resolution semantics change so completed artifacts are regenerated.
     const auto input_fingerprint = recode::core::sha256_digest_hex(
-        "masm-companion-regeneration-v1;" + resource_key + ";" + std::to_string(project_revision) + ";" +
+        "masm-companion-regeneration-v3;" + resource_key + ";" + std::to_string(project_revision) + ";" +
         std::to_string(source_overlay_revision) + ";" + std::to_string(forced_generation_id));
     return {.queue_name = "masm_companion_generation",
             .task_kind = "regenerate_masm_companion",

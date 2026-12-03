@@ -365,12 +365,45 @@ struct SwitchTableCaseTailCapture final {
     bool ends_in_return{};
 };
 
+/// A bounded address-taken code body recovered from an unowned, contiguous Listing range.
+struct AddressTakenCodeTargetCapture final {
+    Function function;
+    std::vector<core::Reference> control_references;
+};
+
+/// Flow policy for one instruction in a bounded address-taken code body.
+enum class AddressTakenCodeTargetFlowDisposition : std::uint8_t { continue_fallthrough, terminal, unsupported };
+
+/// Classifies whether a decoded instruction can continue a bounded address-taken body or proves its end.
+[[nodiscard]] inline AddressTakenCodeTargetFlowDisposition classify_address_taken_code_target_flow(
+    core::FlowKind kind, bool has_target, bool has_fallthrough, std::string_view mnemonic) noexcept {
+    const auto mnemonic_is = [mnemonic](std::string_view expected) {
+        return std::ranges::equal(mnemonic, expected, [](unsigned char left, unsigned char right) {
+            return std::toupper(left) == std::toupper(right);
+        });
+    };
+    if (kind == core::FlowKind::return_op || mnemonic_is("RET") || mnemonic_is("RETN"))
+        return AddressTakenCodeTargetFlowDisposition::terminal;
+    if ((kind == core::FlowKind::branch || kind == core::FlowKind::conditional_branch) && has_target &&
+        !has_fallthrough)
+        return AddressTakenCodeTargetFlowDisposition::terminal;
+    if (kind == core::FlowKind::indirect_branch && !has_fallthrough)
+        return AddressTakenCodeTargetFlowDisposition::terminal;
+    if (kind == core::FlowKind::none || kind == core::FlowKind::call ||
+        kind == core::FlowKind::conditional_call || kind == core::FlowKind::conditional_branch ||
+        kind == core::FlowKind::indirect_call)
+        return AddressTakenCodeTargetFlowDisposition::continue_fallthrough;
+    return AddressTakenCodeTargetFlowDisposition::unsupported;
+}
+
 /// Explicit per-file admission limits shared by runtime capture and the deterministic MASM renderer.
 struct CaptureLimits final {
     std::size_t functions{9'000U};
     std::size_t instructions{25'000U};
     std::size_t instruction_bytes{2U * 1024U * 1024U};
     std::size_t references{8'192U};
+    std::size_t address_taken_code_target_instructions{64U};
+    std::size_t address_taken_code_target_bytes{64U * 15U};
     std::size_t types{16'384U};
     std::size_t read_only_data_bytes{16U * 1024U * 1024U};
     std::size_t read_only_data_range_bytes{64U * 1024U};
@@ -415,9 +448,23 @@ public:
             };
             std::set<std::string, std::less<>> image_base_registers;
             for (const auto& load : function.instructions) {
+                // Listing may spell the anchor as a symbol (for example, __ImageBase) instead of a numeric VA;
+                // the instruction's resolved reference is equivalent evidence that LEA establishes the preferred
+                // image base. The broader address index may omit this synthetic linker anchor.
                 if (input.preferred_image_base != 0U && load.assembly.starts_with("LEA ")) {
+                    const bool referenced_image_base =
+                        std::ranges::any_of(load.references, [&](const ResolvedReference& reference) {
+                            return reference.kind != ReferenceKind::external &&
+                                   reference.target.space == load.address.space &&
+                                   reference.target.offset == input.preferred_image_base;
+                        }) || (references_by_address.contains(load.address) &&
+                               std::ranges::any_of(references_by_address.at(load.address), [&](const auto& reference) {
+                                   return reference.target && !reference.external &&
+                                          reference.target->space == load.address.space &&
+                                          reference.target->offset == input.preferred_image_base;
+                               }));
                     if (const auto anchor = memory_operand(load.assembly, input.preferred_image_base, 0U);
-                        anchor && !anchor->indexed) {
+                        (anchor && !anchor->indexed) || referenced_image_base) {
                         const auto first = load.assembly.find_first_not_of(" \t", 4U);
                         const auto last = load.assembly.find_first_of(" \t,", first);
                         if (first < last)
@@ -539,6 +586,129 @@ public:
             cursor += decoded.length;
         }
         return capture;
+    }
+
+    /// Captures a straight-line code target only when decoded Listing flow proves a terminal JMP or return.
+    /// This keeps address-taken executable targets linkable without manufacturing a behaviorless procedure.
+    [[nodiscard]] std::optional<AddressTakenCodeTargetCapture> capture_address_taken_code_target(
+        std::span<const core::contracts::ListingQueryRecord> records, core::Address first,
+        std::string entity_id, std::string link_name) const {
+        constexpr std::size_t maximum_instruction_bytes{15U};
+        if (records.empty() || records.size() > capture_limits.address_taken_code_target_instructions || entity_id.empty() ||
+            !valid_msvc_link_name(link_name))
+            return std::nullopt;
+
+        AddressTakenCodeTargetCapture capture;
+        capture.function.entity_id = std::move(entity_id);
+        capture.function.display_name = "address-taken code at " + address_text(first);
+        capture.function.msvc_link_name = std::move(link_name);
+        capture.function.public_definition = false;
+        capture.function.instructions.reserve(records.size());
+        capture.control_references.reserve(records.size());
+
+        auto cursor = first.offset;
+        std::size_t total_bytes{};
+        bool terminated{};
+        for (const auto& row : records) {
+            const auto& decoded = row.instruction;
+            if (decoded.key.address.space != first.space || decoded.key.address.offset != cursor ||
+                decoded.length == 0U || decoded.length > maximum_instruction_bytes ||
+                decoded.length != decoded.bytes.size() || decoded.assembly.empty() ||
+                decoded.length > capture_limits.address_taken_code_target_bytes - total_bytes)
+                return std::nullopt;
+
+            auto assembly = decoded.assembly;
+            if (!decoded.mnemonic.empty()) {
+                const auto first_token = std::string_view{assembly}.substr(0U, assembly.find_first_of(" \t"));
+                if (!std::ranges::equal(first_token, decoded.mnemonic,
+                                         [](unsigned char left, unsigned char right) {
+                                             return std::toupper(left) == std::toupper(right);
+                                         }))
+                    assembly = decoded.mnemonic + ' ' + assembly;
+            }
+            capture.function.instructions.push_back(
+                {decoded.key.address, decoded.bytes.values(), std::move(assembly), decoded.flow.target, {}});
+
+            if (decoded.flow.target) {
+                core::Reference reference;
+                reference.source = decoded.key.address;
+                reference.target = decoded.flow.target;
+                if (decoded.flow.kind == core::FlowKind::branch)
+                    reference.kind = core::ReferenceKind::unconditional_jump;
+                else if (decoded.flow.kind == core::FlowKind::conditional_branch)
+                    reference.kind = core::ReferenceKind::conditional_jump;
+                else if (decoded.flow.kind == core::FlowKind::conditional_call)
+                    reference.kind = core::ReferenceKind::conditional_call;
+                else if (decoded.flow.kind == core::FlowKind::call)
+                    reference.kind = core::ReferenceKind::unconditional_call;
+                else if (decoded.flow.kind != core::FlowKind::none &&
+                         decoded.flow.kind != core::FlowKind::indirect_branch &&
+                         decoded.flow.kind != core::FlowKind::indirect_call &&
+                         decoded.flow.kind != core::FlowKind::return_op)
+                    return std::nullopt;
+                if (reference.kind == core::ReferenceKind::conditional_jump ||
+                    reference.kind == core::ReferenceKind::unconditional_jump ||
+                    reference.kind == core::ReferenceKind::conditional_call ||
+                    reference.kind == core::ReferenceKind::unconditional_call)
+                    capture.control_references.push_back(std::move(reference));
+            }
+
+            total_bytes += decoded.length;
+            const auto flow_disposition = classify_address_taken_code_target_flow(
+                decoded.flow.kind, decoded.flow.target.has_value(), decoded.flow.has_fallthrough, decoded.mnemonic);
+            if (flow_disposition == AddressTakenCodeTargetFlowDisposition::terminal) {
+                terminated = true;
+                break;
+            }
+            if (flow_disposition == AddressTakenCodeTargetFlowDisposition::unsupported)
+                return std::nullopt;
+            if ((decoded.flow.kind == core::FlowKind::call ||
+                 decoded.flow.kind == core::FlowKind::conditional_call) && !decoded.flow.target)
+                return std::nullopt;
+            if (cursor > std::numeric_limits<std::uint64_t>::max() - decoded.length)
+                return std::nullopt;
+            cursor += decoded.length;
+        }
+        if (!terminated || capture.function.instructions.empty())
+            return std::nullopt;
+        return capture;
+    }
+
+    /// Returns unique direct call/jump targets that are outside one captured address-taken body.
+    /// Runtime resolves which targets already have owners and whether their executable bytes can be captured.
+    [[nodiscard]] std::vector<core::Address> address_taken_code_target_transfer_targets(
+        const AddressTakenCodeTargetCapture& capture) const {
+        return address_taken_code_target_reference_targets(capture, {});
+    }
+
+    /// Returns unique unresolved address targets referenced from one captured body.
+    /// The caller resolves existing function/global owners and keeps only executable regions before capturing them.
+    [[nodiscard]] std::vector<core::Address> address_taken_code_target_reference_targets(
+        const AddressTakenCodeTargetCapture& capture, std::span<const core::Reference> references) const {
+        std::set<core::Address> body_addresses;
+        for (const auto& instruction : capture.function.instructions)
+            body_addresses.emplace(instruction.address);
+
+        std::set<core::Address> targets;
+        const auto append_target = [&](const core::Reference& reference) {
+            if (!reference.target || reference.source_reference || reference.external ||
+                reference.location_kind == core::ReferenceLocationKind::stack ||
+                reference.location_kind == core::ReferenceLocationKind::register_location ||
+                reference.location_kind == core::ReferenceLocationKind::external ||
+                reference.location_kind == core::ReferenceLocationKind::parameter ||
+                reference.kind == core::ReferenceKind::scalar || reference.kind == core::ReferenceKind::stack ||
+                reference.kind == core::ReferenceKind::external ||
+                reference.kind == core::ReferenceKind::external_reference ||
+                reference.kind == core::ReferenceKind::parameter ||
+                reference.kind == core::ReferenceKind::indirection || body_addresses.contains(*reference.target))
+                return;
+            targets.emplace(*reference.target);
+        };
+        for (const auto& reference : capture.control_references)
+            append_target(reference);
+        for (const auto& reference : references)
+            append_target(reference);
+        return {targets.begin(), targets.end()};
     }
 
     /// Adapts the function companion's bounded inputs to the common reference-field planner.
@@ -710,6 +880,36 @@ public:
             for (auto& function : input.functions)
                 std::ranges::sort(function.instructions, {}, &Instruction::address);
         return result;
+    }
+
+    /// Confirms a branch edge is local only when its destination instruction is in every owning function body.
+    /// A decoded direct target alone is insufficient: address-taken code captures can end in an external JMP.
+    /// @param input Bounded functions and decoded instructions captured for one MASM source file.
+    /// @param instruction_locations Capture-built address index for the same input.
+    /// @param source Address of the source instruction.
+    /// @param target Direct branch destination being classified.
+    /// @return True only when every captured source instance branches to an instruction in its own function.
+    [[nodiscard]] static bool is_local_branch_target(
+        const Input& input, const InstructionLocationIndex& instruction_locations,
+        core::Address source, core::Address target) {
+        const auto sources = instruction_locations.find(source);
+        const auto destinations = instruction_locations.find(target);
+        if (sources == instruction_locations.end() || sources->second.empty() ||
+            destinations == instruction_locations.end())
+            return false;
+
+        return std::ranges::all_of(sources->second, [&](const auto& source_location) {
+            const auto [function_index, instruction_index] = source_location;
+            if (function_index >= input.functions.size() ||
+                instruction_index >= input.functions[function_index].instructions.size())
+                return false;
+            const auto& instruction = input.functions[function_index].instructions[instruction_index];
+            if (instruction.address != source || instruction.branch_target != target)
+                return false;
+            return std::ranges::any_of(destinations->second, [function_index](const auto& target_location) {
+                return target_location.first == function_index;
+            });
+        });
     }
 
     /// Renders one bounded MASM implementation file without performing queries or file I/O.
@@ -906,6 +1106,12 @@ public:
                         valid_symbol(reference.link_name) ||
                         std::ranges::contains(relocated_reference_targets, reference.target.offset))
                         continue;
+                    // Analysis may associate a runtime-computed register-indirect access with a data-flow
+                    // destination. It is not a relocation unless the decoded operand actually encodes that
+                    // address; reporting it here would turn a non-static access into a false assembly error.
+                    if (rendered && !instruction_encodes_reference_target(
+                                        *rendered, reference.target.offset, input.preferred_image_base))
+                        continue;
                     // A numeric address is not a linkable replacement for a missing owner; retain an error marker.
                     code << (input.non_strict_errors ? ";.ERR <Unresolved MASM reference at 0x" :
                                                        ".ERR <Unresolved MASM reference at 0x")
@@ -926,6 +1132,10 @@ public:
                 }
                 for (const auto& reference : rendered_instruction.references) {
                     if (reference.kind == ReferenceKind::local_data)
+                        continue;
+                    if (!valid_symbol(reference.link_name) && rendered &&
+                        !instruction_encodes_reference_target(*rendered, reference.target.offset,
+                                                               input.preferred_image_base))
                         continue;
                     // ml64 records even an unused EXTERN in COFF. Analysis-only edges (e.g. a switch table
                     // described by an indexed image-relative displacement) do not create linker dependencies.
@@ -1303,6 +1513,16 @@ private:
             }
         }
         return replaced;
+    }
+
+    /// Checks whether one decoded instruction explicitly encodes a projected reference target.
+    /// Register-derived addresses and other runtime-computed memory accesses are not relocation candidates.
+    [[nodiscard]] static bool instruction_encodes_reference_target(std::string_view assembly, std::uint64_t target,
+                                                                    std::uint64_t image_base) {
+        if (memory_operand(assembly, target, image_base))
+            return true;
+        std::string probe{assembly};
+        return replace_address_literal(probe, target, "__recode_reference_probe");
     }
 
     /// Finds a direct absolute LEA target when it names an instruction in the current procedure.

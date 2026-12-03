@@ -484,8 +484,10 @@ if(RECODE_MATERIALIZED_HAS_CXX_SOURCES)
     target_compile_features(ReCodeMaterializedSources PRIVATE cxx_std_23)
     target_compile_definitions(ReCodeMaterializedSources PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(ReCodeMaterializedSources PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/bigobj>)
-    target_include_directories(ReCodeMaterializedSources PRIVATE "${RECODE_MATERIALIZED_ROOT}")
 endif()
+# Generated MASM uses source-root-relative INCLUDE directives (for example, asm\rdata_part_2.inc).
+# Keep the materialized root on the target include path even when the manifest selects no C++ sources.
+target_include_directories(ReCodeMaterializedSources PRIVATE "${RECODE_MATERIALIZED_ROOT}")
 target_link_libraries(ReCodeMaterializedSources PRIVATE user32 ntdll)
 # Recovered functions can include implementations of CRT entry points from the original binary. A static CRT
 # would pull its own objects with the same strong symbols into this validation executable; use the DLL runtime for

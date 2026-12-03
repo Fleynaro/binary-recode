@@ -39,6 +39,39 @@ TEST(MasmDataSectionMaterialization, MatchesAbsoluteReferenceOnlyWhenAllPointerB
         data_sections::match_reference_field_encoding(std::span{pointer_bytes}.first(7U), target, image_base, 8U));
 }
 
+TEST(MasmDataSectionMaterialization, EmitsSupportingCodeBesideRelocationsThatUseIt) {
+    constexpr std::string_view code_link{"?__recode_data_target@@YAXXZ"};
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.start = core::Address{core::AddressSpaceId{"ram"}, 0x140001000U};
+    input.section_size = sizeof(std::uint64_t);
+    input.original_bytes.resize(sizeof(std::uint64_t));
+    input.symbols.push_back({0U, "?callback_table@@3PEAXEA", data_sections::SymbolKind::global,
+                             "callback_table", {}, sizeof(std::uint64_t)});
+    input.local_code_target_link_names.emplace_back(code_link);
+    input.relocations.push_back({0U, 8U, data_sections::RelocationEncoding::pointer, std::string{code_link},
+                                 data_sections::SymbolKind::function, "address-taken code target", 0, {}});
+    input.supporting_code_extern_declarations.emplace_back("EXTERN recode_rdata_start:BYTE");
+    input.supporting_code_extern_declarations.emplace_back("EXTERN ?target_function@@YAXXZ:PROC");
+    input.supporting_code_definitions =
+        ".code\nALIGN 16\nPUBLIC ?__recode_data_target@@YAXXZ\n"
+        "?__recode_data_target@@YAXXZ PROC\nL_ram_140001100:\nJMP ?target_function@@YAXXZ\n"
+        "?__recode_data_target@@YAXXZ ENDP\n";
+
+    const auto rendered = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(rendered.has_value());
+    EXPECT_EQ(rendered->content.find("EXTERN ?__recode_data_target@@YAXXZ"), std::string::npos);
+    EXPECT_EQ(rendered->content.find("EXTERN recode_rdata_start:BYTE"), std::string::npos);
+    const auto code_position = rendered->content.find(input.supporting_code_definitions);
+    const auto end_position = rendered->content.rfind("\nEND\n");
+    ASSERT_NE(code_position, std::string::npos);
+    ASSERT_NE(end_position, std::string::npos);
+    EXPECT_LT(code_position, end_position);
+    EXPECT_NE(rendered->content.find("EXTERN ?target_function@@YAXXZ:PROC"), std::string::npos);
+    EXPECT_NE(rendered->content.find("DQ OFFSET ?__recode_data_target@@YAXXZ"), std::string::npos);
+}
+
 TEST(MasmDataSectionMaterialization, AllowsAnchorsForInitializedVirtualDataTails) {
     const core::AddressSpaceId ram{"ram"};
     core::MemoryRegion region;
@@ -382,6 +415,24 @@ TEST(MasmDataSectionMaterialization, RendersCStringAndUnicodeDataObjectsAsEscape
     EXPECT_NE(output->content.find("PUBLIC recode_rdata_start\n"), std::string::npos);
     EXPECT_EQ(output->content.find("C string LABEL BYTE"), std::string::npos);
     EXPECT_EQ(output->content.find("Unicode string LABEL BYTE"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, KeepsEscapedStringCommentWithinMasmLineLimit) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140050000U};
+    input.original_bytes.resize(data_sections::maximum_data_object_string_comment_bytes, 0x41U);
+    input.data_objects.push_back({0U, input.original_bytes.size(), {}, {}, true, false,
+                                  std::string(input.original_bytes.size(), 'A')});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output) << output.error().message;
+    const auto comment_start = output->content.find("; C string: ");
+    ASSERT_NE(comment_start, std::string::npos);
+    const auto comment_end = output->content.find('\n', comment_start);
+    ASSERT_NE(comment_end, std::string::npos);
+    EXPECT_LT(comment_end - comment_start, 512U);
 }
 
 TEST(MasmDataSectionMaterialization, SeparatesTypedGlobalExtentFromFollowingSectionBytes) {
@@ -1133,13 +1184,14 @@ TEST(MasmDataSectionChunking, RendersIndependentChainPartsWithExactByteCoverage)
         ASSERT_TRUE(rendered) << rendered.error().message;
         EXPECT_EQ(rendered->relative_path, data_sections::section_part_relative_path(".rdata", range.part_index));
         EXPECT_EQ(rendered->raw_byte_count, range.end_offset - range.begin_offset);
-        if (range.part_index == plan->size()) {
+        if (range.part_index == 1U) {
             EXPECT_NE(part_text.find("\nEND\n"), std::string::npos);
-            EXPECT_EQ(part_text.find("\nINCLUDE asm\\rdata_part_"), std::string::npos);
+            for (std::uint32_t continuation_part{2U}; continuation_part <= plan->size(); ++continuation_part)
+                EXPECT_NE(part_text.find("\nINCLUDE asm\\rdata_part_" + std::to_string(continuation_part) +
+                                         ".inc\n"), std::string::npos);
         } else {
             EXPECT_EQ(part_text.find("\nEND\n"), std::string::npos);
-            EXPECT_NE(part_text.find("\nINCLUDE asm\\rdata_part_" + std::to_string(range.part_index + 1U) +
-                                    ".inc\n"), std::string::npos);
+            EXPECT_EQ(part_text.find("\nINCLUDE asm\\"), std::string::npos);
         }
         if (range.part_index == 1U) {
             EXPECT_NE(part_text.find("CHECK_OFFSET MACRO base_label, expected_offset\n"
@@ -1170,9 +1222,59 @@ TEST(MasmDataSectionChunking, RendersIndependentChainPartsWithExactByteCoverage)
     EXPECT_EQ(std::ranges::count_if(part_texts, [](const auto& part) {
                   return part.find("CHECK_OFFSET MACRO base_label, expected_offset") != std::string::npos;
               }), 1);
+    EXPECT_NE(part_texts[0].find("\nEND\n"), std::string::npos);
     EXPECT_EQ(std::ranges::count_if(part_texts, [](const auto& part) {
                   return part.find("\nEND\n") != std::string::npos;
               }), 1);
+}
+
+TEST(MasmDataSectionChunking, UsesArtifactNameForContinuationFilesWhenRegionHasMultipleArtifacts) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.artifact_name = "data_rva_140288200";
+    input.section_file_backed = false;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140288200U};
+    input.original_bytes.resize(5'000U, 0xA5U);
+
+    const std::array<data_sections::SectionChunkBoundary, 0> no_boundaries{};
+    const auto plan = data_sections::plan_section_chunks(input.original_bytes.size(), no_boundaries);
+    ASSERT_TRUE(plan);
+    ASSERT_EQ(plan->size(), 2U);
+
+    std::vector<std::string> part_texts;
+    for (const auto& range : *plan) {
+        std::string part_text;
+        const data_sections::ByteReader read_bytes = [&](std::uint64_t offset,
+                                                         std::span<std::uint8_t> destination) -> core::Result<void> {
+            if (offset > input.original_bytes.size() || destination.size() > input.original_bytes.size() - offset)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "part read escaped its section"));
+            std::ranges::copy(std::span<const std::uint8_t>{input.original_bytes}.subspan(
+                                  static_cast<std::size_t>(offset), destination.size()),
+                              destination.begin());
+            return {};
+        };
+        const data_sections::TextSink write_text = [&](std::string_view fragment) {
+            part_text.append(fragment);
+            return true;
+        };
+        const auto rendered = data_sections::MaterializationService{}.materialize_to(
+            input, read_bytes, write_text, range, static_cast<std::uint32_t>(plan->size()));
+        ASSERT_TRUE(rendered) << rendered.error().message;
+        EXPECT_EQ(rendered->relative_path,
+                  data_sections::section_part_relative_path(input.artifact_name, range.part_index));
+        if (range.part_index == 1U) {
+            EXPECT_NE(part_text.find("recode_data_virtual_start"), std::string::npos);
+            EXPECT_NE(part_text.find("INCLUDE asm\\data_rva_140288200_part_2.inc"), std::string::npos);
+            EXPECT_NE(part_text.find("\nEND\n"), std::string::npos);
+        } else {
+            EXPECT_EQ(part_text.find("\nINCLUDE asm\\"), std::string::npos);
+            EXPECT_EQ(part_text.find("\nEND\n"), std::string::npos);
+        }
+        part_texts.push_back(std::move(part_text));
+    }
+
+    EXPECT_EQ(part_texts[0].find("INCLUDE asm\\data_part_2.inc"), std::string::npos);
 }
 
 } // namespace recode::services::source_materialization::tests

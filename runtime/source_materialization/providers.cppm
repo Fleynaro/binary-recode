@@ -1473,7 +1473,7 @@ public:
                     range.direction = core::contracts::ListingQueryDirection::forward;
                     range.include_instructions_overlapping_start = false;
                     const auto page = query_->listing_range_page(
-                        range, stop, core::contracts::QueryAccessPattern::bounded_transient);
+                        range, stop, core::contracts::QueryAccessPattern::sequential_scan);
                     if (!page)
                         return fail(page.error(), "listing_page_query_failed");
                     ++stats.page_count;

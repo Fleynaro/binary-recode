@@ -39,6 +39,13 @@ The paths below are relative to `GHIDRA_SOURCE_DIR`.
 
 ## Transferred Behavior and ReCode Mapping
 
+### AddressMapDB address spaces
+
+- **Complete for the current AddressMapDB type tags.** Absolute and relocatable memory addresses continue to resolve through saved ADDRESS MAP bases; relocatable default RAM addresses add the saved image offset. Register, stack, external, variable, and hash keys now decode to typed named spaces instead of being collapsed into the opaque `ghidra-key` space. Stack values preserve Ghidra's signed 32-bit offset, and legacy namespace IDs remain distinct in the decoded space name. Unknown/legacy tags remain opaque.
+- **Reference semantics.** References whose target key identifies stack or register space retain `ReferenceLocationKind::stack` or `register_location`, including the signed stack offset. External, variable, hash, and opaque targets remain non-image external locations, so source materializers do not mistake them for program globals.
+- **Compatibility boundary.** ReCode's address model has no separate Ghidra namespace-ID field; nonzero legacy IDs are preserved by a stable suffix on the named address space. This keeps such locations distinct while preserving their address-space class. The ordinary global namespace uses Ghidra's unadorned space name.
+- **Validation.** [`tests/gzf_migrator_tests.cppm`](tests/gzf_migrator_tests.cppm) checks signed stack offsets, register/external namespace IDs, variable/hash offsets, and opaque-tag fallback. The migration fixture also verifies any stack/register reference is emitted with its typed location metadata.
+
 ### Imported functions and IAT pointer globals
 
 - **Complete when Ghidra saved an IAT association.** External DATA references (`RefType.DATA`, value 100) from the IAT to an imported external symbol associate that external identity with the RAM IAT address. When a direct reference is absent, the extractor uses the matching archived `__imp_<name>` Symbol row. The imported FunctionSnapshot uses the resolved IAT address, and a missing `__imp_*` label is materialized as a searchable `GLOBAL_VAR` symbol there. If neither record exists, extraction fails instead of retaining a synthetic `ghidra-external` address. Existing source `__imp_*` symbols are preserved without a duplicate.

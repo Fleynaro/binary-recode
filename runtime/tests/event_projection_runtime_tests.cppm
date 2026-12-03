@@ -18,6 +18,7 @@ import recode.runtime.projections.coordinator;
 import recode.runtime.projections.software_model;
 import recode.runtime.projections.software_model.query;
 import recode.runtime.storage.sqlite_connection;
+import recode.runtime.storage.cache_budget;
 import recode.runtime.storage.sqlite_entity_query;
 import recode.runtime.storage.sqlite_listing_query;
 import recode.runtime.storage.reference_projection;
@@ -28,6 +29,7 @@ import recode.runtime.storage.listing.instruction_chunk;
 import recode.runtime.storage.listing.instruction_chunk_publisher;
 import recode.runtime.storage.objects.store;
 import recode.runtime.storage.retained_blob_store;
+import recode.runtime.source_materialization.providers;
 import recode.observability.telemetry;
 import recode.runtime.workers.pool;
 import recode.runtime.workers.task;
@@ -39,6 +41,7 @@ namespace {
 namespace telemetry = recode::observability::telemetry;
 namespace format_versions = recode::runtime::storage::format_versions;
 namespace storage = recode::runtime::storage;
+namespace source_materialization = recode::runtime::source_materialization;
 
 /// Verifies cache watermarks advance only with their own entity family, including type tombstones.
 TEST(RuntimeInfrastructureTest, SqliteProjectFamilyRevisionsIgnoreUnrelatedChanges) {
@@ -1684,6 +1687,91 @@ TEST(RuntimeInfrastructureTest, CommittedFunctionFactsPersistAndReplayWithoutTra
         std::get_if<std::vector<core::FunctionSnapshot>>(&replayed_function_page->rows);
     ASSERT_NE(replayed_function_rows, nullptr);
     assert_facts(*replayed_function_rows);
+}
+
+/// Verifies MASM's complete function-body Listing pass waits for transient shared-cache leases to be released.
+TEST(RuntimeSourceMaterializationProvider, CapturesFunctionListingAsSequentialScanUnderCachePressure) {
+    const auto directory = temporary_project_path("masm-listing-cache-pressure");
+    const core::ProjectId project{"masm-listing-cache-pressure-project"};
+    const core::CorrelationId correlation{"masm-listing-cache-pressure-correlation"};
+    constexpr std::uint64_t instruction_address{0x140001000ULL};
+    constexpr std::uint64_t scope_size{recode::runtime::storage::listing::instruction_chunk_scope_size};
+    const auto scope_start = instruction_address - instruction_address % scope_size;
+    const auto scope_end = scope_start + scope_size - 1U;
+
+    auto object_store = storage::objects::ObjectStore::open(directory / "objects");
+    ASSERT_TRUE(object_store) << (object_store ? "" : object_store.error().message);
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log) << (log ? "" : log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        directory / "projection.sqlite", storage::SqliteConnectionOptions{}, *object_store);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store, *object_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+
+    const core::Address function_entry{core::AddressSpaceId{"ram"}, instruction_address};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"masm-listing-cache-pressure-function"}, function_entry};
+    function.name = "masm_listing_cache_pressure_function";
+    function.body.add(core::AddressRange{function_entry, function_entry});
+    const auto function_event = core::events::function_state_changed(project, function, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&function_event, 1U}));
+
+    core::Instruction instruction;
+    instruction.key = core::InstructionKey{core::EntityId{"masm-listing-cache-pressure-instruction"}, function_entry};
+    instruction.length = 1U;
+    instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xc3U}};
+    instruction.mnemonic = "ret";
+    instruction.assembly = "ret";
+    instruction.provenance = "test";
+    const recode::runtime::storage::listing::InstructionChunkHeader header{
+        core::AddressSpaceId{"ram"}, "test-image", scope_start, scope_end, "test", "test-image",
+        std::string(64U, 'a'), "masm-cache-pressure-v1-" + std::string(64U, 'b')};
+    auto listing_event = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project, header, std::span{&instruction, 1U},
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(listing_event) << (listing_event ? "" : listing_event.error().message);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&*listing_event, 1U}));
+
+    auto budget = storage::shared_runtime_cache_budget();
+    const auto current = budget->snapshot();
+    const auto limits = budget->limits();
+    const auto listing_category = static_cast<std::size_t>(storage::CacheCategory::listing_chunks);
+    const auto total_available = limits.total_resident_bytes - current.total.resident_bytes;
+    const auto category_available = limits.category_limits[listing_category].resident_bytes -
+                                    current.by_category[listing_category].resident_bytes;
+    constexpr std::uint64_t bounded_query_headroom{1024ULL * 1024ULL};
+    const auto pressure_bytes = std::min(total_available, category_available);
+    ASSERT_GT(pressure_bytes, bounded_query_headroom + 64U * 1024U)
+        << "The isolated fixture needs enough shared cache capacity to hold one bounded contention lease";
+    auto contention = budget->try_reserve(
+        storage::CacheCategory::listing_chunks,
+        {pressure_bytes - bounded_query_headroom, 0U, 0U}, storage::CacheAccessPattern::bounded_transient);
+    ASSERT_TRUE(contention.has_value());
+    std::jthread release_contention{[lease = std::move(*contention)]() mutable {
+        std::this_thread::sleep_for(std::chrono::milliseconds{500});
+        lease.reset();
+    }};
+
+    source_materialization::ProjectSourceMaterializationQueryProvider provider{projection};
+    std::size_t consumed_instructions{};
+    const auto captured = provider.capture_function_listing(
+        std::span{&function, 1U}, 16U, 256U,
+        [&](std::size_t function_index, const core::FunctionSnapshot& selected,
+            const core::contracts::ListingQueryRecord& record) -> core::Result<void> {
+            EXPECT_EQ(function_index, 0U);
+            EXPECT_EQ(selected.key, function.key);
+            EXPECT_EQ(record.instruction.key.address, function_entry);
+            ++consumed_instructions;
+            return {};
+        });
+
+    ASSERT_TRUE(captured) << (captured ? "" : captured.error().message);
+    EXPECT_EQ(captured->instruction_count, 1U);
+    EXPECT_EQ(captured->page_count, 1U);
+    EXPECT_EQ(consumed_instructions, 1U);
+    release_contention.join();
 }
 
 /// Verifies a dense compatibility snapshot decodes one large chunk scope once instead of rereading it per page.

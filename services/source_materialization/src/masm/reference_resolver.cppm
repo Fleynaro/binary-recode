@@ -4,6 +4,7 @@ export module recode.source_materialization.masm.reference_resolver;
 import std;
 import recode.core.address;
 import recode.core.diagnostics;
+import recode.core.function;
 import recode.core.memory_region;
 import recode.core.reference;
 import recode.source_materialization.masm.data_sections;
@@ -265,6 +266,22 @@ struct DataSectionFunctionTarget final {
     /// Stable project function identity used for the source impact edge.
     std::string entity_id;
 };
+
+/// Returns the function-entry-relative addend for an address exactly one byte past any owned body range.
+/// The function's inclusive final instruction/data byte remains part of its body; only the immediate successor is
+/// recognized as a boundary address. Other nearby executable addresses are not attributed to the function.
+[[nodiscard]] inline std::optional<std::uint64_t> function_body_end_boundary_addend(
+    const core::FunctionSnapshot& function, const core::Address& target) noexcept {
+    if (target.space != function.key.entry.space || target.offset <= function.key.entry.offset)
+        return std::nullopt;
+    const auto previous_offset = target.offset - 1U;
+    const bool follows_body_range = std::ranges::any_of(function.body.ranges(), [&](const core::AddressRange& range) {
+        return range.end.space == target.space && range.end.offset == previous_offset;
+    });
+    if (!follows_body_range)
+        return std::nullopt;
+    return target.offset - function.key.entry.offset;
+}
 
 /// Indexed symbol facts used to construct an import slot for a data-section reference.
 struct DataSectionExternalTarget final {

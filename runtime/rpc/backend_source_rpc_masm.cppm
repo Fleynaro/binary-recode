@@ -15,6 +15,106 @@ namespace telemetry = recode::observability::telemetry;
 
 } // namespace
 
+core::Result<detail::AddressTakenCodeTargetListingCapture> detail::capture_address_taken_code_target_listing(
+    source_materialization::ProjectSourceMaterializationQueryProvider& provider, const core::Address& address,
+    const core::MemoryRegion& region, std::stop_token stop) {
+    if (!region.initialized || !region.permissions.executable || address.space != region.range.start.space ||
+        address.offset < region.range.start.offset || address.offset > region.range.end.offset)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument,
+            "An address-taken MASM code target must lie in initialized executable memory."));
+
+    const auto remaining = region.range.end.offset - address.offset;
+    const auto capture_bytes = std::min<std::uint64_t>(
+        masm::capture_limits.address_taken_code_target_bytes - 1U, remaining) + 1U;
+    core::contracts::ListingQueryRange range;
+    range.address_space = address.space;
+    range.start_offset = address.offset;
+    range.end_offset_inclusive = address.offset + capture_bytes - 1U;
+    range.limit = masm::capture_limits.address_taken_code_target_instructions;
+    range.direction = core::contracts::ListingQueryDirection::forward;
+    range.include_instructions_overlapping_start = false;
+    const auto listing = provider.listing_range_page(
+        range, stop, core::contracts::QueryAccessPattern::sequential_scan);
+    if (!listing)
+        return std::unexpected(listing.error());
+
+    detail::AddressTakenCodeTargetListingCapture capture;
+    capture.records = std::move(listing->records);
+    if (!capture.records.empty() && capture.records.front().instruction.key.address == address)
+        return capture;
+
+    capture.missing_listing_start = true;
+    const auto code = provider.read_project_memory(address, static_cast<std::size_t>(capture_bytes));
+    if (!code || code->size() != capture_bytes) {
+        capture.rejected_decode = true;
+        capture.records.clear();
+        return capture;
+    }
+
+    const core::ProcessorContext processor_context{{
+        {"addrsize", 2U}, {"opsize", 1U}, {"rexprefix", 0U}, {"longMode", 1U}}};
+    const auto bytes = std::span<const std::uint8_t>{code->values()};
+    std::vector<core::contracts::ListingQueryRecord> decoded_records;
+    decoded_records.reserve(masm::capture_limits.address_taken_code_target_instructions);
+    for (std::size_t offset{};
+         offset < bytes.size() && decoded_records.size() < masm::capture_limits.address_taken_code_target_instructions;) {
+        const core::Address instruction_address{address.space, address.offset + offset};
+        const auto probe = bytes.subspan(offset, std::min<std::size_t>(15U, bytes.size() - offset));
+        const auto decoded = provider.decode_instruction(
+            core::contracts::DecodeRequest{instruction_address, core::Bytes{probe}, processor_context});
+        if (!decoded || decoded->length == 0U || decoded->length > probe.size() ||
+            decoded->length != decoded->bytes.size() || decoded->assembly.empty())
+            break;
+
+        auto instruction = core::materialize_decoded_instruction(*decoded, instruction_address);
+        for (std::size_t operand_index{}; operand_index < decoded->operands.size(); ++operand_index) {
+            const auto& operand = decoded->operands[operand_index];
+            if (operand.kind != core::OperandKind::address || !operand.value ||
+                (instruction.flow.target &&
+                 instruction.flow.target == core::Address{address.space, *operand.value}) ||
+                operand_index > std::numeric_limits<std::uint32_t>::max())
+                continue;
+            core::Reference reference;
+            reference.source = instruction_address;
+            reference.target = core::Address{address.space, *operand.value};
+            reference.operand_index = static_cast<std::uint32_t>(operand_index);
+            reference.kind = core::ReferenceKind::data;
+            reference.location_name = operand.text;
+            reference.provenance = "masm address-taken code SLEIGH decode";
+            capture.decoded_operand_references.push_back(std::move(reference));
+        }
+        core::contracts::ListingQueryRecord record;
+        record.instruction = std::move(instruction);
+        decoded_records.push_back(std::move(record));
+        offset += decoded->length;
+
+        const auto flow_disposition = masm::classify_address_taken_code_target_flow(
+            decoded->flow.kind, decoded->flow.target.has_value(), decoded->flow.has_fallthrough, decoded->mnemonic);
+        if (flow_disposition != masm::AddressTakenCodeTargetFlowDisposition::continue_fallthrough)
+            break;
+    }
+
+    const auto& first_unowned_listing = capture.records.empty()
+        ? std::optional<core::Address>{}
+        : std::optional<core::Address>{capture.records.front().instruction.key.address};
+    const auto last_decoded = decoded_records.empty() ? decoded_records.end() : std::prev(decoded_records.end());
+    const bool overlaps_listing = !decoded_records.empty() && first_unowned_listing &&
+        last_decoded->instruction.key.address.offset <=
+            std::numeric_limits<std::uint64_t>::max() - last_decoded->instruction.length &&
+        last_decoded->instruction.key.address.offset + last_decoded->instruction.length >
+            first_unowned_listing->offset;
+    if (decoded_records.empty() || overlaps_listing) {
+        capture.rejected_decode = true;
+        capture.decoded_operand_references.clear();
+        capture.records.clear();
+        return capture;
+    }
+    capture.records = std::move(decoded_records);
+    capture.decoded = true;
+    return capture;
+}
+
 void BackendSourceRpcService::publish_masm_companion(const core::SourceMaterializedFile& source_file,
                                                       bool schedule_missing_dependencies) const {
     if (source_file.file_kind != core::GeneratedSourceFileKind::implementation ||
@@ -245,6 +345,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     auto region_addresses = reference_target_addresses;
     region_addresses.insert(region_addresses.end(), switch_starts.begin(), switch_starts.end());
     auto target_memory_regions = capture_regions(region_addresses);
+    std::map<core::Address, std::string> address_taken_code_entity_ids;
     std::size_t supplemental_switch_instruction_count{};
     std::size_t switch_table_read_count{};
     std::size_t switch_table_resolved_count{};
@@ -415,6 +516,218 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                  static_cast<std::int64_t>(supplemental_switch_instruction_count));
     switch_table_span->result("switch_tables_resolved");
     switch_table_span.reset();
+
+    std::set<core::Address> address_taken_code_candidates;
+    for (const auto& [source_address, references] : references_by_address) {
+        const auto locations = instruction_locations.find(source_address);
+        if (locations == instruction_locations.end())
+            continue;
+        for (const auto& reference : references) {
+            if (!reference.target || reference.external || masm::is_function_reference(reference.kind))
+                continue;
+            const auto target_region = target_memory_regions.find(*reference.target);
+            if (target_region == target_memory_regions.end() || !target_region->second.initialized ||
+                !target_region->second.permissions.executable)
+                continue;
+            for (const auto& [function_index, instruction_index] : locations->second) {
+                if (function_index >= input.functions.size() ||
+                    instruction_index >= input.functions[function_index].instructions.size())
+                    continue;
+                const auto& instruction = input.functions[function_index].instructions[instruction_index];
+                const auto first_token = std::string_view{instruction.assembly}.substr(
+                    0U, instruction.assembly.find_first_of(" \t"));
+                if (!std::ranges::equal(first_token, std::string_view{"LEA"},
+                                        [](unsigned char left, unsigned char right) {
+                                            return std::toupper(left) == std::toupper(right);
+                                        }))
+                    continue;
+                const auto literal_target = masm::references::resolve_static_memory_operand_target(
+                    instruction.assembly, reference.target->space, target_region->second,
+                    input.preferred_image_base);
+                if (literal_target == reference.target)
+                    address_taken_code_candidates.emplace(*reference.target);
+            }
+        }
+    }
+    telemetry::Span address_taken_code_span{"source.file.masm.address_taken_code_targets",
+                                             telemetry::current_operation_id(),
+                                             telemetry::SpanKind::internal, "source"};
+    address_taken_code_span.attribute("recode.source.masm.path", source_file.relative_path);
+    address_taken_code_span.attribute("recode.source.masm.candidate_count",
+                                      static_cast<std::int64_t>(address_taken_code_candidates.size()));
+    std::vector<core::Address> address_taken_code_addresses(address_taken_code_candidates.begin(),
+                                                            address_taken_code_candidates.end());
+    std::string address_taken_code_candidate_sample;
+    constexpr std::size_t address_taken_code_telemetry_sample_limit{16U};
+    for (std::size_t index{}; index < std::min(address_taken_code_addresses.size(),
+                                               address_taken_code_telemetry_sample_limit); ++index) {
+        if (!address_taken_code_candidate_sample.empty())
+            address_taken_code_candidate_sample.push_back(',');
+        address_taken_code_candidate_sample += address_taken_code_addresses[index].space.name() + ":" +
+            std::format("{:x}", address_taken_code_addresses[index].offset);
+    }
+    address_taken_code_span.attribute("recode.source.masm.candidate_address_sample",
+                                      std::move(address_taken_code_candidate_sample));
+    std::set<core::Address> function_owned_code_targets;
+    constexpr std::size_t code_target_owner_batch_size{256U};
+    for (std::size_t offset{}; offset < address_taken_code_addresses.size(); offset += code_target_owner_batch_size) {
+        const auto count = std::min(code_target_owner_batch_size, address_taken_code_addresses.size() - offset);
+        const auto owners = project_provider.function_candidates_containing_batch(
+            std::span<const core::Address>{address_taken_code_addresses}.subspan(offset, count));
+        if (!owners)
+            throw RpcError{-32001, "Unable to resolve address-taken MASM code owners: " + owners.error().message};
+        for (const auto& owner : *owners)
+            if (owner.address_index < count && owner.function.body.contains(
+                    address_taken_code_addresses[offset + owner.address_index]))
+                function_owned_code_targets.emplace(address_taken_code_addresses[offset + owner.address_index]);
+    }
+
+    std::size_t captured_address_taken_code_target_count{};
+    std::size_t captured_address_taken_code_instruction_count{};
+    std::size_t captured_address_taken_code_reference_count{};
+    std::size_t missing_address_taken_code_listing_start_count{};
+    std::size_t decoded_address_taken_code_target_count{};
+    std::size_t rejected_address_taken_code_decode_count{};
+    std::size_t function_owned_address_taken_code_target_count{};
+    std::string rejected_address_taken_code_target_sample;
+    for (const auto& address : address_taken_code_addresses) {
+        if (function_owned_code_targets.contains(address)) {
+            ++function_owned_address_taken_code_target_count;
+            continue;
+        }
+        const auto region = target_memory_regions.find(address);
+        if (region == target_memory_regions.end() || !region->second.initialized ||
+            !region->second.permissions.executable || address.offset > region->second.range.end.offset)
+            continue;
+        auto listing = detail::capture_address_taken_code_target_listing(
+            project_provider, address, region->second);
+        if (!listing)
+            throw RpcError{-32001, "Unable to inspect an address-taken MASM code target: " + listing.error().message};
+        if (listing->missing_listing_start)
+            ++missing_address_taken_code_listing_start_count;
+        if (listing->decoded)
+            ++decoded_address_taken_code_target_count;
+        if (listing->rejected_decode)
+            ++rejected_address_taken_code_decode_count;
+
+        const auto entity_id = "masm.address_taken_code." + address.space.name() + ":" +
+                               std::format("{:x}", address.offset);
+        const auto link_name = masm::local_function_link_name(address, "address-taken-code");
+        auto captured = materialization_service.capture_address_taken_code_target(
+            listing->records, address, entity_id, link_name);
+        if (!captured) {
+            if (rejected_address_taken_code_target_sample.empty() ||
+                std::ranges::count(rejected_address_taken_code_target_sample, ',') + 1U < 4U) {
+                if (!rejected_address_taken_code_target_sample.empty())
+                    rejected_address_taken_code_target_sample.push_back(',');
+                rejected_address_taken_code_target_sample += address.space.name() + ":" +
+                    std::format("{:x}", address.offset) + ":rows=" + std::to_string(listing->records.size()) +
+                    ":missing=" + (listing->missing_listing_start ? "1" : "0") +
+                    ":decoded=" + (listing->decoded ? "1" : "0");
+                std::size_t flow_sample_count{};
+                for (const auto& row : listing->records) {
+                    if (flow_sample_count++ >= 6U)
+                        break;
+                    const auto& instruction = row.instruction;
+                    rejected_address_taken_code_target_sample += std::format(
+                        ":{:x}/{}/{}/{}/{}", instruction.key.address.offset, instruction.mnemonic,
+                        std::to_underlying(instruction.flow.kind), instruction.flow.has_fallthrough ? 1U : 0U,
+                        instruction.flow.target ? std::format("{:x}", instruction.flow.target->offset) : "-");
+                }
+            }
+            telemetry::log(telemetry::Severity::warning, "source",
+                           "MASM could not prove a bounded terminal body for an address-taken executable target",
+                           std::array{telemetry::Field{"recode.source.file.relative_path", source_file.relative_path},
+                                      telemetry::Field{"recode.source.masm.code_target_address",
+                                                       static_cast<std::int64_t>(address.offset)}});
+            continue;
+        }
+        if (input.functions.size() >= masm::capture_limits.functions ||
+            captured->function.instructions.size() > masm::capture_limits.instructions - instruction_count)
+            throw RpcError{-32001, "Address-taken MASM code targets exceed the bounded per-file function/instruction budget."};
+        const auto new_instruction_bytes = std::ranges::fold_left(
+            captured->function.instructions, std::size_t{}, [](std::size_t total, const masm::Instruction& instruction) {
+                return total + instruction.bytes.size();
+            });
+        if (new_instruction_bytes > masm::capture_limits.instruction_bytes - instruction_bytes)
+            throw RpcError{-32001, "Address-taken MASM code targets exceed the bounded per-file byte budget."};
+        const auto function_index = input.functions.size();
+        const auto function_entity_id = captured->function.entity_id;
+        const auto function_link_name = captured->function.msvc_link_name;
+        std::vector<core::Address> target_references;
+        for (std::size_t instruction_index{}; instruction_index < captured->function.instructions.size();
+             ++instruction_index) {
+            const auto& instruction = captured->function.instructions[instruction_index];
+            instruction_locations[instruction.address].emplace_back(function_index, instruction_index);
+        }
+        const auto& last_instruction = captured->function.instructions.back();
+        if (last_instruction.bytes.empty() ||
+            last_instruction.address.offset > std::numeric_limits<std::uint64_t>::max() -
+                                                  (last_instruction.bytes.size() - 1U))
+            throw RpcError{-32001, "An address-taken MASM code target has an invalid terminal instruction range."};
+        const core::AddressRange code_range{
+            address, core::Address{address.space, last_instruction.address.offset + last_instruction.bytes.size() - 1U}};
+        std::vector<core::Reference> code_references;
+        const auto code_reference_capture = project_provider.capture_masm_references_in_range(
+            code_range, {}, [&](const core::Reference& reference) -> core::Result<void> {
+                if (code_references.size() >= masm::capture_limits.references)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "An address-taken MASM code target exceeds the reference capture budget"));
+                code_references.push_back(reference);
+                return {};
+            }, 256U);
+        if (!code_reference_capture)
+            throw RpcError{-32001, "Unable to capture references in an address-taken MASM code target: " +
+                                       code_reference_capture.error().message};
+        for (const auto& reference : listing->decoded_operand_references)
+            if (std::ranges::none_of(code_references, [&](const core::Reference& existing) {
+                    return existing.source == reference.source && existing.target == reference.target;
+                }))
+                code_references.push_back(reference);
+        for (const auto& reference : captured->control_references)
+            if (std::ranges::none_of(code_references, [&](const core::Reference& existing) {
+                    return existing.source == reference.source && existing.target == reference.target &&
+                           existing.kind == reference.kind;
+                }))
+                code_references.push_back(reference);
+        for (const auto& reference : code_references) {
+            references_by_address[reference.source].push_back(reference);
+            if (reference.target) {
+                reference_target_addresses.push_back(*reference.target);
+                target_references.push_back(*reference.target);
+            }
+        }
+        if (!target_references.empty()) {
+            auto added_regions = capture_regions(target_references);
+            target_memory_regions.merge(added_regions);
+        }
+        link_names_by_entity.emplace(function_entity_id, function_link_name);
+        address_taken_code_entity_ids.emplace(address, function_entity_id);
+        captured_address_taken_code_instruction_count += captured->function.instructions.size();
+        instruction_count += captured->function.instructions.size();
+        instruction_bytes += new_instruction_bytes;
+        input.functions.push_back(std::move(captured->function));
+        ++captured_address_taken_code_target_count;
+        captured_address_taken_code_reference_count += code_references.size();
+    }
+    address_taken_code_span.attribute("recode.source.masm.captured_target_count",
+                                      static_cast<std::int64_t>(captured_address_taken_code_target_count));
+    address_taken_code_span.attribute("recode.source.masm.captured_instruction_count",
+                                      static_cast<std::int64_t>(captured_address_taken_code_instruction_count));
+    address_taken_code_span.attribute("recode.source.masm.captured_reference_count",
+                                      static_cast<std::int64_t>(captured_address_taken_code_reference_count));
+    address_taken_code_span.attribute("recode.source.masm.missing_listing_start_count",
+                                      static_cast<std::int64_t>(missing_address_taken_code_listing_start_count));
+    address_taken_code_span.attribute("recode.source.masm.decoded_target_count",
+                                      static_cast<std::int64_t>(decoded_address_taken_code_target_count));
+    address_taken_code_span.attribute("recode.source.masm.rejected_decode_count",
+                                      static_cast<std::int64_t>(rejected_address_taken_code_decode_count));
+    address_taken_code_span.attribute("recode.source.masm.function_owned_target_count",
+                                      static_cast<std::int64_t>(function_owned_address_taken_code_target_count));
+    address_taken_code_span.attribute("recode.source.masm.rejected_target_sample",
+                                      std::move(rejected_address_taken_code_target_sample));
+    address_taken_code_span.result("address_taken_targets_resolved");
 
     std::optional<telemetry::Span> read_only_capture_span{std::in_place, "source.file.masm.read_only_capture",
         telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
@@ -1177,12 +1490,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 continue;
             const auto target_address = reference.target.value_or(address);
             const bool local_branch = masm::is_function_reference(reference.kind) && reference.target &&
-                instruction != instruction_locations.end() &&
-                std::ranges::all_of(instruction->second, [&](const auto& location) {
-                    const auto [function_index, instruction_index] = location;
-                    return input.functions[function_index].instructions[instruction_index].branch_target ==
-                           reference.target;
-                });
+                masm::MaterializationService::is_local_branch_target(
+                    input, instruction_locations, address, *reference.target);
             const auto local_read_only = !local_branch && reference.target &&
                     copy_read_edges.contains({address, *reference.target})
                 ? local_read_only_labels.find(*reference.target)
@@ -1204,10 +1513,16 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             }
             bool exact_function_owner{};
             if (!local_branch && !image_base_reference && reference.target) {
+                if (const auto code_target = address_taken_code_entity_ids.find(*reference.target);
+                    code_target != address_taken_code_entity_ids.end()) {
+                    target_id = code_target->second;
+                    exact_function_owner = true;
+                }
                 // Listing also uses data references for address-taken functions. An exact internal function
                 // entry supplies its own relocation, regardless of how the caller uses the resulting address.
-                if (const auto function = function_ids_by_reference_address.find(*reference.target);
-                    function != function_ids_by_reference_address.end() && link_names_by_entity.contains(function->second)) {
+                else if (const auto function = function_ids_by_reference_address.find(*reference.target);
+                         function != function_ids_by_reference_address.end() &&
+                         link_names_by_entity.contains(function->second)) {
                     target_id = function->second;
                     exact_function_owner = true;
                 }
@@ -1280,7 +1595,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 .source_address = address,
                 .reference = std::move(converted),
                 .unresolved_function_name = reference.location_name,
-                .function_reference = masm::is_function_reference(reference.kind) && reference.target.has_value(),
+                .function_reference = (exact_function_owner || masm::is_function_reference(reference.kind)) &&
+                                     reference.target.has_value(),
                 .local_branch = local_branch,
             });
         }
