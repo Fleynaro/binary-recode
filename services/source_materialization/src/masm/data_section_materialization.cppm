@@ -364,6 +364,8 @@ struct Input final {
     SectionKind kind{SectionKind::writable};
     core::Address start;
     bool section_file_backed{true};
+    /// Emits assembler errors as comments so incomplete but useful source remains assemblable by default.
+    bool non_strict_errors{true};
     /// Full section byte count; stream-only callers leave original_bytes empty and supply a ByteReader.
     std::size_t section_size{};
     std::vector<std::uint8_t> original_bytes;
@@ -1406,7 +1408,8 @@ public:
                 unresolved_reference_position->first == offset) {
                 const auto& reference = *unresolved_reference_position->second;
                 if (!append_tabs(layout_depth) ||
-                    !assembly.append(".ERR <Unresolved MASM reference at address ") ||
+                    !assembly.append(input.non_strict_errors ? ";.ERR <Unresolved MASM reference at address "
+                                                             : ".ERR <Unresolved MASM reference at address ") ||
                     !assembly.append_hex_literal(input.start.offset + offset) || !assembly.append("h>\n"))
                     return output_limit_error();
                 has_unresolved_reference_error = true;
@@ -1539,7 +1542,7 @@ public:
         if (part)
             output.raw_byte_count = static_cast<std::size_t>(render_end - render_begin);
         output.output_byte_count = assembly.size();
-        output.compile_ready = !has_unresolved_reference_error;
+        output.compile_ready = input.non_strict_errors || !has_unresolved_reference_error;
         return output;
     }
 

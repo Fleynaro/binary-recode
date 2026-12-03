@@ -460,11 +460,13 @@ public:
     /// @param sqlite_configuration Validated SQLite startup settings loaded from the backend environment.
     /// @param function_working_set_page_size Maximum function page retained by the legacy analysis adapter.
     /// @param dynamic_data_types Immutable datatype-provider catalog supplied by the application composition root.
+    /// @param masm_non_strict_errors Whether generated `.ERR` directives should be commented out.
     explicit BackendService(
         DebuggerSessionHosting debugger_hosting = DebuggerSessionHosting::managed_workers,
         storage::SqliteRuntimeConfiguration sqlite_configuration = {},
         std::size_t function_working_set_page_size = 512U,
-        std::shared_ptr<const core::DynamicDataTypeRegistry> dynamic_data_types = {})
+        std::shared_ptr<const core::DynamicDataTypeRegistry> dynamic_data_types = {},
+        bool masm_non_strict_errors = true)
         : runtime_(std::make_shared<project::RuntimeCore>(
               project::RuntimeConfig{.sqlite = std::move(sqlite_configuration)})),
           function_working_set_page_size_(std::clamp(function_working_set_page_size, std::size_t{1U},
@@ -477,6 +479,7 @@ public:
               .query_state = query_state_,
               .listing_state = listing_state_,
               .source_state = source_state_,
+              .masm_non_strict_errors = masm_non_strict_errors,
               .materialization_service = source_materialization_service_,
               .generation_worker = source_generation_worker_,
               .state_mutex = mutex_,

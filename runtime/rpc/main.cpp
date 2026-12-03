@@ -32,6 +32,7 @@ int main(int argc, char** argv) {
     // Resolve backend telemetry before service construction so its kill switch and local logging settings apply.
     initialize("recode-backend", environment_file);
     const auto sqlite_configuration = storage::load_sqlite_runtime_configuration(environment_file);
+    const auto masm_non_strict_errors = storage::load_masm_non_strict_errors(environment_file);
     {
         telemetry::Span span{"backend.configuration.sqlite", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "rpc"};
@@ -90,7 +91,8 @@ int main(int argc, char** argv) {
     Transport transport{std::cin, std::cout, std::cerr};
     // The executable composes format-owned dynamic datatype providers into the backend's generic Listing adapter.
     BackendService service{DebuggerSessionHosting::managed_workers, sqlite_configuration, 512U,
-                           recode::services::migrators::ghidra::gzf::dynamic_data_type_registry()};
+                           recode::services::migrators::ghidra::gzf::dynamic_data_type_registry(),
+                           masm_non_strict_errors};
     Server* active_server = nullptr;
     Server server{transport,
                   [&](std::string_view method, const JsonValue& params) { return service.handle(method, params); }};

@@ -629,6 +629,7 @@ TEST(MasmDataSectionMaterialization, EmitsFourByteFunctionRvaAsImageRelativeAddr
 /// Ensures an unresolved pointer is marked with a hard MASM error at its storage offset, preventing a successful assembly.
 TEST(MasmDataSectionMaterialization, EmitsAssemblyErrorForUnresolvedReferenceFields) {
     data_sections::Input input;
+    input.non_strict_errors = false;
     input.section_name = ".rdata";
     input.kind = data_sections::SectionKind::read_only;
     input.start = {core::AddressSpaceId{"ram"}, 0x140019000U};
@@ -811,8 +812,8 @@ TEST(MasmDataSectionMaterialization, KeepsUnresolvedReferenceAsOneFullWidthField
     const auto output = data_sections::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_FALSE(output->compile_ready);
-    EXPECT_NE(output->content.find(".ERR <Unresolved MASM reference at address 14000C368h>\n"),
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find(";.ERR <Unresolved MASM reference at address 14000C368h>\n"),
               std::string::npos);
     EXPECT_NE(output->content.find("DB 0B0h,20h,0h,40h,1h,0h,0h,0h ; Address: 0x14000C368\n"),
               std::string::npos);

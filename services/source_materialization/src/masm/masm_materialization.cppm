@@ -315,6 +315,8 @@ struct Input final {
     std::string implementation_relative_path;
     /// Preferred VA base from the imported PE metadata; zero means unavailable.
     std::uint64_t preferred_image_base{};
+    /// Emits assembler errors as comments so incomplete but useful source remains assemblable by default.
+    bool non_strict_errors{true};
     std::vector<Function> functions;
     std::vector<ReadOnlyData> read_only_data;
     std::size_t maximum_output_bytes{96U * 1024U * 1024U};
@@ -904,13 +906,17 @@ public:
                         valid_symbol(reference.link_name) ||
                         std::ranges::contains(relocated_reference_targets, reference.target.offset))
                         continue;
-                    // A numeric address is not a linkable replacement for a missing owner; fail assembly at its use.
-                    code << ".ERR <Unresolved MASM reference at 0x" << hex(instruction.address.offset)
+                    // A numeric address is not a linkable replacement for a missing owner; retain an error marker.
+                    code << (input.non_strict_errors ? ";.ERR <Unresolved MASM reference at 0x" :
+                                                       ".ERR <Unresolved MASM reference at 0x")
+                         << hex(instruction.address.offset)
                          << " to 0x" << hex(reference.target.offset) << ">\n";
                 }
                 if (!rendered) {
-                    // Missing decoded text cannot be represented faithfully; stop assembly at the missing body.
-                    code << ".ERR <Missing decoded instruction text at 0x" << hex(instruction.address.offset)
+                    // Missing decoded text cannot be represented faithfully; retain an error marker at the body.
+                    code << (input.non_strict_errors ? ";.ERR <Missing decoded instruction text at 0x" :
+                                                       ".ERR <Missing decoded instruction text at 0x")
+                         << hex(instruction.address.offset)
                          << ">\n";
                     output.diagnostics.push_back("Missing decoded instruction text at " +
                                                  address_text(instruction.address) + " in " + function.entity_id +
@@ -988,7 +994,10 @@ public:
                         const auto diagnostic = "Unresolved copied address field at " + address_text(source) +
                                                 "; original bytes retained because no symbolic relocation was proven.";
                         output.diagnostics.push_back(diagnostic);
-                        read_only_data << ".ERR <Unresolved copied address field at 0x" << hex(source.offset)
+                        read_only_data << (input.non_strict_errors
+                                               ? ";.ERR <Unresolved copied address field at 0x"
+                                               : ".ERR <Unresolved copied address field at 0x")
+                                       << hex(source.offset)
                                        << ">\n";
                         if (field.width > bytes.size() - cursor)
                             return std::unexpected(core::Error::make(
@@ -1040,11 +1049,12 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                       "MASM output exceeds its per-file byte budget"));
         // Keep readiness aligned with hard assembler errors for missing identities and missing decoded bodies.
-        output.compile_ready = std::ranges::none_of(output.diagnostics, [](const std::string& diagnostic) {
-            return diagnostic.find("has no valid linker name") != std::string::npos ||
-                   diagnostic.starts_with("Unresolved copied address field") ||
-                   diagnostic.starts_with("Missing decoded instruction text");
-        });
+        output.compile_ready = input.non_strict_errors ||
+                               std::ranges::none_of(output.diagnostics, [](const std::string& diagnostic) {
+                                   return diagnostic.find("has no valid linker name") != std::string::npos ||
+                                          diagnostic.starts_with("Unresolved copied address field") ||
+                                          diagnostic.starts_with("Missing decoded instruction text");
+                               });
         return output;
     }
 

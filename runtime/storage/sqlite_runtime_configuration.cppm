@@ -11,6 +11,8 @@ export namespace recode::runtime::storage {
 inline constexpr std::string_view sqlite_mmap_enabled_environment_variable{"RECODE_SQLITE_MMAP_ENABLED"};
 /// Environment variable selecting an ephemeral, fully in-memory SQLite projection.
 inline constexpr std::string_view sqlite_ram_mode_environment_variable{"RECODE_SQLITE_RAM_MODE"};
+/// Environment variable selecting whether generated MASM `.ERR` directives should be comments.
+inline constexpr std::string_view masm_non_strict_errors_environment_variable{"RECODE_MASM_NON_STRICT_ERRORS"};
 
 /// Identifies where one SQLite setting was resolved from.
 enum class SqliteConfigurationSource {
@@ -238,6 +240,44 @@ struct ResolvedSqliteBoolean final {
                                             ? std::optional<std::string_view>{*working_directory_contents}
                                             : std::nullopt;
     return resolve_sqlite_runtime_configuration(ram_override, mmap_override, executable_view, working_directory_view);
+}
+
+/// Applies process, executable-adjacent dotenv, working-directory dotenv, then default precedence for MASM mode.
+/// @param process_override Optional process environment value.
+/// @param executable_dotenv Optional executable-adjacent `.env` contents.
+/// @param working_directory_dotenv Optional current-working-directory `.env` contents.
+/// @return Whether `.ERR` directives are comments; defaults to enabled when unset or malformed.
+[[nodiscard]] bool resolve_masm_non_strict_errors(std::optional<std::string_view> process_override,
+                                                  std::optional<std::string_view> executable_dotenv,
+                                                  std::optional<std::string_view> working_directory_dotenv) noexcept {
+    return resolve_sqlite_boolean(process_override, masm_non_strict_errors_environment_variable,
+                                  executable_dotenv, working_directory_dotenv, true)
+        .value;
+}
+
+/// Loads the MASM error-directive mode from process, executable-adjacent dotenv, or working-directory dotenv.
+/// @param preferred_file Executable-adjacent `.env` path, or empty when none is known.
+/// @return Whether `.ERR` directives are comments; defaults to enabled when unset or malformed.
+[[nodiscard]] bool load_masm_non_strict_errors(const std::filesystem::path& preferred_file) {
+    const char* process_value = std::getenv(masm_non_strict_errors_environment_variable.data());
+    const auto process_override = process_value == nullptr
+                                      ? std::nullopt
+                                      : std::optional<std::string_view>{process_value};
+    const auto executable_contents = preferred_file.empty() ? std::nullopt : read_sqlite_dotenv(preferred_file);
+    std::optional<std::string> working_directory_contents;
+    std::error_code current_path_error;
+    const auto working_directory = std::filesystem::current_path(current_path_error);
+    if (!current_path_error) {
+        const auto working_file = working_directory / ".env";
+        if (preferred_file.empty() || preferred_file.lexically_normal() != working_file.lexically_normal())
+            working_directory_contents = read_sqlite_dotenv(working_file);
+    }
+    const auto executable_view = executable_contents ? std::optional<std::string_view>{*executable_contents}
+                                                    : std::nullopt;
+    const auto working_directory_view = working_directory_contents
+                                            ? std::optional<std::string_view>{*working_directory_contents}
+                                            : std::nullopt;
+    return resolve_masm_non_strict_errors(process_override, executable_view, working_directory_view);
 }
 
 } // namespace recode::runtime::storage

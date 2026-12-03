@@ -58,6 +58,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         masm::Input empty_input;
         empty_input.implementation_relative_path = source_file.relative_path;
         empty_input.preferred_image_base = context_.query_state.preferred_image_base;
+        empty_input.non_strict_errors = context_.masm_non_strict_errors;
         const auto empty_output = masm::MaterializationService{}.materialize(empty_input);
         if (!empty_output)
             throw RpcError{-32001, "Unable to render empty MASM companion: " + empty_output.error().message};
@@ -90,6 +91,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     masm::Input input;
     input.implementation_relative_path = source_file.relative_path;
     input.preferred_image_base = context_.query_state.preferred_image_base;
+    input.non_strict_errors = context_.masm_non_strict_errors;
     std::map<core::Address, std::vector<core::Reference>> references_by_address;
     std::vector<core::Address> reference_addresses;
     masm::InstructionLocationIndex instruction_locations;

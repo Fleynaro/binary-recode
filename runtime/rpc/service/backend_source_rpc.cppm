@@ -121,6 +121,8 @@ struct BackendSourceRpcContext final {
     BackendListingState& listing_state;
     /// Source overlays, generation status, and generated-artifact repository owned by BackendService.
     BackendSourceState& source_state;
+    /// Controls whether incomplete MASM outputs retain active assembler `.ERR` directives.
+    bool masm_non_strict_errors{true};
     /// Source-materialization implementation supplied by the BackendService composition root.
     std::shared_ptr<const core::contracts::ISourceMaterializationService> materialization_service;
     /// Backend-owned worker slot whose lifetime outlives this persistent service collaborator.

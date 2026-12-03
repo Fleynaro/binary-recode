@@ -213,6 +213,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
     data_sections::Input input;
     input.section_name = region.name;
     input.section_file_backed = region.file_backed;
+    input.non_strict_errors = context_.masm_non_strict_errors;
     input.kind =
         region.permissions.writable ? data_sections::SectionKind::writable : data_sections::SectionKind::read_only;
     input.start = region.range.start;

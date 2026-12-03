@@ -64,6 +64,15 @@ TEST(SqliteRuntimeConfigurationTest, ResolvesMmapAndRamModeIndependently) {
     EXPECT_TRUE(invalid.invalid_mmap_override);
 }
 
+TEST(SqliteRuntimeConfigurationTest, ResolvesMasmNonStrictErrorsFromDotenvWithStrictOptOut) {
+    EXPECT_TRUE(storage::resolve_masm_non_strict_errors(std::nullopt, std::nullopt, std::nullopt));
+    EXPECT_TRUE(storage::resolve_masm_non_strict_errors(
+        std::nullopt, "RECODE_MASM_NON_STRICT_ERRORS=on\n", "RECODE_MASM_NON_STRICT_ERRORS=off\n"));
+    EXPECT_FALSE(storage::resolve_masm_non_strict_errors(
+        "0", "RECODE_MASM_NON_STRICT_ERRORS=on\n", std::nullopt));
+    EXPECT_TRUE(storage::resolve_masm_non_strict_errors("invalid", std::nullopt, std::nullopt));
+}
+
 /// Verifies file-backed databases retain WAL/FULL durability while mmap is enabled by default and can be disabled.
 /// The read and write connections must report the same requested mmap policy for their separate handles.
 TEST(SqliteMmapConnectionTest, EnablesMappedIoByDefaultAndHonorsExplicitDisable) {
