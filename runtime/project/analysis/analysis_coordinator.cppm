@@ -132,6 +132,7 @@ public:
     /// @param operation_control Optional session-owned cancellation state shared with project close.
     /// @param progress_handler Best-effort observer for analyzer and project-publication milestones.
     /// @param object_store Project-local immutable object store shared with event replay and SQLite reducers.
+    /// @param generated_source_events_only Proves a bounded revision interval contains only derived source-file events.
     /// @return Completed run/revision information or the first lifecycle, scheduler, adapter, or commit diagnostic.
     template <typename UnlockCommitLane, typename RelockCommitLane, typename Commit, typename MemoryProviderFactory>
     [[nodiscard]] static core::Result<AnalysisSummary>
@@ -148,7 +149,8 @@ public:
         std::shared_ptr<recode::runtime::workers::OperationControl> operation_control = {},
         legacy::AnalysisProgressHandler progress_handler = {},
         std::shared_ptr<storage_objects::ObjectStore> object_store = {},
-        LegacyPeImageCache* legacy_pe_image_cache = nullptr) {
+        LegacyPeImageCache* legacy_pe_image_cache = nullptr,
+        std::function<core::Result<bool>(core::Revision, core::Revision)> generated_source_events_only = {}) {
         LegacyPeImageCache local_legacy_pe_image_cache;
         if (legacy_pe_image_cache == nullptr)
             legacy_pe_image_cache = &local_legacy_pe_image_cache;
@@ -642,7 +644,7 @@ public:
             return run(config, state, next_operation, log, scheduler, architecture, projection, decoder,
                        selected_options, operation_id, span, unlock_commit_lane, relock_commit_lane, commit,
                        memory_provider_factory, std::nullopt, true, stale_profile_retry_attempt + 1U, operation,
-                       report_progress, object_store, legacy_pe_image_cache);
+                       report_progress, object_store, legacy_pe_image_cache, generated_source_events_only);
         };
         if (include_legacy_profile && config.has_pe_input_artifact) {
             // Compatibility analyzers have no general typed reads yet, so only full/manual runs invoke them and retain
@@ -672,6 +674,22 @@ public:
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - legacy_started).count();
         legacy_span.attribute("recode.analysis.legacy_profile_duration_ms", legacy_duration_ms);
         span.attribute("recode.analysis.legacy_profile_duration_ms", legacy_duration_ms);
+        if (legacy_analysis) {
+            telemetry::log(
+                telemetry::Severity::info, "analysis", "Compatibility analysis adapter completed",
+                std::array{telemetry::Field{"recode.program.id", config.id.value()},
+                           telemetry::Field{"recode.analysis.run_id", run_id.value()},
+                           telemetry::Field{"recode.analysis.legacy_profile_duration_ms", legacy_duration_ms},
+                           telemetry::Field{"recode.analysis.unique_legacy_analyzer_count",
+                                            static_cast<std::int64_t>(legacy_analysis->unique_analyzer_count)},
+                           telemetry::Field{"recode.analysis.promoted_mutation_count",
+                                            static_cast<std::int64_t>(legacy_analysis->promoted_mutations.size())},
+                           telemetry::Field{"recode.analysis.reference_count",
+                                            static_cast<std::int64_t>(legacy_analysis->reference_publication
+                                                                          ? legacy_analysis->reference_publication
+                                                                                ->references.size()
+                                                                          : 0U)}});
+        }
         if (project_stopping()) {
             const auto error = core::Error::make(
                 core::DiagnosticCode::project_closed,
@@ -684,9 +702,42 @@ public:
             terminal_guard.mark_cancelled();
             return std::unexpected(error);
         }
+        bool safe_generated_source_rebase{};
         if (include_legacy_profile && state.revision != legacy_input_revision) {
-            span.attribute("recode.analysis.legacy_read_set_status", "stale_project_revision");
-            return restart_stale_profile("project_revision_changed");
+            if (state.revision.value > legacy_input_revision.value && generated_source_events_only) {
+                const auto safe = generated_source_events_only(legacy_input_revision, state.revision);
+                if (safe)
+                    safe_generated_source_rebase = *safe;
+                else
+                    telemetry::log(telemetry::Severity::warning, "analysis",
+                                   "Could not prove analysis revision changes were limited to generated-source state",
+                                   std::array{telemetry::Field{"recode.program.id", config.id.value()},
+                                              telemetry::Field{"recode.project.revision.original_expected",
+                                                               static_cast<std::int64_t>(legacy_input_revision.value)},
+                                              telemetry::Field{"recode.project.revision.current",
+                                                               static_cast<std::int64_t>(state.revision.value)},
+                                              telemetry::Field{"recode.error.message",
+                                                               safe.error().message.substr(0U, 256U)}});
+            }
+            if (safe_generated_source_rebase) {
+                span.attribute("recode.analysis.legacy_read_set_status", "rebased_over_generated_source_events");
+                span.attribute("recode.analysis.legacy_revision_intervening_event_count",
+                               static_cast<std::int64_t>(state.revision.value - legacy_input_revision.value));
+                telemetry::log(
+                    telemetry::Severity::info, "analysis",
+                    "Analysis inputs remained current across generated-source state updates",
+                    std::array{telemetry::Field{"recode.program.id", config.id.value()},
+                               telemetry::Field{"recode.project.revision.original_expected",
+                                                static_cast<std::int64_t>(legacy_input_revision.value)},
+                               telemetry::Field{"recode.project.revision.current",
+                                                static_cast<std::int64_t>(state.revision.value)},
+                               telemetry::Field{"recode.project.revision.intervening_event_count",
+                                                static_cast<std::int64_t>(state.revision.value -
+                                                                         legacy_input_revision.value)}});
+            } else {
+                span.attribute("recode.analysis.legacy_read_set_status", "stale_project_revision");
+                return restart_stale_profile("project_revision_changed");
+            }
         }
         if (operation->cancellation().stop_requested()) {
             state.status = ProjectStatus::ready;
@@ -728,7 +779,7 @@ public:
                         "Rebuild the projection from durable history before retrying analysis."));
                 }
                 return recode::runtime::analysis::validate_analyzer_read_set_currentness(
-                    legacy_input_read_set, *current_query, snapshot);
+                    legacy_input_read_set, *current_query, snapshot, safe_generated_source_rebase);
             }();
             if (!current) {
                 if (legacy_snapshot_unavailable) {
@@ -905,10 +956,19 @@ public:
                 log_failure("combined_result_publication", publication_result.error());
                 return std::unexpected(publication_result.error());
             }
-            span.attribute("recode.analysis.publication_duration_ms",
-                           std::chrono::duration<double, std::milli>(
-                               std::chrono::steady_clock::now() - publication_started)
-                               .count());
+            const auto publication_duration_ms = std::chrono::duration<double, std::milli>(
+                                                     std::chrono::steady_clock::now() - publication_started)
+                                                     .count();
+            span.attribute("recode.analysis.publication_duration_ms", publication_duration_ms);
+            telemetry::log(
+                telemetry::Severity::info, "analysis", "Analysis result publication completed",
+                std::array{telemetry::Field{"recode.program.id", config.id.value()},
+                           telemetry::Field{"recode.analysis.run_id", run_id.value()},
+                           telemetry::Field{"recode.analysis.publication_duration_ms", publication_duration_ms},
+                           telemetry::Field{"recode.analysis.publication_mutation_count",
+                                            static_cast<std::int64_t>(published_mutation_count)},
+                           telemetry::Field{"recode.analysis.publication_batch_count",
+                                            static_cast<std::int64_t>(publication_batch_count)}});
         } else {
             telemetry::log(telemetry::Severity::debug, "analysis", "Analysis produced no publishable proposals",
                            std::array{telemetry::Field{"recode.program.id", config.id.value()},

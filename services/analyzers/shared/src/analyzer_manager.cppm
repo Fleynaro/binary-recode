@@ -2359,6 +2359,9 @@ public:
                     completed_one_time_analyzers_.insert(task.name);
                 }
                 const auto analyzer_callback_elapsed = std::chrono::steady_clock::now() - analyzer_callback_started;
+                const double analyzer_callback_duration_ms =
+                    std::chrono::duration<double, std::milli>(analyzer_callback_elapsed).count();
+                analyzer_span.attribute("recode.analysis.callback_duration_ms", analyzer_callback_duration_ms);
                 result.executed_analyzers.push_back(task.name);
                 if (progress_entry != analyzer_progress.end() &&
                     progress_entry->state != AnalyzerProgressState::disabled) {
@@ -2435,11 +2438,15 @@ public:
                 if (changed) {
                     telemetry::log(telemetry::Severity::info, "analyzer", "Legacy analyzer completed with changes",
                                    std::array{telemetry::Field{"recode.analysis.analyzer_id", task.name},
-                                              telemetry::Field{"recode.analysis.result", std::string{"ok_with_changes"}}});
+                                              telemetry::Field{"recode.analysis.result", std::string{"ok_with_changes"}},
+                                              telemetry::Field{"recode.analysis.callback_duration_ms",
+                                                               analyzer_callback_duration_ms}});
                 } else {
                     telemetry::log(telemetry::Severity::debug, "analyzer", "Legacy analyzer completed without state changes",
                                    std::array{telemetry::Field{"recode.analysis.analyzer_id", task.name},
-                                              telemetry::Field{"recode.analysis.result", std::string{"no_state_changes"}}});
+                                              telemetry::Field{"recode.analysis.result", std::string{"no_state_changes"}},
+                                              telemetry::Field{"recode.analysis.callback_duration_ms",
+                                                               analyzer_callback_duration_ms}});
                 }
             } catch (const std::exception& error) {
                 const auto analyzer_callback_elapsed = std::chrono::steady_clock::now() - analyzer_callback_started;

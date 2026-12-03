@@ -160,6 +160,24 @@ TEST(RuntimeExternalInputCurrentnessTest, ArtifactAndDecoderChangesInvalidateAna
     ASSERT_TRUE(core::contracts::analyzer_read_set_fingerprint(read_set));
     EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *query, snapshot));
 
+    // A caller may allow revision metadata to differ only after independently proving the intervening event types.
+    auto generated_source_rebased_snapshot = snapshot;
+    generated_source_rebased_snapshot.revision.value += 1U;
+    const auto unproven_revision =
+        analysis::validate_analyzer_read_set_currentness(read_set, *query, generated_source_rebased_snapshot);
+    ASSERT_FALSE(unproven_revision);
+    EXPECT_EQ(unproven_revision.error().code, core::DiagnosticCode::conflict);
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(
+        read_set, *query, generated_source_rebased_snapshot, true));
+
+    // The permission skips only the broad revision fence; immutable artifact content remains exact.
+    auto changed_rebased_artifact = generated_source_rebased_snapshot;
+    changed_rebased_artifact.resources.resources.front().sha256 = std::string(64U, 'b');
+    const auto stale_rebased_artifact =
+        analysis::validate_analyzer_read_set_currentness(read_set, *query, changed_rebased_artifact, true);
+    ASSERT_FALSE(stale_rebased_artifact);
+    EXPECT_EQ(stale_rebased_artifact.error().code, core::DiagnosticCode::conflict);
+
     // A changed binary digest under the same resource key invalidates the previous producer input.
     auto changed_artifact = snapshot;
     changed_artifact.resources.resources.front().sha256 = std::string(64U, 'b');

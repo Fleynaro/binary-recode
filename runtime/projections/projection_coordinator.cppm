@@ -132,6 +132,8 @@ struct ProjectionRecoverySummary final {
 /// Coordinates append, projection apply, checkpoint persistence, and publication.
 /// Supplies runtime-owned work hooks at the serialized event-log durability boundary.
 struct ProjectionCommitHooks final {
+    /// Accepts a revision advance only when the caller can prove every intervening event is outside its input set.
+    std::function<core::Result<bool>(core::Revision, core::Revision)> rebase_revision;
     /// Produces a bounded canonical draft set after the writer lane and revision fence are held.
     std::function<core::Result<std::optional<std::vector<core::events::EventDraft>>>(
         core::Revision, std::span<const core::events::EventDraft>)>
@@ -166,8 +168,8 @@ public:
            std::optional<core::Revision> expected = std::nullopt, ProjectionCommitHooks hooks = {}) {
         const auto lock_wait_started = std::chrono::steady_clock::now();
         std::unique_lock lock(mutex_);
-        const auto lock_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - lock_wait_started);
+        const auto lock_wait =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - lock_wait_started);
         return commit_locked(project, drafts, expected, lock_wait, hooks);
     }
 
@@ -189,8 +191,8 @@ public:
         }
         const auto lock_wait_started = std::chrono::steady_clock::now();
         std::unique_lock lock(mutex_);
-        const auto lock_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - lock_wait_started);
+        const auto lock_wait =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - lock_wait_started);
         span.attribute("recode.projection.commit.writer_lock_wait_ms", static_cast<std::int64_t>(lock_wait.count()));
         auto current = store_->last_revision(project);
         if (!current) {
@@ -256,7 +258,8 @@ public:
         span.attribute("recode.projection.commit.chunk_count", static_cast<std::int64_t>(summary.chunk_count));
         span.attribute("recode.projection.commit.committed_event_count",
                        static_cast<std::int64_t>(summary.committed_event_count));
-        span.attribute("recode.project.revision.committed", static_cast<std::int64_t>(summary.committed_revision.value));
+        span.attribute("recode.project.revision.committed",
+                       static_cast<std::int64_t>(summary.committed_revision.value));
         span.result("all_chunks_published");
         return summary;
     }
@@ -310,14 +313,30 @@ private:
             return std::unexpected(record_commit_failure(current.error(), "read_head", false, span));
         }
         span.attribute("recode.project.revision.before", static_cast<std::int64_t>(current->value));
-        if (expected && expected->value != current->value)
-            return std::unexpected(
-                record_commit_failure(core::Error::make(core::DiagnosticCode::conflict,
-                                                        "Project revision changed before commit (expected " +
-                                                            std::to_string(expected->value) + ", current " +
-                                                            std::to_string(current->value) + ")",
-                                                        "Recapture a current immutable project snapshot."),
-                                      "revision_check", false, span));
+        if (expected && expected->value != current->value) {
+            const auto original_expected = *expected;
+            bool rebased{};
+            if (hooks.rebase_revision) {
+                const auto safe_to_rebase = hooks.rebase_revision(original_expected, *current);
+                if (!safe_to_rebase)
+                    return std::unexpected(
+                        record_commit_failure(safe_to_rebase.error(), "revision_rebase_check", false, span));
+                rebased = *safe_to_rebase;
+            }
+            if (!rebased)
+                return std::unexpected(
+                    record_commit_failure(core::Error::make(core::DiagnosticCode::conflict,
+                                                            "Project revision changed before commit (expected " +
+                                                                std::to_string(original_expected.value) + ", current " +
+                                                                std::to_string(current->value) + ")",
+                                                            "Recapture a current immutable project snapshot."),
+                                          "revision_check", false, span));
+            expected = *current;
+            span.attribute("recode.projection.commit.revision_rebased", true);
+            span.attribute("recode.projection.commit.revision_original_expected",
+                           static_cast<std::int64_t>(original_expected.value));
+            span.attribute("recode.projection.commit.revision_rebased_to", static_cast<std::int64_t>(current->value));
+        }
         if (expected)
             span.attribute("recode.project.revision.expected", static_cast<std::int64_t>(expected->value));
         std::vector<core::events::EventDraft> transformed_drafts;

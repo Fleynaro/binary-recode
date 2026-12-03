@@ -3695,32 +3695,81 @@ public:
         if (!query) {
             log_listing_query_failure("instructions_in", query.error());
         } else {
-            for (const auto& range : ranges.ranges()) {
-                core::contracts::ListingQueryRange request{range.start.space, range.start.offset, range.end.offset, 0U,
-                                                            core::contracts::maximum_listing_query_page_size,
-                                                            core::contracts::ListingQueryDirection::forward};
-                while (true) {
-                    auto page = (*query)->range_page(request);
-                    if (!page) {
-                        log_listing_query_failure("instructions_in", page.error());
+            const auto& normalized_ranges = ranges.ranges();
+            bool use_bounded_range_batch =
+                normalized_ranges.size() <= storage::maximum_listing_range_batch_count;
+            std::uint64_t requested_byte_count{};
+            if (use_bounded_range_batch) {
+                for (const auto& range : normalized_ranges) {
+                    if (range.start.space != range.end.space || range.start.offset > range.end.offset) {
+                        use_bounded_range_batch = false;
                         break;
                     }
-                    for (auto& record : page->records) {
+                    const std::uint64_t distance = range.end.offset - range.start.offset;
+                    if (distance >= storage::maximum_listing_range_batch_bytes) {
+                        use_bounded_range_batch = false;
+                        break;
+                    }
+                    const std::uint64_t byte_count = distance + 1U;
+                    if (byte_count > storage::maximum_listing_range_batch_bytes - requested_byte_count) {
+                        use_bounded_range_batch = false;
+                        break;
+                    }
+                    requested_byte_count += byte_count;
+                }
+            }
+            bool range_batch_completed{};
+            if (use_bounded_range_batch) {
+                const std::span<const core::AddressRange> batch_ranges{normalized_ranges.data(),
+                                                                        normalized_ranges.size()};
+                const auto batch = (*query)->instructions_in_ranges(batch_ranges);
+                if (!batch) {
+                    log_listing_query_failure("instructions_in_ranges", batch.error());
+                } else {
+                    for (auto& record : *batch) {
                         const auto address = record.instruction.key.address;
                         const auto existing = selected.find(address);
                         if (existing == selected.end()) {
-                            selected.emplace(address,
-                                             std::pair{std::move(record.instruction), record.publication_sequence});
-                            continue;
-                        }
-                        if (record.publication_sequence > existing->second.second) {
-                            existing->second.first = std::move(record.instruction);
-                            existing->second.second = record.publication_sequence;
+                            selected.insert_or_assign(
+                                address,
+                                std::pair{std::move(record.instruction), record.publication_sequence});
+                        } else if (record.publication_sequence > existing->second.second) {
+                            existing->second = std::pair{std::move(record.instruction), record.publication_sequence};
                         }
                     }
-                    request.offset += page->records.size();
-                    if (!page->has_more || page->records.empty())
-                        break;
+                    range_batch_completed = true;
+                }
+            }
+            if (!range_batch_completed) {
+                for (const auto& range : normalized_ranges) {
+                    core::contracts::ListingQueryRange request{
+                        range.start.space, range.start.offset, range.end.offset, 0U,
+                        core::contracts::maximum_listing_query_page_size,
+                        core::contracts::ListingQueryDirection::forward};
+                    while (true) {
+                        auto page = (*query)->range_page(request);
+                        if (!page) {
+                            log_listing_query_failure("instructions_in", page.error());
+                            break;
+                        }
+                        for (auto& record : page->records) {
+                            const auto address = record.instruction.key.address;
+                            const auto existing = selected.find(address);
+                            if (existing == selected.end()) {
+                                selected.emplace(
+                                    address,
+                                    std::pair{std::move(record.instruction), record.publication_sequence});
+                                continue;
+                            }
+                            if (record.publication_sequence > existing->second.second) {
+                                existing->second.first = std::move(record.instruction);
+                                existing->second.second = record.publication_sequence;
+                            }
+                        }
+                        request.offset += page->records.size();
+                        if (!page->has_more || page->records.empty())
+                            break;
+                    }
                 }
             }
         }

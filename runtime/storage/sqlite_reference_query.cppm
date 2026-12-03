@@ -546,7 +546,7 @@ private:
     /// @param addresses Addresses whose matching references are requested in input order.
     /// @param offset Zero-based page offset shared by every address.
     /// @param limit Maximum number of references copied for each address.
-    /// @return Aligned bounded pages, or the validation, SQLite, or row-decoding error.
+    /// @return Aligned bounded pages with exact per-address totals, including empty later pages, or an error.
     [[nodiscard]] core::Result<std::vector<core::ReferencePage>>
     pages(std::string_view direction, std::span<const core::Address> addresses, std::size_t offset,
           std::size_t limit, bool control_flow_only) const {
@@ -593,53 +593,80 @@ private:
             values.push_back(space_id->second);
             values.push_back(packed_reference_address_key(addresses[index].offset));
         }
-        sql += "), ranked AS (SELECT requested.ordinal, COUNT(*) OVER (PARTITION BY requested.ordinal) AS total_count, ";
-        sql += "ROW_NUMBER() OVER (PARTITION BY requested.ordinal ORDER BY r.order_sequence,r.order_index,r.entity_id) AS row_number, ";
-        sql += reference_query_detail::reference_columns();
         // Keep the bounded request set as the outer loop and force the composite address index for each lookup.
         // Without this join order SQLite may scan the entire references_projection table, even though each requested
         // address has an indexed source/target key. On GTA5 that planner choice made a 311-address batch take 8.5s;
         // indexed probes for the same addresses took under 8ms.
-        sql += " FROM requested CROSS JOIN references_projection AS r INDEXED BY ";
-        if (control_flow_only)
-            sql += direction == "source" ? "references_projection_source_flow_key "
-                                          : "references_projection_target_flow_key ";
-        else
-            sql += direction == "source" ? "references_projection_source_key "
-                                          : "references_projection_target_key ";
-        sql += "LEFT JOIN reference_address_spaces AS source_space ON source_space.space_id=r.source_space_id "
-               "LEFT JOIN reference_address_spaces AS target_space ON target_space.space_id=r.target_space_id "
-               "WHERE r.";
-        sql += direction;
-        sql += "_space_id=requested.space_id AND r.";
-        sql += direction;
-        sql += "_address_key=requested.address_key AND r.";
-        sql += direction;
-        sql += "_address_key<>X'' AND (r.set_id='' OR r.set_id=(SELECT active_set_id "
-               "FROM reference_scope_heads AS h WHERE h.producer_id=r.producer_id AND "
-               "h.resource_scope=r.resource_scope)) AND (r.kind<>? OR r.origin='user_defined')";
-        if (direction == "target" || control_flow_only)
-            sql += reference_query_detail::superseded_listing_flow_filter_sql();
-        if (control_flow_only) {
-            sql += " AND r.target_address_key<>X'' AND r.kind IN (";
-            sql += control_flow_reference_kind_values_sql();
-            sql.push_back(')');
+        const auto append_requested_reference_lookup = [&](bool include_address_space_names) {
+            sql += " FROM requested CROSS JOIN references_projection AS r INDEXED BY ";
+            if (control_flow_only)
+                sql += direction == "source" ? "references_projection_source_flow_key "
+                                              : "references_projection_target_flow_key ";
+            else
+                sql += direction == "source" ? "references_projection_source_key "
+                                              : "references_projection_target_key ";
+            if (include_address_space_names)
+                sql += "LEFT JOIN reference_address_spaces AS source_space ON source_space.space_id=r.source_space_id "
+                       "LEFT JOIN reference_address_spaces AS target_space ON target_space.space_id=r.target_space_id ";
+            sql += "WHERE r.";
+            sql += direction;
+            sql += "_space_id=requested.space_id AND r.";
+            sql += direction;
+            sql += "_address_key=requested.address_key AND r.";
+            sql += direction;
+            sql += "_address_key<>X'' AND (r.set_id='' OR r.set_id=(SELECT active_set_id "
+                   "FROM reference_scope_heads AS h WHERE h.producer_id=r.producer_id AND "
+                   "h.resource_scope=r.resource_scope)) AND (r.kind<>? OR r.origin='user_defined')";
+            if (direction == "target" || control_flow_only)
+                sql += reference_query_detail::superseded_listing_flow_filter_sql();
+            if (control_flow_only) {
+                sql += " AND r.target_address_key<>X'' AND r.kind IN (";
+                sql += control_flow_reference_kind_values_sql();
+                sql.push_back(')');
+            }
+        };
+
+        if (offset == 0U) {
+            // The common first page always carries a row for every non-empty bucket, so its window total is exact.
+            // Preserve this single-pass payload path; later pages use a narrow key CTE to retain totals for buckets
+            // that have no row at the requested offset.
+            sql += "), ranked AS (SELECT requested.ordinal,COUNT(*) OVER (PARTITION BY requested.ordinal) AS total_count, ";
+            sql += "ROW_NUMBER() OVER (PARTITION BY requested.ordinal ORDER BY r.order_sequence,r.order_index,r.entity_id) AS row_number, ";
+            sql += reference_query_detail::reference_columns();
+            append_requested_reference_lookup(true);
+            sql += ") SELECT ordinal,total_count,";
+            sql += reference_query_detail::reference_row_column_names();
+            sql += " FROM ranked WHERE row_number<=CAST(? AS INTEGER) ORDER BY ordinal,row_number;";
+        } else {
+            sql += "), matches AS MATERIALIZED (SELECT requested.ordinal,r.set_id,r.entity_id,r.order_sequence,r.order_index ";
+            append_requested_reference_lookup(false);
+            sql += "), ranked AS (SELECT ordinal,set_id,entity_id,order_sequence,order_index,"
+                   "ROW_NUMBER() OVER (PARTITION BY ordinal ORDER BY order_sequence,order_index,entity_id) AS row_number "
+                   "FROM matches), totals AS (SELECT ordinal,COUNT(*) AS total_count FROM matches GROUP BY ordinal) "
+                   "SELECT requested.ordinal,COALESCE(totals.total_count,0),COALESCE(ranked.row_number,0),";
+            sql += reference_query_detail::reference_columns();
+            // Materialize only bounded requested rows' identity/order columns for ranking. Fetch payload columns only
+            // for the selected page, and keep the exact bucket total even when that page has no reference row.
+            // query_text_rows binds page boundaries as TEXT, so cast them to keep numeric window ordering.
+            sql += " FROM requested LEFT JOIN totals ON totals.ordinal=requested.ordinal "
+                   "LEFT JOIN ranked ON ranked.ordinal=requested.ordinal AND ranked.row_number>CAST(? AS INTEGER) "
+                   "AND ranked.row_number<=CAST(? AS INTEGER) "
+                   "LEFT JOIN references_projection AS r ON r.set_id=ranked.set_id AND r.entity_id=ranked.entity_id "
+                   "LEFT JOIN reference_address_spaces AS source_space ON source_space.space_id=r.source_space_id "
+                   "LEFT JOIN reference_address_spaces AS target_space ON target_space.space_id=r.target_space_id "
+                   "ORDER BY requested.ordinal,ranked.row_number;";
         }
-        sql += ") SELECT ordinal,total_count,";
-        sql += reference_query_detail::reference_row_column_names();
-        // query_text_rows binds every argument as TEXT, while a window expression has no column affinity. Convert
-        // page boundaries explicitly so SQLite applies numeric ordering to row_number instead of storage-class order.
-        sql += " FROM ranked WHERE row_number>CAST(? AS INTEGER) AND row_number<=CAST(? AS INTEGER) "
-               "ORDER BY ordinal,row_number;";
         values.push_back(std::to_string(std::to_underlying(core::ReferenceKind::fallthrough)));
-        values.push_back(std::to_string(offset));
+        if (offset != 0U)
+            values.push_back(std::to_string(offset));
         values.push_back(std::to_string(offset + limit));
 
         const auto rows = connection_->query_parameter_rows(sql, values);
         if (!rows)
             return std::unexpected(rows.error());
         for (const auto& row : *rows) {
-            if (row.size() < 31U)
+            const auto required_columns = offset == 0U ? 31U : 32U;
+            if (row.size() < required_columns)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "SQLite reference batch returned an invalid row shape"));
             const auto ordinal = reference_query_detail::parse_unsigned(row[0U], "batch ordinal");
@@ -650,11 +677,14 @@ private:
                                        : !total    ? total.error()
                                                   : core::Error::make(core::DiagnosticCode::event_corrupt,
                                                                       "SQLite reference batch metadata is invalid"));
-            auto decoded = reference_query_detail::decode_reference(row, 2U);
-            if (!decoded)
-                return std::unexpected(decoded.error());
             auto& page = pages[static_cast<std::size_t>(*ordinal)];
             page.total_count = static_cast<std::size_t>(*total);
+            if (offset != 0U && row[2U] == "0")
+                continue;
+            const auto reference_columns_offset = offset == 0U ? 2U : 3U;
+            auto decoded = reference_query_detail::decode_reference(row, reference_columns_offset);
+            if (!decoded)
+                return std::unexpected(decoded.error());
             page.references.push_back(std::move(*decoded));
         }
         return pages;

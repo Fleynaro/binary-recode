@@ -68,11 +68,13 @@ validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& r
 /// @param read_set Analyzer-declared typed partition observations.
 /// @param query Fresh pinned query captured immediately before publication.
 /// @param snapshot Analysis snapshot whose immutable artifact and decoder providers were used for the run.
+/// @param allow_generated_source_revision_rebase Whether the caller proved all intervening events were generated-source metadata.
 /// @return Success only when every declared input still matches; stale or unsupported reads fail closed.
 [[nodiscard]] core::Result<void>
 validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& read_set,
                                        const core::contracts::IProjectQuery& query,
-                                       const core::contracts::AnalysisSnapshot& snapshot);
+                                       const core::contracts::AnalysisSnapshot& snapshot,
+                                       bool allow_generated_source_revision_rebase = false);
 
 } // namespace recode::runtime::analysis
 
@@ -535,7 +537,8 @@ validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& r
 [[nodiscard]] core::Result<void>
 validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& read_set,
                                        const core::contracts::IProjectQuery& query,
-                                       const core::contracts::AnalysisSnapshot& snapshot) {
+                                       const core::contracts::AnalysisSnapshot& snapshot,
+                                       bool allow_generated_source_revision_rebase) {
     telemetry::Span span{"analysis.external_read_set_currentness", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "analysis"};
     const auto canonical = core::contracts::analyzer_read_set_fingerprint(read_set);
@@ -543,7 +546,12 @@ validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& r
         span.fail(canonical.error(), "read_set_shape_validation");
         return std::unexpected(canonical.error());
     }
-    if (snapshot.revision != query.current_revision()) {
+    span.attribute("recode.analysis.read_set.snapshot_revision", static_cast<std::int64_t>(snapshot.revision.value));
+    span.attribute("recode.analysis.read_set.query_revision",
+                   static_cast<std::int64_t>(query.current_revision().value));
+    span.attribute("recode.analysis.read_set.generated_source_revision_rebase_allowed",
+                   allow_generated_source_revision_rebase);
+    if (snapshot.revision != query.current_revision() && !allow_generated_source_revision_rebase) {
         span.attribute("recode.analysis.read_set_status", "snapshot_revision_changed");
         span.fail("Analyzer providers and the publication query belong to different revisions");
         return std::unexpected(core::Error::make(

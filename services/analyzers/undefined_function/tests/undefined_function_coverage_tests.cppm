@@ -704,9 +704,9 @@ TEST(UndefinedFunctionCoverageTest, UsesProjectListingForPersistedCoverageWithou
     EXPECT_EQ(instruction_page_calls, 0U)
         << "incremental callbacks must not rescan the persisted Listing; the full scan is a finalization step";
     analyzer.analysis_ended(context, false);
-    EXPECT_EQ(instruction_page_calls, 2U)
-        << "finalization discovers reference candidates, creates CFG bodies outside the Listing callback, then scans "
-           "again to close residual coverage";
+    EXPECT_EQ(instruction_page_calls, 1U)
+        << "finalization discovers reference candidates and replays compact uncovered-instruction facts without "
+           "scanning the persisted Listing again";
 
     const Function* undefined_function = context.function_at(*entry);
     ASSERT_NE(undefined_function, nullptr);

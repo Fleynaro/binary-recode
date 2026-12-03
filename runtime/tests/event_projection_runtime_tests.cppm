@@ -1898,6 +1898,36 @@ TEST(RuntimeInfrastructureTest, ListingCompatibilityScanLoadsEachScopeOnlyOnce) 
             return {};
         }));
     EXPECT_EQ(compact_boundaries, decoded_boundaries);
+
+    // Sparse graph batches should reuse their one active scope instead of re-entering the range-page path per address.
+    core::AddressRangeSet sparse_addresses;
+    constexpr std::size_t sparse_address_count{200U};
+    for (std::size_t index{}; index < instruction_count; index += 3U) {
+        const auto address = first_address + index;
+        sparse_addresses.add(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, address},
+                                                core::Address{core::AddressSpaceId{"ram"}, address}});
+    }
+    const auto sparse_query = projection->pinned_snapshot();
+    ASSERT_NE(sparse_query, nullptr);
+    std::vector<core::Instruction> sparse_result;
+    std::size_t sparse_group_loads{};
+    std::size_t sparse_batch_spans{};
+    {
+        telemetry::SpanCaptureScope captured_spans;
+        sparse_result = sparse_query->instructions_in(sparse_addresses);
+        sparse_group_loads = static_cast<std::size_t>(std::ranges::count_if(
+            captured_spans.spans(), [](const auto& span) { return span.name == "storage.sqlite_listing_query.group_load"; }));
+        sparse_batch_spans = static_cast<std::size_t>(std::ranges::count_if(
+            captured_spans.spans(), [](const auto& span) { return span.name == "storage.sqlite_listing_query.multi_range"; }));
+    }
+    ASSERT_EQ(sparse_result.size(), sparse_address_count);
+    EXPECT_TRUE(std::ranges::is_sorted(sparse_result, {}, [](const core::Instruction& instruction) -> const core::Address& {
+        return instruction.key.address;
+    }));
+    EXPECT_EQ(sparse_group_loads, 1U);
+    EXPECT_EQ(sparse_batch_spans, 1U);
+    EXPECT_EQ(sparse_result.front().key.address.offset, first_address);
+    EXPECT_EQ(sparse_result.back().key.address.offset, first_address + 597U);
 }
 
 /// Verifies chunk publication order, deterministic retry identity, producer replacement, flow cleanup, and replay.
@@ -5289,19 +5319,116 @@ TEST(RuntimeInfrastructureTest, CommitHooksEnqueueBeforeEventLogAndReleaseOnlyAt
         successful_lifecycle.emplace_back("refresh_work_durable");
         return core::Result<void>{};
     };
-    successful_hooks.after_boundary = [&successful_lifecycle, &successful_projection](
-                                          std::string_view boundary) {
+    successful_hooks.after_boundary = [&successful_lifecycle, &successful_projection](std::string_view boundary) {
         EXPECT_EQ(boundary, "projection_visible");
         EXPECT_EQ(successful_projection->checkpoint().value, 1U);
         successful_lifecycle.emplace_back(boundary);
         return core::Result<void>{};
     };
     const auto successful_draft = make_symbol_draft();
-    const auto successful_commit = successful_coordinator.commit(
-        project, std::span{&successful_draft, 1U}, std::nullopt, std::move(successful_hooks));
+    const auto successful_commit = successful_coordinator.commit(project, std::span{&successful_draft, 1U},
+                                                                 std::nullopt, std::move(successful_hooks));
     ASSERT_TRUE(successful_commit) << (successful_commit ? "" : successful_commit.error().message);
     EXPECT_EQ(successful_lifecycle, (std::vector<std::string>{"refresh_work_durable", "projection_visible"}));
+}
 
+/// Verifies bounded event-history inspection uses its project/revision index and rejects mixed-input revision gaps.
+TEST(RuntimeInfrastructureTest, AnalysisRevisionRebaseAcceptsOnlyGeneratedSourceEvents) {
+    ScopedProjectionTestDirectories cleanup;
+    const auto directory = temporary_project_path("analysis-revision-rebase");
+    cleanup.track(directory);
+    const core::ProjectId project{"analysis-revision-rebase-project"};
+    const core::CorrelationId correlation{"analysis-revision-rebase-correlation"};
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log) << (log ? "" : log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        directory / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *log);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+
+    core::GeneratedSourceFile generated_file;
+    generated_file.id = "analysis-rebase-header";
+    generated_file.relative_path = "analysis-rebase.h";
+    generated_file.kind = core::GeneratedSourceFileKind::header;
+    const auto generated_file_event =
+        core::events::generated_source_file_state_changed(project, generated_file, correlation, true);
+    const auto generated_commit = coordinator.commit(project, std::span{&generated_file_event, 1U});
+    ASSERT_TRUE(generated_commit) << (generated_commit ? "" : generated_commit.error().message);
+
+    const auto source_only_types =
+        projection_store->event_types_between(project, core::Revision{0U}, core::Revision{1U}, 4096U);
+    ASSERT_TRUE(source_only_types) << (source_only_types ? "" : source_only_types.error().message);
+    EXPECT_EQ(*source_only_types, (std::vector<std::string>{"GeneratedSourceFileStateChanged"}));
+    {
+        auto connection = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+        ASSERT_TRUE(connection) << (connection ? "" : connection.error().message);
+        const std::vector<std::string> plan_parameters{project.value(), std::string(20U, '0'), std::string(20U, '9'),
+                                                       "16"};
+        const auto plan =
+            (*connection)
+                ->query_text_rows(
+                    "EXPLAIN QUERY PLAN SELECT sequence_key,event_type FROM event_history WHERE project_id=? "
+                    "AND sequence_key>? AND sequence_key<=? ORDER BY sequence_key ASC LIMIT ?;",
+                    plan_parameters);
+        ASSERT_TRUE(plan) << (plan ? "" : plan.error().message);
+        EXPECT_TRUE(std::ranges::any_of(*plan, [](const auto& row) {
+            return !row.empty() && row.back().find("event_history_recent") != std::string::npos;
+        }));
+    }
+
+    projections::ProjectionCommitHooks safe_rebase;
+    safe_rebase.rebase_revision = [projection_store, project](core::Revision expected, core::Revision current) {
+        const auto types = projection_store->event_types_between(project, expected, current, 4096U);
+        if (!types)
+            return core::Result<bool>{std::unexpected(types.error())};
+        return core::Result<bool>{!types->empty() && std::ranges::all_of(*types, [](const auto& type) {
+            return type == "GeneratedSourceFileStateChanged";
+        })};
+    };
+    core::Symbol safe_symbol;
+    safe_symbol.id = core::EntityId{"analysis-rebase-safe-symbol"};
+    safe_symbol.name = "safe_rebase";
+    safe_symbol.source = core::SymbolSource::analysis;
+    const auto safe_symbol_event = core::events::symbol_state_changed(project, safe_symbol, correlation);
+    const auto rebased_commit =
+        coordinator.commit(project, std::span{&safe_symbol_event, 1U}, core::Revision{0U}, safe_rebase);
+    ASSERT_TRUE(rebased_commit) << (rebased_commit ? "" : rebased_commit.error().message);
+    EXPECT_EQ(rebased_commit->committed_revision.value, 2U);
+
+    generated_file.id = "analysis-rebase-second-header";
+    generated_file.relative_path = "analysis-rebase-second.h";
+    const auto second_generated_event =
+        core::events::generated_source_file_state_changed(project, generated_file, correlation, true);
+    const auto second_generated_commit = coordinator.commit(project, std::span{&second_generated_event, 1U});
+    ASSERT_TRUE(second_generated_commit) << (second_generated_commit ? "" : second_generated_commit.error().message);
+    core::Symbol changed_input_symbol;
+    changed_input_symbol.id = core::EntityId{"analysis-rebase-input-symbol"};
+    changed_input_symbol.name = "changed_input";
+    changed_input_symbol.source = core::SymbolSource::analysis;
+    const auto changed_input_event = core::events::symbol_state_changed(project, changed_input_symbol, correlation);
+    const auto changed_input_commit = coordinator.commit(project, std::span{&changed_input_event, 1U});
+    ASSERT_TRUE(changed_input_commit) << (changed_input_commit ? "" : changed_input_commit.error().message);
+
+    const auto mixed_types =
+        projection_store->event_types_between(project, core::Revision{2U}, core::Revision{4U}, 4096U);
+    ASSERT_TRUE(mixed_types) << (mixed_types ? "" : mixed_types.error().message);
+    ASSERT_EQ(mixed_types->size(), 2U);
+    EXPECT_EQ(mixed_types->front(), "GeneratedSourceFileStateChanged");
+    EXPECT_EQ(mixed_types->back(), "SymbolStateChanged");
+    core::Symbol rejected_symbol;
+    rejected_symbol.id = core::EntityId{"analysis-rebase-rejected-symbol"};
+    rejected_symbol.name = "must_not_commit";
+    rejected_symbol.source = core::SymbolSource::analysis;
+    const auto rejected_event = core::events::symbol_state_changed(project, rejected_symbol, correlation);
+    const auto rejected_commit =
+        coordinator.commit(project, std::span{&rejected_event, 1U}, core::Revision{2U}, safe_rebase);
+    ASSERT_FALSE(rejected_commit);
+    EXPECT_EQ(rejected_commit.error().code, core::DiagnosticCode::conflict);
+    const auto final_revision = (*log)->last_revision(project);
+    ASSERT_TRUE(final_revision);
+    EXPECT_EQ(final_revision->value, 4U);
 }
 
 /// Verifies homogeneous function batches write only the latest current indexes while retaining every event.

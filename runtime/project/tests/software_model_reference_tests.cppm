@@ -393,6 +393,56 @@ TEST(SoftwareModelReferenceProjection, LiveQueryFacadeReadsCurrentRowsAcrossProj
     EXPECT_EQ((*source_pages)[1U].references.front().kind, core::ReferenceKind::unconditional_call);
 }
 
+/// Verifies a batched reference page retains exact totals for addresses with no rows at the requested offset.
+TEST(SoftwareModelReferenceProjection, BatchedOutgoingPagesRetainTotalsForEmptyLaterPages) {
+    constexpr std::string_view producer{"legacy.data-scalar-reference-profile"};
+    const auto project = core::ProjectId{"batched-reference-empty-later-page-project"};
+    const auto ram = core::AddressSpaceId{"ram"};
+    const auto busy_source = core::Address{ram, 0x7400U};
+    const auto sparse_source = core::Address{ram, 0x7500U};
+    std::vector<core::Reference> references;
+    references.reserve(19U);
+    for (std::uint32_t index{}; index < 18U; ++index) {
+        references.push_back(make_analyzer_reference(
+            "batched-reference-empty-later-page", producer, busy_source,
+            core::Address{ram, 0x8000U + index}, core::ReferenceKind::data, core::ReferenceAccess::read,
+            std::nullopt));
+    }
+    references.push_back(make_analyzer_reference(
+        "batched-reference-empty-later-page", producer, sparse_source, core::Address{ram, 0x9000U},
+        core::ReferenceKind::data, core::ReferenceAccess::read, std::nullopt));
+    const auto draft = core::events::analyzer_reference_set_state_changed(
+        project, "batched-reference-empty-later-page", std::string{producer}, "legacy-reference-profile.v1:test",
+        "readset-empty-later-page", references, core::CorrelationId{"empty-later-page-reference-batch"});
+    ASSERT_TRUE(draft) << (draft ? "" : draft.error().message);
+
+    const auto directory = reference_test_directory("empty-later-page-batch");
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    projections::SoftwareModelProjection projection{project, projection_store};
+    const auto event = commit_envelope(std::move(*draft), 1U);
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, event));
+
+    const auto query = projection_store->reference_query();
+    ASSERT_NE(query, nullptr);
+    const std::array sources{busy_source, sparse_source};
+    const auto first_page = query->pages_from(sources, 0U, 16U);
+    ASSERT_TRUE(first_page);
+    ASSERT_EQ(first_page->size(), sources.size());
+    EXPECT_EQ((*first_page)[0U].total_count, 18U);
+    EXPECT_EQ((*first_page)[0U].references.size(), 16U);
+    EXPECT_EQ((*first_page)[1U].total_count, 1U);
+    EXPECT_EQ((*first_page)[1U].references.size(), 1U);
+
+    const auto later_page = query->pages_from(sources, 16U, 16U);
+    ASSERT_TRUE(later_page);
+    ASSERT_EQ(later_page->size(), sources.size());
+    EXPECT_EQ((*later_page)[0U].total_count, 18U);
+    EXPECT_EQ((*later_page)[0U].references.size(), 2U);
+    EXPECT_EQ((*later_page)[1U].total_count, 1U);
+    EXPECT_TRUE((*later_page)[1U].references.empty());
+}
+
 /// Verifies incoming Listing previews return bounded counts and the first eight references in stable event order.
 TEST(SoftwareModelReferenceProjection, BatchedTargetPreviewsReturnBoundedCountsAndStableTopEight) {
     const auto project = core::ProjectId{"target-reference-preview-project"};

@@ -506,6 +506,7 @@ public:
             span.attribute("recode.storage.object.zstd_compression_level",
                            static_cast<std::int64_t>(options_.zstd_compression_level));
 
+        const auto write_started = std::chrono::steady_clock::now();
         const auto staging_directory = create_staging_directory();
         if (!staging_directory)
             return std::unexpected(fail(span, "write_stream", "create_staging_directory", staging_directory.error()));
@@ -519,6 +520,10 @@ public:
                                                        static_cast<std::int64_t>(cleanup_error.value())}});
         if (!write_result)
             return std::unexpected(write_result.error());
+        const auto write_duration_ms = std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() - write_started)
+                                           .count();
+        span.attribute("recode.storage.object.write_duration_ms", write_duration_ms);
         span.attribute("recode.storage.object.byte_length",
                        bounded_metric(write_result->reference.byte_length));
         span.attribute("recode.storage.object.segment_count", bounded_metric(write_result->segment_count));
@@ -533,6 +538,9 @@ public:
                                                    std::string{detail::codec_name(write_result->codec)}},
                                   telemetry::Field{"recode.storage.object.byte_length",
                                                    bounded_metric(write_result->reference.byte_length)},
+                                  telemetry::Field{"recode.storage.object.stored_byte_length",
+                                                   bounded_metric(write_result->stored_byte_length)},
+                                  telemetry::Field{"recode.storage.object.write_duration_ms", write_duration_ms},
                                   telemetry::Field{"recode.storage.object.segment_count",
                                                    bounded_metric(write_result->segment_count)},
                                   telemetry::Field{"recode.storage.object.reused_existing",

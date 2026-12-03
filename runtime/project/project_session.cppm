@@ -9191,7 +9191,7 @@ public:
         // Event drafts must pass through this session's coordinator so revision updates stay serialized.
         const auto commit_callback = [this](std::span<const core::events::EventDraft> drafts,
                                             std::optional<core::Revision> expected) {
-            return commit_chunked(drafts, expected);
+            return commit_chunked(drafts, expected, {}, {}, true);
         };
         // Entry/export bodies use the decoder callback after the loader installs the project's Sleigh instance.
         const auto decode_entry_callback = [this](core::Address entry, const core::CorrelationId& correlation,
@@ -9292,7 +9292,10 @@ public:
                 config_, state_, next_operation_, *log_, scheduler_, architecture_, projection_, decoder_,
                 std::move(selected_options), operation_id, span, unlock_commit_lane, relock_commit_lane,
                 commit_callback, memory_provider_factory, std::move(trigger_batch), include_legacy_profile, 0U, operation,
-                std::move(progress_handler), object_store_, &legacy_pe_image_cache_);
+                std::move(progress_handler), object_store_, &legacy_pe_image_cache_,
+                [this](core::Revision after, core::Revision through) {
+                    return generated_source_events_only(after, through);
+                });
         } catch (const std::exception& error) {
             if (!lock.owns_lock())
                 lock.lock();
@@ -11955,7 +11958,8 @@ private:
     [[nodiscard]] core::Result<core::contracts::ChunkedCommitSummary>
     commit_chunked(std::span<const core::events::EventDraft> drafts, std::optional<core::Revision> expected,
                    std::vector<decompilation_index::DependencyKey> refresh_keys = {},
-                   std::vector<std::string> direct_refresh_functions = {}) {
+                   std::vector<std::string> direct_refresh_functions = {},
+                   bool allow_generated_source_revision_rebase = false) {
         telemetry::Span span{"project.event_commit_chunked", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "event_bus"};
         span.attribute("recode.project.id", config_.id.value());
@@ -11972,6 +11976,24 @@ private:
             return std::unexpected(error);
         }
         projections::ProjectionCommitHooks hooks;
+        if (allow_generated_source_revision_rebase) {
+            hooks.rebase_revision = [this](core::Revision original, core::Revision current) {
+                const auto safe = generated_source_events_only(original, current);
+                if (safe && *safe) {
+                    telemetry::log(
+                        telemetry::Severity::info, "analysis",
+                        "Analysis commit rebased over generated-source state events",
+                        std::array{telemetry::Field{"recode.project.id", config_.id.value()},
+                                   telemetry::Field{"recode.project.revision.original_expected",
+                                                    static_cast<std::int64_t>(original.value)},
+                                   telemetry::Field{"recode.project.revision.rebased_to",
+                                                    static_cast<std::int64_t>(current.value)},
+                                   telemetry::Field{"recode.project.revision.intervening_event_count",
+                                                    static_cast<std::int64_t>(current.value - original.value)}});
+                }
+                return safe;
+            };
+        }
         struct NameRefreshImpact final {
             std::vector<decompilation_index::DependencyKey> keys;
             std::vector<std::string> direct_functions;
@@ -12082,6 +12104,24 @@ private:
                        static_cast<std::int64_t>(committed->committed_event_count));
         span.result("published");
         return committed;
+    }
+
+    /// Confirms a small contiguous revision interval contains only derived source-file state events.
+    /// @param after Exclusive revision at the start of the inspected interval.
+    /// @param through Inclusive revision at its end.
+    /// @return True when every intervening event is a generated-source update; false when not safely bounded.
+    [[nodiscard]] core::Result<bool> generated_source_events_only(core::Revision after,
+                                                                  core::Revision through) const {
+        constexpr std::uint64_t maximum_intervening_events{4096U};
+        if (through.value <= after.value || through.value - after.value > maximum_intervening_events)
+            return false;
+        const auto event_types = projection_store_->event_types_between(
+            config_.id, after, through, static_cast<std::size_t>(maximum_intervening_events));
+        if (!event_types)
+            return std::unexpected(event_types.error());
+        return !event_types->empty() && std::ranges::all_of(*event_types, [](const auto& event_type) {
+                   return event_type == "GeneratedSourceFileStateChanged";
+               });
     }
 
     /// Decodes a bounded entry-point window using the canonical Sleigh service.

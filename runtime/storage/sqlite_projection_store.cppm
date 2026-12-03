@@ -8997,14 +8997,95 @@ public:
         return regions;
     }
 
+    /// Reads a bounded contiguous interval of event kinds from the indexed project history.
+    /// @param project Project identity whose event history is inspected.
+    /// @param after Exclusive revision at the start of the interval.
+    /// @param through Inclusive revision at the end of the interval.
+    /// @param maximum_events Hard cap on returned event kinds.
+    /// @return Ordered event kinds when the interval is complete and within the cap.
+    [[nodiscard]] core::Result<std::vector<std::string>> event_types_between(const core::ProjectId& project,
+                                                                             core::Revision after,
+                                                                             core::Revision through,
+                                                                             std::size_t maximum_events) const {
+        constexpr std::size_t hard_maximum_events{4096U};
+        telemetry::Span span{"storage.sqlite_event_log_index.event_types_between", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project.value());
+        span.attribute("recode.project.revision.after", static_cast<std::int64_t>(after.value));
+        span.attribute("recode.project.revision.through", static_cast<std::int64_t>(through.value));
+        span.attribute("recode.storage.event_history.maximum_rows", static_cast<std::int64_t>(maximum_events));
+        if (!connection_ || !project_ || *project_ != project || through.value <= after.value || maximum_events == 0U ||
+            maximum_events > hard_maximum_events) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Event-history interval requires an open project and a bounded range");
+            span.fail(error, "validate_interval");
+            return std::unexpected(error);
+        }
+        if (through.value - after.value > maximum_events) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Event-history interval exceeds its bounded inspection limit");
+            span.attribute("recode.storage.event_history.result", "over_limit");
+            span.fail(error, "validate_interval_size");
+            return std::unexpected(error);
+        }
+        const std::vector<std::string> values{project.value(), padded_decimal(after.value),
+                                              padded_decimal(through.value),
+                                              std::to_string(static_cast<std::uint64_t>(maximum_events) + 1U)};
+        const auto rows = connection_->query_text_rows(
+            "SELECT sequence_key,event_type FROM event_history WHERE project_id=? AND sequence_key>? "
+            "AND sequence_key<=? ORDER BY sequence_key ASC LIMIT ?;",
+            values);
+        if (!rows) {
+            span.fail(rows.error(), "query_event_types");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > maximum_events) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Event-history interval exceeds its bounded inspection limit");
+            span.attribute("recode.storage.event_history.result", "over_limit");
+            span.fail(error, "validate_interval_size");
+            return std::unexpected(error);
+        }
+        std::vector<std::string> event_types;
+        event_types.reserve(rows->size());
+        auto expected_sequence = after.value;
+        for (const auto& row : *rows) {
+            if (row.size() != 2U || row[1].empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "SQLite event-history interval has a malformed row");
+                span.fail(error, "validate_event_history_row");
+                return std::unexpected(error);
+            }
+            const auto sequence = parse_decimal(row[0]);
+            if (expected_sequence == std::numeric_limits<std::uint64_t>::max() || !sequence ||
+                *sequence != expected_sequence + 1U) {
+                const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "SQLite event-history interval is not contiguous");
+                span.fail(error, "validate_event_history_sequence");
+                return std::unexpected(error);
+            }
+            expected_sequence = *sequence;
+            event_types.push_back(row[1]);
+        }
+        if (expected_sequence != through.value) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "SQLite event-history interval does not reach the requested revision");
+            span.fail(error, "validate_event_history_head");
+            return std::unexpected(error);
+        }
+        span.attribute("recode.storage.event_history.returned_rows", static_cast<std::int64_t>(event_types.size()));
+        span.result("loaded");
+        return event_types;
+    }
+
     /// Reads one bounded, newest-first page from the project history index using an immutable sequence watermark.
     /// @param filter Validated server-side query and exact facet/cursor constraints.
     /// @return Matching summary rows and the next exclusive sequence, or an SQLite/history validation error.
     [[nodiscard]] core::Result<core::events::EventHistoryPage>
     event_history_page(const core::events::EventHistoryFilter& filter) const {
         if (!connection_ || !project_)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                     "SQLite project history is not open"));
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::projection_failure, "SQLite project history is not open"));
         const auto patterns = make_search_patterns(filter.query);
         if (!patterns)
             return std::unexpected(patterns.error());

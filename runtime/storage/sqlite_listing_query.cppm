@@ -20,6 +20,11 @@ export namespace recode::runtime::storage {
 namespace core = recode::core;
 namespace contracts = recode::core::contracts;
 
+/// Maximum exact or look-behind address ranges accepted by the sparse Listing range-batch path.
+inline constexpr std::size_t maximum_listing_range_batch_count{512U};
+/// Maximum combined address coverage read by one sparse Listing range batch (16 KiB).
+inline constexpr std::uint64_t maximum_listing_range_batch_bytes{16ULL * 1024ULL};
+
 namespace sqlite_listing_query_detail {
 
 /// Parses an unsigned decimal SQLite value without accepting signs, empty values, or trailing text.
@@ -1147,6 +1152,218 @@ public:
         result.has_more = range.offset + result.records.size() < total;
         if (const auto valid = contracts::validate_listing_query_page(result, range.offset, range.limit); !valid)
             return fail(valid.error(), "validate_range_result");
+        return result;
+    }
+
+    /// Reads a bounded set of sparse instruction ranges while loading each referenced scope group once.
+    /// @param ranges Address ranges from an AddressRangeSet.
+    /// @param cancellation Cooperative stop request checked between scope groups and matching records.
+    /// @param access Cache policy for the one-at-a-time scope groups read by this batch.
+    /// @return Newest effective instruction per address, sorted by address; broad reads must use range_page instead.
+    /// @remarks The batch accepts at most 512 ranges and 16 KiB total address coverage. It processes one scope group
+    /// at a time and returns at most one decoded instruction per covered address; the existing scope LRU remains
+    /// responsible for bounded retention.
+    [[nodiscard]] core::Result<std::vector<contracts::ListingQueryRecord>>
+    instructions_in_ranges(std::span<const core::AddressRange> ranges, std::stop_token cancellation = {},
+                           contracts::QueryAccessPattern access = contracts::QueryAccessPattern::interactive) const {
+        using AddressInterval = std::pair<std::uint64_t, std::uint64_t>;
+        using ScopeKey = std::pair<std::string, std::uint64_t>;
+        constexpr std::size_t maximum_scope_count{1024U};
+        if (ranges.size() > maximum_listing_range_batch_count)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Sparse Listing range batch exceeds the 512-range bound"));
+        if (ranges.empty())
+            return std::vector<contracts::ListingQueryRecord>{};
+
+        std::map<ScopeKey, std::vector<AddressInterval>> ranges_by_scope;
+        std::uint64_t requested_byte_count{};
+        const auto scope_size = static_cast<std::uint64_t>(listing::instruction_chunk_scope_size);
+        for (const core::AddressRange& range : ranges) {
+            if (range.start.space != range.end.space || range.start.offset > range.end.offset)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Sparse Listing range batch contains an invalid address interval"));
+            const std::uint64_t distance = range.end.offset - range.start.offset;
+            if (distance >= maximum_listing_range_batch_bytes)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Sparse Listing range batch exceeds the 16 KiB address-coverage bound"));
+            const std::uint64_t byte_count = distance + 1U;
+            if (byte_count > maximum_listing_range_batch_bytes - requested_byte_count)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Sparse Listing range batch exceeds the 16 KiB address-coverage bound"));
+            requested_byte_count += byte_count;
+
+            const std::uint64_t last_scope = range.end.offset - range.end.offset % scope_size;
+            std::uint64_t scope_start = range.start.offset - range.start.offset % scope_size;
+            for (;;) {
+                const std::uint64_t scope_end =
+                    scope_start > std::numeric_limits<std::uint64_t>::max() - (scope_size - 1U)
+                        ? std::numeric_limits<std::uint64_t>::max()
+                        : scope_start + scope_size - 1U;
+                const ScopeKey key{range.start.space.name(), scope_start};
+                ranges_by_scope[key].emplace_back(std::max(range.start.offset, scope_start),
+                                                  std::min(range.end.offset, scope_end));
+                if (ranges_by_scope.size() > maximum_scope_count)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "Sparse Listing range batch exceeds the 1024-scope bound"));
+                if (scope_start == last_scope)
+                    break;
+                if (scope_start > std::numeric_limits<std::uint64_t>::max() - scope_size)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "Sparse Listing range batch scope arithmetic overflowed"));
+                scope_start += scope_size;
+            }
+        }
+
+        // AddressRangeSet inputs are already normalized, but merging clipped intervals also handles callers that
+        // supply adjacent scope-crossing ranges directly and guarantees each candidate record is visited once.
+        for (auto& [scope, intervals] : ranges_by_scope) {
+            static_cast<void>(scope);
+            std::ranges::sort(intervals);
+            std::vector<AddressInterval> merged;
+            merged.reserve(intervals.size());
+            for (const AddressInterval interval : intervals) {
+                if (merged.empty()) {
+                    merged.push_back(interval);
+                    continue;
+                }
+                auto& previous = merged.back();
+                const bool overlaps = interval.first <= previous.second;
+                const bool adjacent = previous.second != std::numeric_limits<std::uint64_t>::max() &&
+                                      interval.first == previous.second + 1U;
+                if (overlaps || adjacent)
+                    previous.second = std::max(previous.second, interval.second);
+                else
+                    merged.push_back(interval);
+            }
+            intervals = std::move(merged);
+        }
+
+        const bool capture_batch_span = ranges.size() >= 16U;
+        std::optional<telemetry::Span> batch_span;
+        if (capture_batch_span)
+            batch_span.emplace("storage.sqlite_listing_query.multi_range", telemetry::current_operation_id(),
+                               telemetry::SpanKind::internal, "storage");
+        const auto started = std::chrono::steady_clock::now();
+        std::uint64_t visited_record_count{};
+        std::size_t loaded_scope_count{};
+        std::map<core::Address, contracts::ListingQueryRecord> selected;
+
+        std::scoped_lock lock(cache_mutex_);
+        for (const auto& [scope, intervals] : ranges_by_scope) {
+            if (cancellation.stop_requested()) {
+                const auto error = sqlite_listing_query_detail::cancelled_error();
+                if (batch_span)
+                    batch_span->result("cancelled");
+                return std::unexpected(error);
+            }
+            const auto ranked_scope = next_candidate_scope(scope.first, scope.second,
+                                                            contracts::ListingQueryDirection::forward, true);
+            if (!ranked_scope) {
+                if (batch_span)
+                    batch_span->result("scope_lookup_failed");
+                return std::unexpected(ranked_scope.error());
+            }
+            if (!*ranked_scope || (**ranked_scope).address_space != scope.first ||
+                (**ranked_scope).scope_start != scope.second)
+                continue;
+            auto manifest = load_scope_manifest(scope.first, scope.second, cancellation);
+            if (!manifest) {
+                if (batch_span)
+                    batch_span->result("scope_manifest_failed");
+                return std::unexpected(manifest.error());
+            }
+            if (manifest->empty()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Candidate rank references a scope with no active publications");
+                if (batch_span)
+                    batch_span->result("scope_manifest_empty");
+                return std::unexpected(error);
+            }
+            auto cached = load_group(*manifest, 0U, manifest->size() - 1U, cancellation, access);
+            if (!cached) {
+                if (batch_span)
+                    batch_span->result("scope_group_load_failed");
+                return std::unexpected(cached.error());
+            }
+            if ((**cached).records.size() != (**ranked_scope).candidate_rows) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Listing candidate rank disagrees with its active scope");
+                if (batch_span)
+                    batch_span->result("scope_candidate_count_mismatch");
+                return std::unexpected(error);
+            }
+            ++loaded_scope_count;
+            CachedGroup& group = **cached;
+            const auto record_address = [&](const RecordReference& reference) {
+                return SqliteListingQuery::record_address(group, reference);
+            };
+            for (const AddressInterval interval : intervals) {
+                const auto first_record = std::lower_bound(
+                    group.records.begin(), group.records.end(), interval.first,
+                    [&](const RecordReference& reference, std::uint64_t address) {
+                        return record_address(reference) < address;
+                    });
+                const auto after_last_record = std::upper_bound(
+                    first_record, group.records.end(), interval.second,
+                    [&](std::uint64_t address, const RecordReference& reference) {
+                        return address < record_address(reference);
+                    });
+                for (auto record = first_record; record != after_last_record; ++record) {
+                    if (cancellation.stop_requested()) {
+                        const auto error = sqlite_listing_query_detail::cancelled_error();
+                        if (batch_span)
+                            batch_span->result("cancelled");
+                        return std::unexpected(error);
+                    }
+                    ++visited_record_count;
+                    auto decoded = decode_record(group, *record, access);
+                    if (!decoded) {
+                        if (batch_span)
+                            batch_span->result("record_decode_failed");
+                        return std::unexpected(decoded.error());
+                    }
+                    const core::Address address = decoded->instruction.key.address;
+                    const auto previous = selected.find(address);
+                    if (previous == selected.end() ||
+                        decoded->publication_sequence > previous->second.publication_sequence)
+                        selected.insert_or_assign(address, std::move(*decoded));
+                }
+            }
+        }
+
+        std::vector<contracts::ListingQueryRecord> result;
+        result.reserve(selected.size());
+        for (auto& [address, record] : selected) {
+            static_cast<void>(address);
+            result.push_back(std::move(record));
+        }
+        if (batch_span) {
+            const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - started)
+                                        .count();
+            batch_span->attribute("recode.listing.multi_range.range_count",
+                                  static_cast<std::int64_t>(ranges.size()));
+            batch_span->attribute("recode.listing.multi_range.requested_byte_count",
+                                  static_cast<std::int64_t>(requested_byte_count));
+            batch_span->attribute("recode.listing.multi_range.scope_count",
+                                  static_cast<std::int64_t>(ranges_by_scope.size()));
+            batch_span->attribute("recode.listing.multi_range.loaded_scope_count",
+                                  static_cast<std::int64_t>(loaded_scope_count));
+            batch_span->attribute("recode.listing.multi_range.visited_record_count",
+                                  static_cast<std::int64_t>(visited_record_count));
+            batch_span->attribute("recode.listing.multi_range.returned_instruction_count",
+                                  static_cast<std::int64_t>(result.size()));
+            batch_span->attribute("recode.listing.multi_range.elapsed_us", static_cast<std::int64_t>(elapsed_us));
+            batch_span->result("completed");
+        }
         return result;
     }
 

@@ -701,7 +701,25 @@ public:
         legacy::AutoAnalysisManager legacy_manager(legacy_context);
         legacy_manager.register_builtin_analyzers();
         legacy_manager.set_progress_handler(report_progress);
+        const auto analyzer_execution_started = std::chrono::steady_clock::now();
         const auto legacy_result = legacy_manager.analyze();
+        const auto analyzer_execution_duration_ms = std::chrono::duration<double, std::milli>(
+                                                        std::chrono::steady_clock::now() - analyzer_execution_started)
+                                                        .count();
+        span.attribute("recode.analysis.legacy_manager_duration_ms", analyzer_execution_duration_ms);
+        span.attribute("recode.analysis.legacy_manager_instruction_count",
+                       static_cast<std::int64_t>(legacy_context.instructions().size()));
+        span.attribute("recode.analysis.legacy_manager_function_count",
+                       static_cast<std::int64_t>(legacy_context.functions().size()));
+        telemetry::log(
+            telemetry::Severity::info, "analysis", "Compatibility analyzer callbacks completed",
+            std::array{telemetry::Field{"recode.analysis.legacy_manager_duration_ms", analyzer_execution_duration_ms},
+                       telemetry::Field{"recode.analysis.legacy_manager_instruction_count",
+                                        static_cast<std::int64_t>(legacy_context.instructions().size())},
+                       telemetry::Field{"recode.analysis.legacy_manager_function_count",
+                                        static_cast<std::int64_t>(legacy_context.functions().size())},
+                       telemetry::Field{"recode.analysis.legacy_manager_callback_count",
+                                        static_cast<std::int64_t>(legacy_result.executed_analyzers.size())}});
         report_progress(legacy::AnalysisProgressSnapshot{
             .phase = legacy::AnalysisProgressPhase::finalizing,
             .stage = "preparing_analysis_results",
@@ -2016,6 +2034,9 @@ public:
             std::uint64_t preserved_instruction_count{};
             std::uint64_t added_instruction_count{};
             std::uint64_t changed_instruction_count{};
+            std::uint64_t fast_primary_difference_count{};
+            std::uint64_t full_payload_comparison_count{};
+            double chunk_publication_duration_ms{};
             std::uint64_t owner_mismatch_count{};
             std::uint64_t unchanged_scope_count{};
             std::optional<std::uint64_t> first_changed_instruction_address;
@@ -2025,6 +2046,7 @@ public:
             std::optional<std::string> first_mismatched_candidate;
             telemetry::Span chunk_span{"analysis.legacy_listing_chunks", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "analysis"};
+            const auto reconciliation_started = std::chrono::steady_clock::now();
             if (!snapshot.query) {
                 const auto error = core::Error::make(
                     core::DiagnosticCode::resource_unavailable,
@@ -2108,9 +2130,13 @@ public:
                     core::AddressSpaceId{"ram"}, module_id, scope_start, scope_end, std::string{listing_producer},
                     std::string{listing_candidate}, effective_primary_sha256,
                     legacy_context.decoder_specification_fingerprint()};
+                const auto chunk_publication_started = std::chrono::steady_clock::now();
                 auto event = listing::publish_instruction_chunk(
                     *object_store, config.id, header, scope_instructions,
                     replacement_semantics, correlation);
+                chunk_publication_duration_ms += std::chrono::duration<double, std::milli>(
+                                                     std::chrono::steady_clock::now() - chunk_publication_started)
+                                                     .count();
                 if (!event)
                     return std::unexpected(event.error());
                 // The event remains in the normal session commit batch; publishing the object first makes it safe to
@@ -2144,7 +2170,8 @@ public:
                 std::string decoded_operand_context;
                 std::string persisted_operand_context;
             };
-            const auto differing_listing_fields = [](std::string_view left, std::string_view right) {
+            const auto differing_listing_fields = [](std::string_view left, std::string_view right,
+                                                     std::size_t maximum_difference_count) {
                 const auto bounded_segment = [](std::string_view segment) {
                     constexpr std::size_t maximum_diagnostic_segment_length{192U};
                     if (segment.size() <= maximum_diagnostic_segment_length)
@@ -2191,6 +2218,8 @@ public:
                             differences.push_back(ListingPayloadDifference{"<payload_length_or_field_order>",
                                                                            bounded_segment(left_segment),
                                                                            bounded_segment(right_segment), {}, {}});
+                            if (differences.size() >= maximum_difference_count)
+                                return differences;
                             left_offset = left_segment_end;
                             right_offset = right_segment_end;
                             continue;
@@ -2211,11 +2240,16 @@ public:
                             left_field.starts_with("operand.") && left_field.find(".object.") != std::string_view::npos &&
                             left_field.ends_with(".value");
                         if (left_field != right_field ||
-                            (left_field != "pcode_count" && !derived_hash_object_value))
+                            (left_field != "pcode_count" && !derived_hash_object_value)) {
+                            const bool retain_operand_context = differences.size() + 1U < maximum_difference_count;
                             differences.push_back(ListingPayloadDifference{
                                 left_field == right_field ? std::string{left_field} : "<field_order>",
                                 bounded_segment(left_segment), bounded_segment(right_segment),
-                                operand_context(left, left_field), operand_context(right, right_field)});
+                                retain_operand_context ? operand_context(left, left_field) : std::string{},
+                                retain_operand_context ? operand_context(right, right_field) : std::string{}});
+                            if (differences.size() >= maximum_difference_count)
+                                return differences;
+                        }
                     }
                     left_offset = left_segment_end;
                     right_offset = right_segment_end;
@@ -2225,6 +2259,17 @@ public:
                                                                    bounded_segment(left.substr(left_offset)),
                                                                    bounded_segment(right.substr(right_offset)), {}, {}});
                 return differences;
+            };
+            const auto has_fast_primary_difference = [](const core::Instruction& decoded,
+                                                        const core::Instruction& persisted) {
+                return decoded.key != persisted.key || decoded.length != persisted.length ||
+                       decoded.bytes != persisted.bytes || decoded.mnemonic != persisted.mnemonic ||
+                       decoded.assembly != persisted.assembly || decoded.instruction_mask != persisted.instruction_mask ||
+                       decoded.architecture != persisted.architecture || decoded.flow.kind != persisted.flow.kind ||
+                       decoded.flow.target != persisted.flow.target ||
+                       decoded.flow.indirect_target != persisted.flow.indirect_target ||
+                       decoded.flow.has_fallthrough != persisted.flow.has_fallthrough ||
+                       decoded.flow.terminal != persisted.flow.terminal || decoded.provenance != persisted.provenance;
             };
             while (local_instruction != local_instruction_end || existing_instruction) {
                 const bool has_local = local_instruction != local_instruction_end;
@@ -2240,11 +2285,30 @@ public:
                         local_instruction->second.instruction,
                         core::Address{core::AddressSpaceId{"ram"}, local_address});
                     decoded.provenance = std::string{listing_producer};
-                    const auto decoded_payload = core::events::listing_state_payload(decoded);
-                    const auto existing_payload =
-                        core::events::listing_state_payload(existing_instruction->instruction);
-                    const auto instruction_differences = differing_listing_fields(decoded_payload, existing_payload);
-                    const bool same_instruction = instruction_differences.empty();
+                    const bool fast_primary_difference =
+                        has_fast_primary_difference(decoded, existing_instruction->instruction);
+                    std::vector<ListingPayloadDifference> instruction_differences;
+                    bool same_instruction = !fast_primary_difference;
+                    if (fast_primary_difference) {
+                        ++fast_primary_difference_count;
+                        // Keep one detailed sample for diagnostics; subsequent obvious differences need no payloads.
+                        if (!first_changed_instruction_field) {
+                            ++full_payload_comparison_count;
+                            const auto decoded_payload = core::events::listing_state_payload(decoded);
+                            const auto existing_payload =
+                                core::events::listing_state_payload(existing_instruction->instruction);
+                            instruction_differences =
+                                differing_listing_fields(decoded_payload, existing_payload, 8U);
+                        }
+                    } else {
+                        ++full_payload_comparison_count;
+                        const auto decoded_payload = core::events::listing_state_payload(decoded);
+                        const auto existing_payload =
+                            core::events::listing_state_payload(existing_instruction->instruction);
+                        instruction_differences = differing_listing_fields(
+                            decoded_payload, existing_payload, first_changed_instruction_field ? 1U : 8U);
+                        same_instruction = instruction_differences.empty();
+                    }
                     const bool same_owner = matches_target_owner(*existing_instruction);
                     instruction_needs_publication = !same_instruction || !same_owner;
                     if (!same_owner) {
@@ -2295,7 +2359,7 @@ public:
                     }
                     existing_instruction = std::move(*next);
                 } else if (has_existing && (!has_local || existing_address < local_address)) {
-                    if (matches_target_owner(*existing_instruction)) {
+                    if (complete_profile && matches_target_owner(*existing_instruction)) {
                         // A complete profile owns this producer scope. If its fresh analysis removed a decoded
                         // instruction (for example, no-return flow repair cleared a call fallthrough), do not carry
                         // the stale row forward. Replace the scope with the surviving decoded rows, or unpublish it
@@ -2363,6 +2427,9 @@ public:
                     effective_primary_sha256, legacy_context.decoder_specification_fingerprint(), correlation));
                 ++chunk_event_count;
             }
+            const auto reconciliation_duration_ms = std::chrono::duration<double, std::milli>(
+                                                         std::chrono::steady_clock::now() - reconciliation_started)
+                                                         .count();
             chunk_span.attribute("recode.storage.listing.cursor_page_count",
                                  static_cast<std::int64_t>(project_listing_page_count));
             chunk_span.attribute("recode.storage.listing.existing_instruction_count",
@@ -2373,6 +2440,13 @@ public:
                                  static_cast<std::int64_t>(added_instruction_count));
             chunk_span.attribute("recode.storage.listing.changed_instruction_count",
                                  static_cast<std::int64_t>(changed_instruction_count));
+            chunk_span.attribute("recode.storage.listing.fast_primary_difference_count",
+                                 static_cast<std::int64_t>(fast_primary_difference_count));
+            chunk_span.attribute("recode.storage.listing.full_payload_comparison_count",
+                                 static_cast<std::int64_t>(full_payload_comparison_count));
+            chunk_span.attribute("recode.storage.listing.reconciliation_duration_ms", reconciliation_duration_ms);
+            chunk_span.attribute("recode.storage.listing.chunk_publication_duration_ms",
+                                 chunk_publication_duration_ms);
             chunk_span.attribute("recode.storage.listing.owner_mismatch_count",
                                  static_cast<std::int64_t>(owner_mismatch_count));
             if (first_changed_instruction_address && first_changed_instruction_field) {
@@ -2386,26 +2460,38 @@ public:
             }
             chunk_span.attribute("recode.storage.listing.unchanged_scope_count",
                                  static_cast<std::int64_t>(unchanged_scope_count));
-            for (const auto old_scope : previous_legacy_scopes) {
-                // Retire any rows emitted by older builds that stored partial-profile instructions as a second
-                // candidate. New output always owns the canonical producer/candidate scope above.
-                promoted_mutations.push_back(core::events::listing_chunk_unpublished(
-                    config.id, "ram", module_id, old_scope,
-                    old_scope + listing::instruction_chunk_scope_size - 1U, legacy_listing_candidate,
-                    legacy_listing_producer,
-                    effective_primary_sha256, legacy_context.decoder_specification_fingerprint(), correlation));
-                ++chunk_event_count;
+            if (complete_profile) {
+                for (const auto old_scope : previous_legacy_scopes) {
+                    // Retire any rows emitted by older builds that stored partial-profile instructions as a second
+                    // candidate. New output always owns the canonical producer/candidate scope above.
+                    promoted_mutations.push_back(core::events::listing_chunk_unpublished(
+                        config.id, "ram", module_id, old_scope,
+                        old_scope + listing::instruction_chunk_scope_size - 1U, legacy_listing_candidate,
+                        legacy_listing_producer, effective_primary_sha256,
+                        legacy_context.decoder_specification_fingerprint(), correlation));
+                    ++chunk_event_count;
+                }
             }
             chunk_span.attribute("recode.storage.listing.chunk_event_count",
                                  static_cast<std::int64_t>(chunk_event_count));
             chunk_span.attribute("recode.storage.listing.scope_count",
                                  static_cast<std::int64_t>(published_scopes.size()));
-            if (chunk_event_count > 0U) {
+            {
                 const std::array listing_reconciliation_fields{
                     telemetry::Field{"recode.project.id", config.id.value()},
                     telemetry::Field{"recode.analysis.correlation_id", correlation.value()},
                     telemetry::Field{"recode.storage.listing.chunk_event_count",
                                      static_cast<std::int64_t>(chunk_event_count)},
+                    telemetry::Field{"recode.storage.listing.reconciliation_duration_ms",
+                                     reconciliation_duration_ms},
+                    telemetry::Field{"recode.storage.listing.chunk_publication_duration_ms",
+                                     chunk_publication_duration_ms},
+                    telemetry::Field{"recode.storage.listing.cursor_page_count",
+                                     static_cast<std::int64_t>(project_listing_page_count)},
+                    telemetry::Field{"recode.storage.listing.existing_instruction_count",
+                                     static_cast<std::int64_t>(existing_instruction_count)},
+                    telemetry::Field{"recode.storage.listing.preserved_instruction_count",
+                                     static_cast<std::int64_t>(preserved_instruction_count)},
                     telemetry::Field{"recode.storage.listing.scope_count",
                                      static_cast<std::int64_t>(published_scopes.size())},
                     telemetry::Field{"recode.storage.listing.added_instruction_count",
@@ -2414,6 +2500,10 @@ public:
                                      static_cast<std::int64_t>(changed_instruction_count)},
                     telemetry::Field{"recode.storage.listing.owner_mismatch_count",
                                      static_cast<std::int64_t>(owner_mismatch_count)},
+                    telemetry::Field{"recode.storage.listing.fast_primary_difference_count",
+                                     static_cast<std::int64_t>(fast_primary_difference_count)},
+                    telemetry::Field{"recode.storage.listing.full_payload_comparison_count",
+                                     static_cast<std::int64_t>(full_payload_comparison_count)},
                     telemetry::Field{"recode.storage.listing.first_changed_instruction_address",
                                      static_cast<std::int64_t>(first_changed_instruction_address.value_or(0U))},
                     telemetry::Field{"recode.storage.listing.first_changed_instruction_field",

@@ -513,6 +513,15 @@ private:
         std::uint64_t uncovered_after{};
     };
 
+    /// Compact pinned-snapshot facts needed to reconcile residual coverage after graph-based owners are created.
+    struct UncoveredProjectInstruction final {
+        Address address{};
+        std::uint32_t length{};
+        bool has_fallthrough{};
+        bool falls_through_to_next_address{};
+    };
+    static_assert(sizeof(UncoveredProjectInstruction) <= 16U);
+
     /// Checks whether the completed run produced qualifying local reference evidence for a candidate entry.
     /// @param context Mutable analysis view whose local reference index may contain references absent from the pinned DB.
     /// @param target Candidate entry whose incoming current-run references are inspected.
@@ -531,8 +540,8 @@ private:
         return false;
     }
 
-    /// Finds inferred entries from a bounded Listing pass, creates their CFG bodies after the query releases its
-    /// scan lock, then streams Listing again to cover residual executable instructions.
+    /// Finds inferred entries from a bounded Listing pass, stages compact unowned instruction facts, creates their
+    /// CFG bodies after the query releases its scan lock, then replays only those facts to cover residual code.
     /// @param context Mutable PE compatibility context receiving new function records, without project-wide hydration.
     /// @param source Bounded listing, owner, and incoming-reference callbacks pinned to one analysis snapshot.
     /// @param inferred Number of reference-supported persisted instruction entries created.
@@ -575,10 +584,38 @@ private:
         };
 
         // A Listing visitor runs under SqliteListingQuery's cache lock. Candidate graph construction performs
-        // instructions_in() queries against that same query object, so collect compact targets first and build CFGs
-        // only after the scan returns. At the 500,000-reference planning baseline this is at most ~4 MiB of RAM.
+        // instructions_in() queries against that same query object, so collect compact targets and residual facts
+        // first, then build CFGs after the scan returns. The residual staging is capped at 10 million rows (the
+        // large-binary instruction planning baseline) in 65,536-row blocks: reserved capacity is at most 153 MiB.
+        // Larger projects use the bounded second-pass fallback instead.
+        constexpr std::size_t uncovered_stage_block_rows{65'536U};
+        constexpr std::size_t maximum_staged_uncovered_instructions{10'000'000U};
         std::vector<Address> candidates;
         candidates.reserve(std::min<std::size_t>(context.references().size(), 500'000U));
+        std::vector<std::vector<UncoveredProjectInstruction>> uncovered_blocks;
+        std::size_t staged_uncovered_count{};
+        bool uncovered_stage_overflow{};
+        std::uint64_t scanned_executable_instruction_count{};
+        const auto stage_uncovered_instruction = [&](const ProjectCoverageInstruction& instruction) {
+            if (staged_uncovered_count >= maximum_staged_uncovered_instructions) {
+                uncovered_stage_overflow = true;
+                return;
+            }
+            if (uncovered_blocks.empty() || uncovered_blocks.back().size() == uncovered_stage_block_rows) {
+                uncovered_blocks.emplace_back();
+                uncovered_blocks.back().reserve(uncovered_stage_block_rows);
+            }
+            bool falls_through_to_next_address{};
+            if (static_cast<Address>(instruction.length) <=
+                std::numeric_limits<Address>::max() - instruction.address) {
+                const Address next = instruction.address + static_cast<Address>(instruction.length);
+                falls_through_to_next_address = instruction.fallthrough && *instruction.fallthrough == next;
+            }
+            uncovered_blocks.back().push_back(UncoveredProjectInstruction{
+                instruction.address, instruction.length, instruction.fallthrough.has_value(),
+                falls_through_to_next_address});
+            ++staged_uncovered_count;
+        };
         std::optional<Address> candidate_last_seen;
         const auto collect_candidates = [&](std::span<const ProjectCoverageInstruction> instructions)
             -> std::expected<void, std::string> {
@@ -615,8 +652,10 @@ private:
             for (std::size_t index{}; index < addresses.size(); ++index) {
                 if (cancellation.is_cancelled())
                     return {};
+                ++scanned_executable_instruction_count;
                 if ((*owners)[index] != 0U || context.function_containing(addresses[index]) != nullptr)
                     continue;
+                stage_uncovered_instruction(*executable[index]);
                 uncovered.push_back(addresses[index]);
             }
             if (uncovered.empty())
@@ -654,51 +693,172 @@ private:
                                        telemetry::current_operation_id(), telemetry::SpanKind::internal, "analyzer"};
         candidate_span.attribute("recode.analysis.undefined_function.candidate_count",
                                  static_cast<std::int64_t>(candidates.size()));
+        candidate_span.attribute("recode.analysis.undefined_function.uncovered_staged_count",
+                                 static_cast<std::int64_t>(staged_uncovered_count));
+        candidate_span.attribute("recode.analysis.undefined_function.uncovered_stage_overflow",
+                                 uncovered_stage_overflow);
+        candidate_span.attribute("recode.analysis.undefined_function.uncovered_stage_payload_bytes",
+                                 static_cast<std::int64_t>(staged_uncovered_count *
+                                                           sizeof(UncoveredProjectInstruction)));
         candidate_span.attribute("recode.analysis.undefined_function.require_entry_reference",
                                  context.options().undefined_function_require_entry_reference);
-        for (std::size_t base{}; base < candidates.size(); base += page_limit) {
+        const bool staged_graph_reads_available = context.project_query() != nullptr;
+        CandidateGraphReadStats graph_read_stats;
+        std::vector<std::uint8_t> resolved_candidates(candidates.size(), 0U);
+        std::uint64_t graph_build_count{};
+        std::uint64_t candidate_reuse_count{};
+        std::uint64_t truncated_component_count{};
+        std::size_t maximum_graph_instruction_count{};
+        std::size_t maximum_graph_edge_count{};
+        const auto candidate_started = std::chrono::steady_clock::now();
+        auto next_progress_log = candidate_started + std::chrono::seconds{5};
+        const auto graph_edge_count = [](const UndefinedFunctionGraph& graph) {
+            std::size_t count{};
+            for (const auto& [address, edges] : graph.outgoing) {
+                static_cast<void>(address);
+                count += edges.size();
+            }
+            return count;
+        };
+        const auto mark_component_candidates = [&](std::span<const Address> addresses) {
+            for (const Address address : addresses) {
+                const auto found = std::ranges::lower_bound(candidates, address);
+                if (found != candidates.end() && *found == address)
+                    resolved_candidates[static_cast<std::size_t>(found - candidates.begin())] = 1U;
+            }
+        };
+        for (std::size_t candidate_index{}; candidate_index < candidates.size(); ++candidate_index) {
             if (cancellation.is_cancelled()) {
                 candidate_span.result("cancelled");
                 return {};
             }
-            const std::size_t count = std::min(page_limit, candidates.size() - base);
-            const std::span<const Address> batch{candidates.data() + base, count};
-            const auto owners = context.project_function_owner_flags(batch);
-            if (!owners)
-                fail_query("candidate-owner", owners.error());
-            if (owners->size() != batch.size())
-                throw std::runtime_error("Persisted coverage candidate-owner query returned a misaligned result batch");
-            std::vector<Address> available_candidates;
-            available_candidates.reserve(batch.size());
-            for (std::size_t index{}; index < batch.size(); ++index) {
+            if (resolved_candidates[candidate_index] != 0U)
+                continue;
+            const Address target = candidates[candidate_index];
+            if (context.function_containing(target) != nullptr) {
+                resolved_candidates[candidate_index] = 1U;
+                continue;
+            }
+
+            auto built = build_candidate_graph(context, target, cancellation,
+                                               staged_graph_reads_available ? &uncovered_blocks : nullptr,
+                                               staged_graph_reads_available && !uncovered_stage_overflow,
+                                               &graph_read_stats);
+            if (!built) {
                 if (cancellation.is_cancelled()) {
                     candidate_span.result("cancelled");
                     return {};
                 }
-                const Address candidate = batch[index];
-                if ((*owners)[index] != 0U || context.function_containing(candidate) != nullptr)
-                    continue;
-                available_candidates.push_back(candidate);
+                fail_query("candidate-graph", built.error());
             }
-            for (std::size_t candidate_base{}; candidate_base < available_candidates.size();
-                 candidate_base += inferred_function_reference_batch_size) {
-                const std::size_t candidate_count = std::min(inferred_function_reference_batch_size,
-                                                             available_candidates.size() - candidate_base);
+            ++graph_build_count;
+            const std::size_t component_graph_edges = graph_edge_count(built->graph);
+            maximum_graph_instruction_count = std::max(maximum_graph_instruction_count, built->instructions.size());
+            maximum_graph_edge_count = std::max(maximum_graph_edge_count, component_graph_edges);
+            const std::set<Address> component = undefined_function_detail::model_m_component(built->graph, target);
+            if (built->truncated) {
+                ++truncated_component_count;
+                mark_component_candidates(built->reached_component);
+                resolved_candidates[candidate_index] = 1U;
+                continue;
+            }
+
+            std::vector<Address> target_batch;
+            target_batch.reserve(inferred_function_reference_batch_size);
+            const auto commit_target_batch = [&]() -> std::expected<void, std::string> {
+                if (target_batch.empty())
+                    return {};
                 const auto created = create_inferred_function_batch(
-                    context, std::span<const Address>{available_candidates.data() + candidate_base, candidate_count},
-                    "inferred", cancellation, inferred, entry_reference_rejections);
+                    context, target_batch, *built, "inferred", cancellation, inferred,
+                    entry_reference_rejections);
+                target_batch.clear();
                 if (!created)
-                    fail_query("entry-reference", created.error());
+                    return std::unexpected(created.error());
+                return {};
+            };
+            for (const Address component_address : component) {
+                const auto found = std::ranges::lower_bound(candidates, component_address);
+                if (found == candidates.end() || *found != component_address)
+                    continue;
+                const std::size_t component_candidate_index =
+                    static_cast<std::size_t>(found - candidates.begin());
+                if (resolved_candidates[component_candidate_index] != 0U &&
+                    component_candidate_index != candidate_index)
+                    continue;
+                resolved_candidates[component_candidate_index] = 1U;
+                if (context.function_containing(component_address) != nullptr)
+                    continue;
+                if (component_candidate_index != candidate_index)
+                    ++candidate_reuse_count;
+                target_batch.push_back(component_address);
+                if (target_batch.size() == inferred_function_reference_batch_size) {
+                    if (const auto created = commit_target_batch(); !created)
+                        fail_query("entry-reference", created.error());
+                }
+            }
+            if (const auto created = commit_target_batch(); !created)
+                fail_query("entry-reference", created.error());
+
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_progress_log) {
+                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - candidate_started).count();
+                telemetry::log(telemetry::Severity::info, "analyzer",
+                               "Undefined-function candidate graph progress",
+                               std::array{telemetry::Field{"recode.analysis.undefined_function.candidate_index",
+                                                           static_cast<std::int64_t>(candidate_index + 1U)},
+                                          telemetry::Field{"recode.analysis.undefined_function.candidate_count",
+                                                           static_cast<std::int64_t>(candidates.size())},
+                                          telemetry::Field{"recode.analysis.undefined_function.graph_build_count",
+                                                           static_cast<std::int64_t>(graph_build_count)},
+                                          telemetry::Field{"recode.analysis.undefined_function.candidate_reuse_count",
+                                                           static_cast<std::int64_t>(candidate_reuse_count)},
+                                          telemetry::Field{"recode.analysis.undefined_function.truncated_component_count",
+                                                           static_cast<std::int64_t>(truncated_component_count)},
+                                          telemetry::Field{"recode.analysis.undefined_function.elapsed_ms",
+                                                           static_cast<std::int64_t>(elapsed_ms)}});
+                next_progress_log = now + std::chrono::seconds{5};
             }
         }
+        candidate_span.attribute("recode.analysis.undefined_function.graph_build_count",
+                                 static_cast<std::int64_t>(graph_build_count));
+        candidate_span.attribute("recode.analysis.undefined_function.candidate_reuse_count",
+                                 static_cast<std::int64_t>(candidate_reuse_count));
+        candidate_span.attribute("recode.analysis.undefined_function.truncated_component_count",
+                                 static_cast<std::int64_t>(truncated_component_count));
+        candidate_span.attribute("recode.analysis.undefined_function.maximum_graph_instruction_count",
+                                 static_cast<std::int64_t>(maximum_graph_instruction_count));
+        candidate_span.attribute("recode.analysis.undefined_function.maximum_graph_edge_count",
+                                 static_cast<std::int64_t>(maximum_graph_edge_count));
+        candidate_span.attribute("recode.analysis.undefined_function.staged_instruction_hit_count",
+                                 static_cast<std::int64_t>(graph_read_stats.staged_instruction_hit_count));
+        candidate_span.attribute("recode.analysis.undefined_function.staged_instruction_miss_count",
+                                 static_cast<std::int64_t>(graph_read_stats.staged_instruction_miss_count));
+        candidate_span.attribute("recode.analysis.undefined_function.staged_fallthrough_predecessor_hit_count",
+                                 static_cast<std::int64_t>(
+                                     graph_read_stats.staged_fallthrough_predecessor_hit_count));
+        candidate_span.attribute("recode.analysis.undefined_function.listing_instruction_fallback_address_count",
+                                 static_cast<std::int64_t>(
+                                     graph_read_stats.listing_instruction_fallback_address_count));
+        candidate_span.attribute("recode.analysis.undefined_function.listing_instruction_fallback_batch_count",
+                                 static_cast<std::int64_t>(
+                                     graph_read_stats.listing_instruction_fallback_batch_count));
+        candidate_span.attribute("recode.analysis.undefined_function.listing_fallthrough_fallback_target_count",
+                                 static_cast<std::int64_t>(
+                                     graph_read_stats.listing_fallthrough_fallback_target_count));
+        candidate_span.attribute("recode.analysis.undefined_function.graph_phase_duration_ms",
+                                 static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                              std::chrono::steady_clock::now() - candidate_started)
+                                                              .count()));
         candidate_span.attribute("recode.analysis.undefined_function.created_count", static_cast<std::int64_t>(inferred));
         candidate_span.result("completed");
 
         CoverageCounts counts;
+        counts.executable_instructions = scanned_executable_instruction_count;
         std::optional<Address> last_seen;
         Address pending_start{};
         Address pending_end{};
-        std::optional<Address> pending_fallthrough;
+        bool pending_has_fallthrough{};
+        bool pending_falls_through_to_next_address{};
         std::uint64_t pending_instruction_count{};
         const auto flush_pending = [&] {
             if (pending_instruction_count == 0U || cancellation.is_cancelled())
@@ -722,7 +882,8 @@ private:
                     provenance_span.result("rejected_missing_entry_reference");
                 }
                 pending_instruction_count = 0U;
-                pending_fallthrough.reset();
+                pending_has_fallthrough = false;
+                pending_falls_through_to_next_address = false;
                 return;
             }
             std::string rejection_reason;
@@ -739,7 +900,8 @@ private:
                 }
             }
             pending_instruction_count = 0U;
-            pending_fallthrough.reset();
+            pending_has_fallthrough = false;
+            pending_falls_through_to_next_address = false;
         };
         const auto process_coverage_batch = [&](std::span<const ProjectCoverageInstruction> instructions)
             -> std::expected<void, std::string> {
@@ -790,8 +952,7 @@ private:
                 const bool adjacent = pending_instruction_count != 0U &&
                                       pending_end != std::numeric_limits<Address>::max() &&
                                       instruction.address == pending_end + 1U;
-                const bool follows_control_flow = pending_fallthrough &&
-                                                  *pending_fallthrough == instruction.address;
+                const bool follows_control_flow = pending_falls_through_to_next_address && adjacent;
                 const bool exceeds_body_limit = pending_instruction_count != 0U &&
                                                 (instruction_end < pending_start ||
                                                  instruction_end - pending_start >= maximum_fallback_body_bytes);
@@ -806,17 +967,29 @@ private:
                     pending_end = instruction_end;
                     ++pending_instruction_count;
                 }
-                pending_fallthrough = instruction.fallthrough;
+                pending_has_fallthrough = instruction.fallthrough.has_value();
+                pending_falls_through_to_next_address = false;
+                if (instruction.fallthrough &&
+                    static_cast<Address>(instruction.length) <=
+                        std::numeric_limits<Address>::max() - instruction.address) {
+                    pending_falls_through_to_next_address =
+                        *instruction.fallthrough == instruction.address + static_cast<Address>(instruction.length);
+                }
                 // A terminal instruction closes this residual component even when the next Listing row is adjacent.
                 // Keeping this one-row boundary state also prevents a component from being split just because a
                 // 512-instruction query page ended in the middle of a straight-line block.
-                if (!pending_fallthrough)
+                if (!pending_has_fallthrough)
                     flush_pending();
             }
             return {};
         };
 
-        if (source.visit_instruction_batches || source.instruction_page || context.project_query()) {
+        if (uncovered_stage_overflow) {
+            // The compact RAM stage is deliberately bounded at the planning-scale instruction count. For larger
+            // projects, release its blocks before using the existing bounded second Listing pass.
+            std::vector<std::vector<UncoveredProjectInstruction>>{}.swap(uncovered_blocks);
+            counts.executable_instructions = 0U;
+            last_seen.reset();
             const auto streamed = scan_listing(process_coverage_batch);
             if (!streamed)
                 if (!cancellation.is_cancelled()) {
@@ -826,7 +999,46 @@ private:
                 return counts;
             flush_pending();
         } else {
-            throw std::runtime_error("Project coverage source is missing its bounded Listing reader");
+            for (const auto& block : uncovered_blocks) {
+                for (const UncoveredProjectInstruction& instruction : block) {
+                    if (cancellation.is_cancelled())
+                        return counts;
+                    if (instruction.length == 0U ||
+                        static_cast<Address>(instruction.length - 1U) >
+                            std::numeric_limits<Address>::max() - instruction.address)
+                        throw std::runtime_error("Staged project coverage instruction row is invalid");
+                    const Address instruction_end =
+                        instruction.address + static_cast<Address>(instruction.length - 1U);
+                    if (context.function_containing(instruction.address) != nullptr) {
+                        flush_pending();
+                        continue;
+                    }
+                    const bool adjacent = pending_instruction_count != 0U &&
+                                          pending_end != std::numeric_limits<Address>::max() &&
+                                          instruction.address == pending_end + 1U;
+                    const bool follows_control_flow =
+                        pending_falls_through_to_next_address && adjacent;
+                    const bool exceeds_body_limit = pending_instruction_count != 0U &&
+                                                    (instruction_end < pending_start ||
+                                                     instruction_end - pending_start >= maximum_fallback_body_bytes);
+                    if (pending_instruction_count != 0U &&
+                        (!adjacent || !follows_control_flow || exceeds_body_limit))
+                        flush_pending();
+                    if (pending_instruction_count == 0U) {
+                        pending_start = instruction.address;
+                        pending_end = instruction_end;
+                        pending_instruction_count = 1U;
+                    } else {
+                        pending_end = instruction_end;
+                        ++pending_instruction_count;
+                    }
+                    pending_has_fallthrough = instruction.has_fallthrough;
+                    pending_falls_through_to_next_address = instruction.falls_through_to_next_address;
+                    if (!pending_has_fallthrough)
+                        flush_pending();
+                }
+            }
+            flush_pending();
         }
         return counts;
     }
@@ -857,8 +1069,68 @@ private:
     struct CandidateGraph final {
         UndefinedFunctionGraph graph;
         std::map<Address, GraphInstruction> instructions;
+        /// Addresses already discovered in an oversized component; avoids rebuilding that same truncated graph.
+        std::vector<Address> reached_component;
         bool truncated{};
     };
+
+    /// Counts compact-index hits and the overflow-only Listing fallback used while resolving candidate graphs.
+    struct CandidateGraphReadStats final {
+        std::uint64_t staged_instruction_hit_count{};
+        std::uint64_t staged_instruction_miss_count{};
+        std::uint64_t staged_fallthrough_predecessor_hit_count{};
+        std::uint64_t listing_instruction_fallback_address_count{};
+        std::uint64_t listing_instruction_fallback_batch_count{};
+        std::uint64_t listing_fallthrough_fallback_target_count{};
+    };
+
+    /// Finds one staged uncovered instruction in the address-ordered, 65,536-row blocks collected by the prior scan.
+    [[nodiscard]] static const UncoveredProjectInstruction* staged_uncovered_instruction_at(
+        const std::vector<std::vector<UncoveredProjectInstruction>>& blocks, Address address) {
+        const auto block = std::lower_bound(
+            blocks.begin(), blocks.end(), address,
+            [](const std::vector<UncoveredProjectInstruction>& rows, Address candidate) {
+                return rows.empty() || rows.back().address < candidate;
+            });
+        if (block == blocks.end() || block->empty() || address < block->front().address)
+            return nullptr;
+        const auto instruction = std::lower_bound(
+            block->begin(), block->end(), address,
+            [](const UncoveredProjectInstruction& row, Address candidate) { return row.address < candidate; });
+        return instruction != block->end() && instruction->address == address ? std::addressof(*instruction) : nullptr;
+    }
+
+    /// Visits staged uncovered instructions in an inclusive interval without copying the staged working set.
+    template <class Visitor>
+    static void for_each_staged_uncovered_instruction_in_range(
+        const std::vector<std::vector<UncoveredProjectInstruction>>& blocks, Address start, Address end,
+        Visitor&& visitor) {
+        if (start > end)
+            return;
+        auto block = std::lower_bound(
+            blocks.begin(), blocks.end(), start,
+            [](const std::vector<UncoveredProjectInstruction>& rows, Address candidate) {
+                return rows.empty() || rows.back().address < candidate;
+            });
+        for (; block != blocks.end() && !block->empty() && block->front().address <= end; ++block) {
+            auto instruction = std::lower_bound(
+                block->begin(), block->end(), start,
+                [](const UncoveredProjectInstruction& row, Address candidate) { return row.address < candidate; });
+            for (; instruction != block->end() && instruction->address <= end; ++instruction)
+                visitor(*instruction);
+        }
+    }
+
+    /// Converts the compact staged summary into the graph fields needed by candidate traversal.
+    [[nodiscard]] static std::optional<GraphInstruction>
+    graph_instruction_from_staged(const UncoveredProjectInstruction& instruction) noexcept {
+        if (instruction.length == 0U || static_cast<Address>(instruction.length - 1U) >
+                                             std::numeric_limits<Address>::max() - instruction.address)
+            return std::nullopt;
+        return GraphInstruction{instruction.address,
+                                instruction.address + static_cast<Address>(instruction.length - 1U),
+                                instruction.has_fallthrough};
+    }
 
     struct EdgeCandidate final {
         UndefinedFunctionGraphEdge edge;
@@ -943,7 +1215,10 @@ private:
 
     /// Reads exact instruction starts in a set-oriented query, preferring current-run decoded overlays.
     [[nodiscard]] static std::map<Address, GraphInstruction>
-    graph_instructions_at(const AnalysisContext& context, std::span<const Address> addresses) {
+    graph_instructions_at(
+        const AnalysisContext& context, std::span<const Address> addresses,
+        const std::vector<std::vector<UncoveredProjectInstruction>>* staged_uncovered = nullptr,
+        bool staged_index_complete = false, CandidateGraphReadStats* read_stats = nullptr) {
         std::map<Address, GraphInstruction> result;
         std::set<Address> requested(addresses.begin(), addresses.end());
         std::set<Address> missing = requested;
@@ -959,17 +1234,43 @@ private:
                                                      local->second.instruction.flow.has_fallthrough});
             missing.erase(address);
         }
+        std::vector<Address> listing_fallback;
+        listing_fallback.reserve(missing.size());
+        if (staged_uncovered != nullptr) {
+            for (const Address address : missing) {
+                const auto* staged = staged_uncovered_instruction_at(*staged_uncovered, address);
+                if (staged == nullptr) {
+                    if (read_stats != nullptr)
+                        ++read_stats->staged_instruction_miss_count;
+                    if (!staged_index_complete)
+                        listing_fallback.push_back(address);
+                    continue;
+                }
+                const auto instruction = graph_instruction_from_staged(*staged);
+                if (!instruction)
+                    continue;
+                if (read_stats != nullptr)
+                    ++read_stats->staged_instruction_hit_count;
+                result.emplace(address, *instruction);
+            }
+        } else {
+            listing_fallback.assign(missing.begin(), missing.end());
+        }
         const auto* query = context.project_query();
-        if (query == nullptr || missing.empty())
+        if (query == nullptr || listing_fallback.empty())
             return result;
         recode::core::AddressRangeSet ranges;
-        for (const Address address : missing) {
+        for (const Address address : listing_fallback) {
             const recode::core::Address exact{recode::core::AddressSpaceId{"ram"}, address};
             ranges.add(recode::core::AddressRange{exact, exact});
         }
+        if (read_stats != nullptr) {
+            read_stats->listing_instruction_fallback_address_count += listing_fallback.size();
+            ++read_stats->listing_instruction_fallback_batch_count;
+        }
         for (const auto& instruction : query->instructions_in(ranges)) {
             const auto address = ram_address(instruction.key.address);
-            if (!address || !missing.contains(*address) || instruction.length == 0U ||
+            if (!address || !std::ranges::binary_search(listing_fallback, *address) || instruction.length == 0U ||
                 static_cast<Address>(instruction.length - 1U) >
                     std::numeric_limits<Address>::max() - *address)
                 continue;
@@ -982,17 +1283,15 @@ private:
 
     /// Finds sequential fallthrough predecessors using a bounded 15-byte x86 look-behind for each target.
     [[nodiscard]] static std::map<Address, std::vector<GraphInstruction>>
-    graph_fallthrough_predecessors(const AnalysisContext& context, std::span<const Address> targets) {
+    graph_fallthrough_predecessors(
+        const AnalysisContext& context, std::span<const Address> targets,
+        const std::vector<std::vector<UncoveredProjectInstruction>>* staged_uncovered = nullptr,
+        bool staged_index_complete = false, CandidateGraphReadStats* read_stats = nullptr) {
         std::map<Address, std::vector<GraphInstruction>> result;
         std::set<Address> requested(targets.begin(), targets.end());
         recode::core::AddressRangeSet ranges;
         for (const Address target : requested) {
             const Address start = target > maximum_x86_instruction_length ? target - maximum_x86_instruction_length : 0U;
-            if (start < target) {
-                const recode::core::Address first{recode::core::AddressSpaceId{"ram"}, start};
-                const recode::core::Address last{recode::core::AddressSpaceId{"ram"}, target - 1U};
-                ranges.add(recode::core::AddressRange{first, last});
-            }
             auto local = context.instructions().lower_bound(target);
             while (local != context.instructions().begin()) {
                 --local;
@@ -1005,10 +1304,39 @@ private:
                     result[target].push_back(GraphInstruction{local->first, target - 1U, true});
                 }
             }
+            if (staged_uncovered != nullptr && start < target) {
+                bool found_staged_predecessor{};
+                for_each_staged_uncovered_instruction_in_range(
+                    *staged_uncovered, start, target - 1U,
+                    [&](const UncoveredProjectInstruction& staged) {
+                        if (!staged.has_fallthrough || static_cast<Address>(staged.length) >
+                                                           std::numeric_limits<Address>::max() - staged.address ||
+                            staged.address + static_cast<Address>(staged.length) != target)
+                            return;
+                        auto& predecessors = result[target];
+                        if (std::ranges::none_of(predecessors, [&](const GraphInstruction& existing) {
+                                return existing.address == staged.address;
+                            })) {
+                            const auto predecessor = graph_instruction_from_staged(staged);
+                            if (predecessor)
+                                predecessors.push_back(*predecessor);
+                        }
+                        found_staged_predecessor = true;
+                    });
+                if (found_staged_predecessor && read_stats != nullptr)
+                    ++read_stats->staged_fallthrough_predecessor_hit_count;
+            }
+            if (staged_index_complete || start >= target)
+                continue;
+            const recode::core::Address first{recode::core::AddressSpaceId{"ram"}, start};
+            const recode::core::Address last{recode::core::AddressSpaceId{"ram"}, target - 1U};
+            ranges.add(recode::core::AddressRange{first, last});
         }
         const auto* query = context.project_query();
         if (query == nullptr || ranges.empty())
             return result;
+        if (read_stats != nullptr)
+            read_stats->listing_fallthrough_fallback_target_count += requested.size();
         for (const auto& instruction : query->instructions_in(ranges)) {
             const auto source = ram_address(instruction.key.address);
             if (!source || instruction.length == 0U || !instruction.flow.has_fallthrough ||
@@ -1122,16 +1450,44 @@ private:
 
     /// Builds one bounded weak CFG component around a candidate using indexed references and exact Listing rows.
     [[nodiscard]] static std::expected<CandidateGraph, std::string>
-    build_candidate_graph(const AnalysisContext& context, Address target, CancellationToken& cancellation) {
+    build_candidate_graph(
+        const AnalysisContext& context, Address target, CancellationToken& cancellation,
+        const std::vector<std::vector<UncoveredProjectInstruction>>* staged_uncovered = nullptr,
+        bool staged_index_complete = false, CandidateGraphReadStats* read_stats = nullptr) {
         CandidateGraph candidate;
         std::map<Address, bool> owners;
         std::set<Address> scheduled{target};
         std::set<Address> expanded;
         std::vector<Address> frontier{target};
         std::size_t edge_count{};
+        const auto graph_started = std::chrono::steady_clock::now();
+        auto next_graph_log = graph_started + std::chrono::seconds{5};
         while (!frontier.empty()) {
             if (cancellation.is_cancelled())
                 return std::unexpected(std::string{"Undefined-function graph search was cancelled"});
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_graph_log) {
+                telemetry::log(telemetry::Severity::info, "analyzer",
+                               "Undefined-function graph traversal progress",
+                               std::array{telemetry::Field{"recode.analysis.undefined_function.graph_target",
+                                                           static_cast<std::int64_t>(target)},
+                                          telemetry::Field{"recode.analysis.undefined_function.graph_expanded_count",
+                                                           static_cast<std::int64_t>(expanded.size())},
+                                          telemetry::Field{"recode.analysis.undefined_function.graph_scheduled_count",
+                                                           static_cast<std::int64_t>(scheduled.size())},
+                                          telemetry::Field{"recode.analysis.undefined_function.graph_frontier_count",
+                                                           static_cast<std::int64_t>(frontier.size())},
+                                          telemetry::Field{"recode.analysis.undefined_function.graph_instruction_count",
+                                                           static_cast<std::int64_t>(candidate.instructions.size())},
+                                          telemetry::Field{"recode.analysis.undefined_function.graph_edge_count",
+                                                           static_cast<std::int64_t>(edge_count)},
+                                          telemetry::Field{"recode.analysis.undefined_function.graph_elapsed_ms",
+                                                           static_cast<std::int64_t>(std::chrono::duration_cast<
+                                                                                         std::chrono::milliseconds>(
+                                                                                         now - graph_started)
+                                                                                         .count())}});
+                next_graph_log = now + std::chrono::seconds{5};
+            }
             const std::size_t batch_count = std::min<std::size_t>(512U, frontier.size());
             std::vector<Address> active{frontier.begin(), frontier.begin() + static_cast<std::ptrdiff_t>(batch_count)};
             frontier.erase(frontier.begin(), frontier.begin() + static_cast<std::ptrdiff_t>(batch_count));
@@ -1139,13 +1495,15 @@ private:
                 expanded.insert(address);
             if (expanded.size() > maximum_candidate_graph_instructions) {
                 candidate.truncated = true;
+                candidate.reached_component.assign(scheduled.begin(), scheduled.end());
                 return candidate;
             }
             if (const auto cached = cache_graph_owners(context, active, owners); !cached)
                 return std::unexpected(cached.error());
             std::erase_if(active, [&](Address address) { return owners[address] ||
                                                                !graph_address_is_executable(context, address); });
-            const auto active_instructions = graph_instructions_at(context, active);
+            const auto active_instructions =
+                graph_instructions_at(context, active, staged_uncovered, staged_index_complete, read_stats);
             std::vector<Address> valid_active;
             valid_active.reserve(active_instructions.size());
             for (const auto& [address, instruction] : active_instructions) {
@@ -1162,7 +1520,8 @@ private:
             const auto outgoing = graph_flow_edges(context, valid_active, false);
             if (!incoming || !outgoing)
                 return std::unexpected(!incoming ? incoming.error() : outgoing.error());
-            const auto predecessors = graph_fallthrough_predecessors(context, valid_active);
+            const auto predecessors = graph_fallthrough_predecessors(
+                context, valid_active, staged_uncovered, staged_index_complete, read_stats);
             std::vector<EdgeCandidate> edges;
             edges.reserve(incoming->size() + outgoing->size() + valid_active.size() * 2U);
             for (const auto& edge : *incoming) {
@@ -1195,7 +1554,8 @@ private:
             }
             if (const auto cached = cache_graph_owners(context, endpoints, owners); !cached)
                 return std::unexpected(cached.error());
-            const auto endpoint_instructions = graph_instructions_at(context, endpoints);
+            const auto endpoint_instructions =
+                graph_instructions_at(context, endpoints, staged_uncovered, staged_index_complete, read_stats);
             for (const auto& [address, instruction] : endpoint_instructions)
                 candidate.instructions.insert_or_assign(address, instruction);
             for (const auto& candidate_edge : edges) {
@@ -1220,15 +1580,18 @@ private:
                 }
                 if (++edge_count > maximum_candidate_graph_edges) {
                     candidate.truncated = true;
+                    candidate.reached_component.assign(scheduled.begin(), scheduled.end());
                     return candidate;
                 }
             }
             if (candidate.instructions.size() > maximum_candidate_graph_instructions) {
                 candidate.truncated = true;
+                candidate.reached_component.assign(scheduled.begin(), scheduled.end());
                 return candidate;
             }
             if (scheduled.size() > maximum_candidate_graph_instructions) {
                 candidate.truncated = true;
+                candidate.reached_component.assign(scheduled.begin(), scheduled.end());
                 return candidate;
             }
         }
@@ -1237,27 +1600,26 @@ private:
 
     /// Resolves a candidate with Ghidra's two entry models without yet checking references or mutating the snapshot.
     [[nodiscard]] static std::expected<std::optional<InferredFunctionPlan>, std::string> resolve_inferred_function(
-        const AnalysisContext& context, Address target, std::string provenance, CancellationToken& cancellation) {
-        auto built = build_candidate_graph(context, target, cancellation);
-        if (!built || built->truncated)
+        const AnalysisContext& context, Address target, const CandidateGraph& built, std::string provenance) {
+        if (built.truncated)
             return std::optional<InferredFunctionPlan>{};
-        auto entry = find_function_using_simple_block_model(built->graph, target);
+        auto entry = find_function_using_simple_block_model(built.graph, target);
         bool isolated{};
         if (!entry) {
-            entry = find_function_using_isolated_block_model(built->graph, target);
+            entry = find_function_using_isolated_block_model(built.graph, target);
             isolated = entry.has_value();
         }
         if (!entry || context.function_containing(*entry) != nullptr)
             return std::optional<InferredFunctionPlan>{};
         std::set<Address> entries;
         if (isolated)
-            entries = undefined_function_detail::isolated_entries(built->graph, target);
-        const auto body = collect_undefined_function_body(built->graph, *entry, entries);
+            entries = undefined_function_detail::isolated_entries(built.graph, target);
+        const auto body = collect_undefined_function_body(built.graph, *entry, entries);
         std::vector<AddressRange> ranges;
         std::vector<Address> body_instructions;
         for (const Address address : body) {
-            const auto instruction = built->instructions.find(address);
-            if (instruction == built->instructions.end())
+            const auto instruction = built.instructions.find(address);
+            if (instruction == built.instructions.end())
                 continue;
             body_instructions.push_back(address);
             if (ranges.empty() || ranges.back().end == std::numeric_limits<Address>::max() ||
@@ -1274,27 +1636,10 @@ private:
             target, *entry, std::move(ranges), std::move(body_instructions), std::move(provenance)}};
     }
 
-    /// Resolves and commits a bounded candidate batch, using one indexed incoming-reference query for shifted entries.
-    [[nodiscard]] static std::expected<void, std::string> create_inferred_function_batch(
-        AnalysisContext& context, std::span<const Address> targets, std::string_view provenance,
-        CancellationToken& cancellation, std::uint64_t& inferred, std::uint64_t& entry_reference_rejections) {
-        if (targets.size() > inferred_function_reference_batch_size)
-            return std::unexpected(std::string{"Undefined-function candidate batch exceeded its 32-entry bound"});
-
-        std::vector<InferredFunctionPlan> plans;
-        plans.reserve(targets.size());
-        for (const Address target : targets) {
-            if (cancellation.is_cancelled())
-                return {};
-            if (context.function_containing(target) != nullptr)
-                continue;
-            auto plan = resolve_inferred_function(context, target, std::string{provenance}, cancellation);
-            if (!plan)
-                return std::unexpected(plan.error());
-            if (*plan)
-                plans.push_back(std::move(**plan));
-        }
-
+    /// Validates entry evidence and commits a bounded batch of already resolved plans.
+    [[nodiscard]] static std::expected<void, std::string> commit_inferred_function_plans(
+        AnalysisContext& context, std::vector<InferredFunctionPlan> plans, CancellationToken& cancellation,
+        std::uint64_t& inferred, std::uint64_t& entry_reference_rejections) {
         constexpr std::size_t no_reference_query{std::numeric_limits<std::size_t>::max()};
         std::vector<std::size_t> reference_query_indices(plans.size(), no_reference_query);
         std::vector<Address> entries_to_check;
@@ -1340,6 +1685,61 @@ private:
                 ++inferred;
         }
         return {};
+    }
+
+    /// Resolves and commits a bounded candidate batch that shares one fully built control-flow component.
+    [[nodiscard]] static std::expected<void, std::string> create_inferred_function_batch(
+        AnalysisContext& context, std::span<const Address> targets, const CandidateGraph& built,
+        std::string_view provenance, CancellationToken& cancellation, std::uint64_t& inferred,
+        std::uint64_t& entry_reference_rejections) {
+        if (targets.size() > inferred_function_reference_batch_size)
+            return std::unexpected(std::string{"Undefined-function candidate batch exceeded its 32-entry bound"});
+        std::vector<InferredFunctionPlan> plans;
+        plans.reserve(targets.size());
+        for (const Address target : targets) {
+            if (cancellation.is_cancelled())
+                return {};
+            if (context.function_containing(target) != nullptr)
+                continue;
+            auto plan = resolve_inferred_function(context, target, built, std::string{provenance});
+            if (!plan)
+                return std::unexpected(plan.error());
+            if (*plan)
+                plans.push_back(std::move(**plan));
+        }
+        return commit_inferred_function_plans(context, std::move(plans), cancellation, inferred,
+                                              entry_reference_rejections);
+    }
+
+    /// Resolves local-only candidates with individually bounded graphs and one batched entry-evidence lookup.
+    [[nodiscard]] static std::expected<void, std::string> create_inferred_function_batch(
+        AnalysisContext& context, std::span<const Address> targets, std::string_view provenance,
+        CancellationToken& cancellation, std::uint64_t& inferred, std::uint64_t& entry_reference_rejections) {
+        if (targets.size() > inferred_function_reference_batch_size)
+            return std::unexpected(std::string{"Undefined-function candidate batch exceeded its 32-entry bound"});
+        std::vector<InferredFunctionPlan> plans;
+        plans.reserve(targets.size());
+        for (const Address target : targets) {
+            if (cancellation.is_cancelled())
+                return {};
+            if (context.function_containing(target) != nullptr)
+                continue;
+            auto built = build_candidate_graph(context, target, cancellation);
+            if (!built) {
+                if (cancellation.is_cancelled())
+                    return {};
+                return std::unexpected(built.error());
+            }
+            if (built->truncated)
+                continue;
+            auto plan = resolve_inferred_function(context, target, *built, std::string{provenance});
+            if (!plan)
+                return std::unexpected(plan.error());
+            if (*plan)
+                plans.push_back(std::move(**plan));
+        }
+        return commit_inferred_function_plans(context, std::move(plans), cancellation, inferred,
+                                              entry_reference_rejections);
     }
 
     /// Creates reference-backed CFG bodies first, then contiguous fallthrough bodies for residual decoded code.
