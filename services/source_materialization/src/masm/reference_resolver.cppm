@@ -536,6 +536,7 @@ struct DataSectionReferencePlan final {
                 "MASM relocation reference falls outside its captured byte window"));
         if (!edge.target || edge.source_reference || edge.target->space != copy_address.space ||
             edge.kind == core::ReferenceKind::fallthrough || edge.kind == core::ReferenceKind::scalar ||
+            edge.kind == core::ReferenceKind::stack ||
             edge.location_kind == core::ReferenceLocationKind::stack ||
             edge.location_kind == core::ReferenceLocationKind::register_location)
             continue;

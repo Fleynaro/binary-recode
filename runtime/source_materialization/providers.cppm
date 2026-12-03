@@ -251,6 +251,14 @@ public:
 inline constexpr std::size_t maximum_source_masm_data_object_count{131'072U};
 inline constexpr std::size_t maximum_source_masm_section_reference_rows{1'048'576U};
 
+/// Returns whether a reference describes a frame slot or register rather than addressable program memory.
+/// MASM renders these locations directly in operands such as `[RSP + offset]`; they must not enter symbol lookup.
+[[nodiscard]] inline bool is_stack_or_register_masm_reference(const core::Reference& reference) noexcept {
+    return reference.kind == core::ReferenceKind::stack ||
+           reference.location_kind == core::ReferenceLocationKind::stack ||
+           reference.location_kind == core::ReferenceLocationKind::register_location;
+}
+
 /// Bounded source-address reference capture used by the runtime MASM input provider.
 struct SourceMasmReferenceCapture final {
     std::map<core::Address, std::vector<core::Reference>> references_by_address;
@@ -2715,7 +2723,11 @@ capture_masm_references(const std::shared_ptr<const core::contracts::IProjectQue
                 if (page.total_count > page_offset + page.references.size())
                     has_more = true;
                 for (const auto& reference : page.references) {
-                    if (reference.source != batch[index] || reference.source_reference)
+                    // Stack-analysis edges describe frame-relative operands, not addressable program symbols. Drop
+                    // them before target identities and addresses enter the MASM resolver's working set. Some
+                    // producers use ReferenceKind::stack; imported references can instead use location_kind=stack.
+                    if (reference.source != batch[index] || reference.source_reference ||
+                        is_stack_or_register_masm_reference(reference))
                         continue;
                     if (capture.reference_count >= maximum_references)
                         return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,

@@ -1171,8 +1171,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         for (const auto& reference : references) {
             // A stack-frame reference is already fully represented by the decoded register-plus-offset operand.
             // It is not an addressable program global and must never acquire a MASM data definition.
-            if (reference.location_kind == core::ReferenceLocationKind::stack ||
-                reference.location_kind == core::ReferenceLocationKind::register_location)
+            if (source_materialization::is_stack_or_register_masm_reference(reference))
                 continue;
             const auto target_address = reference.target.value_or(address);
             const bool local_branch = masm::is_function_reference(reference.kind) && reference.target &&

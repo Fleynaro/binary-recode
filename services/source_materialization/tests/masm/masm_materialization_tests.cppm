@@ -1773,6 +1773,24 @@ TEST(MasmMaterializationService, PlansBoundedMemoryCopyRelocationsAndConservativ
     EXPECT_EQ(pointer_plan->target_addresses, (std::vector<core::Address>{target}));
     EXPECT_EQ(pointer_plan->target_entity_ids, (std::vector<std::string>{"global.target"}));
 
+    auto stack_reference = pointer_reference;
+    stack_reference.kind = core::ReferenceKind::stack;
+    const std::array stack_kind_references{stack_reference};
+    const auto stack_kind_plan = service.plan_memory_copy_relocations(
+        pointer_copy, source, 0U, pointer_bytes, stack_kind_references, {}, image_base, locations);
+    ASSERT_TRUE(stack_kind_plan) << stack_kind_plan.error().message;
+    EXPECT_TRUE(stack_kind_plan->relocations.empty());
+    EXPECT_TRUE(stack_kind_plan->target_addresses.empty());
+
+    stack_reference.kind = core::ReferenceKind::read;
+    stack_reference.location_kind = core::ReferenceLocationKind::stack;
+    const std::array stack_location_references{stack_reference};
+    const auto stack_location_plan = service.plan_memory_copy_relocations(
+        pointer_copy, source, 0U, pointer_bytes, stack_location_references, {}, image_base, locations);
+    ASSERT_TRUE(stack_location_plan) << stack_location_plan.error().message;
+    EXPECT_TRUE(stack_location_plan->relocations.empty());
+    EXPECT_TRUE(stack_location_plan->target_addresses.empty());
+
     const core::Address halo_source{source.space, source.offset + 1U};
     masm::ReadOnlyData clipped_copy{halo_source, "L_clipped",
                                     {pointer_bytes.begin() + 1, pointer_bytes.begin() + 5}};
@@ -1906,6 +1924,13 @@ TEST(MasmCapturePolicy, CopiesOnlyTypedReadsFromInitializedReadOnlyData) {
     ASSERT_TRUE(selected);
     EXPECT_EQ(selected->width, 4U);
     EXPECT_FALSE(selected->indexed);
+
+    reference.kind = core::ReferenceKind::stack;
+    EXPECT_FALSE(masm::classify_read_only_memory_read(instruction, reference, region, 0x140000000U));
+    reference.kind = core::ReferenceKind::read;
+    reference.location_kind = core::ReferenceLocationKind::stack;
+    EXPECT_FALSE(masm::classify_read_only_memory_read(instruction, reference, region, 0x140000000U));
+    reference.location_kind = core::ReferenceLocationKind::memory;
 
     reference.kind = core::ReferenceKind::write;
     EXPECT_FALSE(masm::classify_read_only_memory_read(instruction, reference, region, 0x140000000U));

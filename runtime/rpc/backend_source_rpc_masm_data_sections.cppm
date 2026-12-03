@@ -306,8 +306,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
             const auto kind = core::effective_reference_kind(reference);
             if (reference.source_reference ||
                 kind == core::ReferenceKind::fallthrough || kind == core::ReferenceKind::scalar ||
-                kind == core::ReferenceKind::stack || reference.location_kind == core::ReferenceLocationKind::stack ||
-                reference.location_kind == core::ReferenceLocationKind::register_location)
+                source_materialization::is_stack_or_register_masm_reference(reference))
                 return {};
             if (!reference.target && !reference.target_entity)
                 return {};

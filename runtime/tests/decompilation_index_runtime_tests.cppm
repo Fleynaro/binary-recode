@@ -141,6 +141,22 @@ public:
     mutable std::size_t durable_artifact_reads{};
 };
 
+TEST(SourceMaterializationRuntimeProvider, IdentifiesStackAndRegisterReferencesAsNonMemoryTargets) {
+    core::Reference reference;
+    reference.kind = core::ReferenceKind::stack;
+    EXPECT_TRUE(source_materialization::is_stack_or_register_masm_reference(reference));
+
+    reference.kind = core::ReferenceKind::read;
+    reference.location_kind = core::ReferenceLocationKind::stack;
+    EXPECT_TRUE(source_materialization::is_stack_or_register_masm_reference(reference));
+
+    reference.location_kind = core::ReferenceLocationKind::register_location;
+    EXPECT_TRUE(source_materialization::is_stack_or_register_masm_reference(reference));
+
+    reference.location_kind = core::ReferenceLocationKind::memory;
+    EXPECT_FALSE(source_materialization::is_stack_or_register_masm_reference(reference));
+}
+
 TEST(SourceMaterializationRuntimeProvider, RecoversTypedGlobalsFromDurableArtifacts) {
     auto runtime = std::make_shared<GlobalArtifactRuntimeAccess>();
     runtime->artifact_json =

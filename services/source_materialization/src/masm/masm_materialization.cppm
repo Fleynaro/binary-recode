@@ -288,6 +288,7 @@ struct MemoryReadRequirements final {
     const Instruction& instruction, const core::Reference& reference, const core::MemoryRegion& region,
     std::uint64_t image_base) {
     if (!reference.target || reference.external || is_function_reference(reference.kind) ||
+        reference.kind == core::ReferenceKind::stack ||
         reference.kind == core::ReferenceKind::scalar || reference.kind == core::ReferenceKind::fallthrough ||
         reference.location_kind == core::ReferenceLocationKind::stack ||
         reference.location_kind == core::ReferenceLocationKind::register_location)
