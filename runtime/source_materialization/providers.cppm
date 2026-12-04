@@ -251,6 +251,14 @@ public:
 inline constexpr std::size_t maximum_source_masm_data_object_count{131'072U};
 inline constexpr std::size_t maximum_source_masm_section_reference_rows{1'048'576U};
 
+/// Returns whether a reference describes a frame slot or register rather than addressable program memory.
+/// MASM renders these locations directly in operands such as `[RSP + offset]`; they must not enter symbol lookup.
+[[nodiscard]] inline bool is_stack_or_register_masm_reference(const core::Reference& reference) noexcept {
+    return reference.kind == core::ReferenceKind::stack ||
+           reference.location_kind == core::ReferenceLocationKind::stack ||
+           reference.location_kind == core::ReferenceLocationKind::register_location;
+}
+
 /// Bounded source-address reference capture used by the runtime MASM input provider.
 struct SourceMasmReferenceCapture final {
     std::map<core::Address, std::vector<core::Reference>> references_by_address;
@@ -281,9 +289,17 @@ struct SourceMasmRangeReferenceCaptureStats final {
     std::size_t reference_row_count{};
 };
 
-/// Bounded data/label symbols whose addresses lie in one initialized MASM section.
+/// An existing imported data symbol whose address lies in one initialized MASM section.
+struct SourceMasmImportedGlobal final {
+    std::string entity_id;
+    core::Address address;
+    std::string symbol_name;
+};
+
+/// Bounded data/label symbols and import names captured from one initialized MASM section.
 struct SourceMasmSectionSymbolCapture final {
     std::vector<std::pair<std::string, core::Address>> symbols_by_identity;
+    std::vector<SourceMasmImportedGlobal> imported_globals;
     std::size_t page_count{};
 };
 
@@ -1457,7 +1473,7 @@ public:
                     range.direction = core::contracts::ListingQueryDirection::forward;
                     range.include_instructions_overlapping_start = false;
                     const auto page = query_->listing_range_page(
-                        range, stop, core::contracts::QueryAccessPattern::bounded_transient);
+                        range, stop, core::contracts::QueryAccessPattern::sequential_scan);
                     if (!page)
                         return fail(page.error(), "listing_page_query_failed");
                     ++stats.page_count;
@@ -1932,6 +1948,9 @@ public:
                     (symbol.kind != core::SymbolKind::data && symbol.kind != core::SymbolKind::label))
                     continue;
                 capture.symbols_by_identity.emplace_back(symbol.id.value(), *symbol.address);
+                if (symbol.kind == core::SymbolKind::data && symbol.source == core::SymbolSource::import &&
+                    symbol.name.starts_with("__imp_") && symbol.name.size() > 6U)
+                    capture.imported_globals.push_back({symbol.id.value(), *symbol.address, symbol.name});
                 if (capture.symbols_by_identity.size() > maximum_symbols) {
                     auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                    "MASM data section exceeds its 131072-symbol capture limit");
@@ -1961,6 +1980,13 @@ public:
             std::unique(capture.symbols_by_identity.begin(), capture.symbols_by_identity.end(),
                         [](const auto& left, const auto& right) { return left.first == right.first; }),
             capture.symbols_by_identity.end());
+        std::ranges::sort(capture.imported_globals, [](const auto& left, const auto& right) {
+            return std::tie(left.address, left.entity_id) < std::tie(right.address, right.entity_id);
+        });
+        capture.imported_globals.erase(
+            std::unique(capture.imported_globals.begin(), capture.imported_globals.end(),
+                        [](const auto& left, const auto& right) { return left.entity_id == right.entity_id; }),
+            capture.imported_globals.end());
         span.attribute("recode.source.provider.page_count", static_cast<std::int64_t>(capture.page_count));
         span.attribute("recode.source.provider.symbol_count",
                        static_cast<std::int64_t>(capture.symbols_by_identity.size()));
@@ -2052,6 +2078,16 @@ public:
                        static_cast<std::int64_t>(records->size()));
         span.result("bounded_file_records_loaded");
         return records;
+    }
+
+    /// Loads indexed section-part records for one owner above a retained part boundary.
+    [[nodiscard]] auto source_file_records_for_artifact_owner_after_part(std::string_view owner_id,
+                                                                         std::uint32_t part_index) const {
+        if (!dependency_index_)
+            return core::Result<std::vector<recode::runtime::decompilation_index::SourceFileIndexRecord>>{
+                std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                  "Source-file index provider is unavailable"))};
+        return dependency_index_->source_file_records_for_artifact_owner_after_part(owner_id, part_index);
     }
 
     [[nodiscard]] core::Result<recode::runtime::decompilation_index::SourceFilePublicationPreparation>
@@ -2178,6 +2214,14 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Source-file index provider is unavailable"));
         return dependency_index_->remove_source_file(identity);
+    }
+
+    /// Removes one bounded batch of source-file index rows in a single transaction.
+    [[nodiscard]] core::Result<void> remove_files(std::span<const core::SourceFileIdentity> identities) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Source-file index provider is unavailable"));
+        return dependency_index_->remove_source_files(identities);
     }
 
     [[nodiscard]] auto source_file_index_summary() const {
@@ -2679,7 +2723,11 @@ capture_masm_references(const std::shared_ptr<const core::contracts::IProjectQue
                 if (page.total_count > page_offset + page.references.size())
                     has_more = true;
                 for (const auto& reference : page.references) {
-                    if (reference.source != batch[index] || reference.source_reference)
+                    // Stack-analysis edges describe frame-relative operands, not addressable program symbols. Drop
+                    // them before target identities and addresses enter the MASM resolver's working set. Some
+                    // producers use ReferenceKind::stack; imported references can instead use location_kind=stack.
+                    if (reference.source != batch[index] || reference.source_reference ||
+                        is_stack_or_register_masm_reference(reference))
                         continue;
                     if (capture.reference_count >= maximum_references)
                         return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
@@ -3058,14 +3106,15 @@ public:
 
     /// Streams an artifact under `<project>/recode` without retaining a second complete output copy.
     [[nodiscard]] core::Result<bool>
-    publish_stream(std::string_view relative_path, const std::function<void(std::ostream&)>& produce) const {
+    publish_stream(std::string_view relative_path, const std::function<void(std::ostream&)>& produce,
+                   const std::function<core::Result<bool>()>& publication_gate = {}) const {
         if (!produce)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                       "Generated artifact publication requires a writer"));
         const auto target = resolve_target(relative_path, true);
         if (!target)
             return std::unexpected(target.error());
-        return GeneratedSourceFilePublisher::publish_stream(*target, produce);
+        return GeneratedSourceFilePublisher::publish_stream(*target, produce, publication_gate);
     }
 
     /// Removes one artifact under `<project>/recode`; missing files are a successful no-op.

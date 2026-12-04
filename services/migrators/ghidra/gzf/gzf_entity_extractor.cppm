@@ -282,10 +282,21 @@ struct GzfInstructionInput final {
     return std::string{digits.data(), end};
 }
 
-/// Decodes Ghidra's relative and absolute address keys using the persisted Program image offset and ADDRESS MAP rows.
+/// Decodes the typed Ghidra AddressMapDB address spaces using the persisted Program image offset and ADDRESS MAP rows.
 ///
-/// Ghidra stores a four-bit encoding tag, a 28-bit base index, and a 32-bit segment offset. Relative keys add the
-/// Program image offset in the default RAM space; absolute keys deliberately omit it, matching AddressMapDB.
+/// Memory keys use the four-bit type, 28-bit base index, and 32-bit segment offset. Stack, register, external,
+/// variable, and hash keys use the address-space-specific payload layouts from AddressMapDB.
+enum class GzfAddressKind : std::uint8_t {
+    memory,
+    register_location,
+    stack,
+    external,
+    variable,
+    hash,
+    opaque,
+};
+
+/// Decodes Ghidra's AddressMapDB keys using the persisted Program image offset and ADDRESS MAP rows.
 class GzfProgramAddressDecoder final {
 public:
     /// Reconstructs the source address map from Program properties and the persisted ADDRESS MAP manager table.
@@ -331,9 +342,25 @@ public:
         return decoder;
     }
 
-    /// Decodes a stored AddressMapDB long key or returns its explicit opaque form for non-memory address spaces.
+    /// Returns the semantic address-space class encoded in an AddressMapDB key.
     /// @param key Raw signed DB LongField bits stored by a ProgramDB manager.
-    /// @return Human-readable address for RAM encodings or a tagged opaque Ghidra key for other address kinds.
+    /// @return Address kind represented by the AddressMapDB type tag.
+    [[nodiscard]] static GzfAddressKind decode_kind(std::uint64_t key) noexcept {
+        switch ((key >> 60U) & 0x0fU) {
+        case 1U:
+        case 2U: return GzfAddressKind::memory;
+        case 3U: return GzfAddressKind::register_location;
+        case 4U: return GzfAddressKind::stack;
+        case 5U: return GzfAddressKind::external;
+        case 6U: return GzfAddressKind::variable;
+        case 7U: return GzfAddressKind::hash;
+        default: return GzfAddressKind::opaque;
+        }
+    }
+
+    /// Decodes a stored AddressMapDB long key, retaining typed non-memory address spaces.
+    /// @param key Raw signed DB LongField bits stored by a ProgramDB manager.
+    /// @return Human-readable address for RAM encodings or a stable named-space address for other known kinds.
     [[nodiscard]] std::string decode(std::uint64_t key) const {
         const auto address = decode_address(key);
         return address.space == "ram" ? "0x" + hexadecimal(address.offset)
@@ -342,14 +369,40 @@ public:
 
     /// Decodes an AddressMapDB key directly into the typed common address without formatting and reparsing text.
     /// @param key Raw signed DB LongField bits stored by a ProgramDB manager.
-    /// @return Typed address with the same RAM, named-space, or opaque-key semantics as `decode`.
+    /// @return Typed address preserving recognized Ghidra address-space semantics.
     [[nodiscard]] core::Address decode_address(std::uint64_t key) const {
         constexpr std::uint64_t address_type_mask{0x0fU};
         constexpr std::uint64_t base_index_mask{0x0fffffffU};
         constexpr std::uint64_t offset_mask{0xffffffffU};
         const auto type = (key >> 60U) & address_type_mask;
-        if (type != 1U && type != 2U)
+        const auto address_offset = key & offset_mask;
+        constexpr auto address_space_namespace = [](std::uint64_t address_key) {
+            return (address_key >> 32U) & base_index_mask;
+        };
+        constexpr auto named_space = [](std::string_view kind, std::uint64_t namespace_id) {
+            return namespace_id == 0U ? std::string{kind}
+                                      : std::format("{}_namespace_{:x}", kind, namespace_id);
+        };
+        switch (decode_kind(key)) {
+        case GzfAddressKind::register_location:
+            return core::Address{core::AddressSpaceId{named_space("register", address_space_namespace(key))},
+                                 address_offset};
+        case GzfAddressKind::stack:
+            return core::Address{core::AddressSpaceId{named_space("stack", address_space_namespace(key))},
+                                 static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                                     static_cast<std::int32_t>(address_offset)))};
+        case GzfAddressKind::external:
+            return core::Address{core::AddressSpaceId{named_space("external", address_space_namespace(key))},
+                                 address_offset};
+        case GzfAddressKind::variable:
+            return core::Address{core::AddressSpaceId{"variable"}, address_offset};
+        case GzfAddressKind::hash:
+            return core::Address{core::AddressSpaceId{"hash"}, key & 0x0fffffffffffffffULL};
+        case GzfAddressKind::opaque:
             return core::Address{core::AddressSpaceId{"ghidra-key"}, key};
+        case GzfAddressKind::memory:
+            break;
+        }
 
         const auto base_index = (key >> 32U) & base_index_mask;
         const auto base = bases_.find(static_cast<std::int64_t>(base_index));
@@ -7139,12 +7192,20 @@ private:
             return std::unexpected(record_error(
                 "A GZF shifted reference has no valid shift value", "FROM REFS", std::to_string(ordinal)));
         const auto target_address = address_decoder.decode(target_key);
+        const auto target_kind = GzfProgramAddressDecoder::decode_kind(target_key);
         const auto kind = reference_kind(type_id);
         const auto origin = reference_origin(flags);
-        const bool external = target_address.starts_with("ghidra-key:");
-        const std::string_view location_kind = external ? "external" : offset_reference ? "offset_memory"
-                                                        : shift_reference ? "shifted_memory"
-                                                        : type_id == 110U || type_id == 111U ? "stack" : "memory";
+        const bool stack_target = target_kind == GzfAddressKind::stack;
+        const bool register_target = target_kind == GzfAddressKind::register_location;
+        const bool external = target_kind == GzfAddressKind::external || target_kind == GzfAddressKind::variable ||
+                              target_kind == GzfAddressKind::hash || target_kind == GzfAddressKind::opaque ||
+                              target_address.starts_with("ghidra-key:");
+        const std::string_view location_kind = stack_target || type_id == 110U || type_id == 111U ? "stack"
+            : register_target ? "register"
+            : external ? "external"
+            : offset_reference ? "offset_memory"
+            : shift_reference ? "shifted_memory"
+            : "memory";
         const bool primary = (flags & 0x02U) != 0U;
         const auto source = parse_reference_address(source_address);
         if (!source)
@@ -7156,10 +7217,11 @@ private:
         reference.target = target;
         reference.kind = migration_reference_kind(kind);
         reference.origin = origin;
-        reference.location_kind = external ? core::ReferenceLocationKind::external
-                                   : offset_reference ? core::ReferenceLocationKind::offset_memory
-                                   : shift_reference ? core::ReferenceLocationKind::shifted_memory
-                                   : type_id == 110U || type_id == 111U ? core::ReferenceLocationKind::stack
+        reference.location_kind = location_kind == "stack" ? core::ReferenceLocationKind::stack
+                                   : location_kind == "register" ? core::ReferenceLocationKind::register_location
+                                   : location_kind == "external" ? core::ReferenceLocationKind::external
+                                   : location_kind == "offset_memory" ? core::ReferenceLocationKind::offset_memory
+                                   : location_kind == "shifted_memory" ? core::ReferenceLocationKind::shifted_memory
                                                                         : core::ReferenceLocationKind::memory;
         reference.primary = primary;
         reference.external = external;
@@ -7179,6 +7241,8 @@ private:
             reference.offset = std::bit_cast<std::int64_t>(*offset_or_shift);
         if (shift_reference)
             reference.shift = static_cast<std::uint32_t>(*offset_or_shift);
+        if (stack_target && target)
+            reference.stack_offset = static_cast<std::int32_t>(target->offset & 0xffffffffU);
         switch (reference.kind) {
         case core::ReferenceKind::read:
         case core::ReferenceKind::read_indirect:

@@ -35,6 +35,7 @@ import recode.runtime.rpc.service.source.resolution;
 import recode.runtime.rpc.service.source.text_builder;
 import recode.runtime.rpc.service.source.type_rendering;
 import recode.runtime.rpc.service.source.tree;
+import recode.runtime.source_materialization.providers;
 import std;
 
 export namespace recode::runtime::rpc::service {
@@ -49,6 +50,20 @@ external_call_targets_from_callsite_pages(std::span<const core::ReferencePage> p
 [[nodiscard]] std::vector<core::Address>
 indirect_call_pointer_cells(std::span<const core::ReferencePage> pages,
                             const std::set<core::Address>& indirect_callsites);
+
+/// Bounded Listing or decoded-byte evidence for an unowned address-taken executable target.
+struct AddressTakenCodeTargetListingCapture final {
+    std::vector<core::contracts::ListingQueryRecord> records;
+    std::vector<core::Reference> decoded_operand_references;
+    bool missing_listing_start{};
+    bool decoded{};
+    bool rejected_decode{};
+};
+
+/// Captures a target body from indexed Listing rows, decoding a bounded byte gap when Listing has no start row.
+[[nodiscard]] core::Result<AddressTakenCodeTargetListingCapture> capture_address_taken_code_target_listing(
+    recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider& provider,
+    const core::Address& address, const core::MemoryRegion& region, std::stop_token stop = {});
 } // namespace detail
 
 namespace api = recode::runtime::api;
@@ -121,6 +136,8 @@ struct BackendSourceRpcContext final {
     BackendListingState& listing_state;
     /// Source overlays, generation status, and generated-artifact repository owned by BackendService.
     BackendSourceState& source_state;
+    /// Controls whether incomplete MASM outputs retain active assembler `.ERR` directives.
+    bool masm_non_strict_errors{true};
     /// Source-materialization implementation supplied by the BackendService composition root.
     std::shared_ptr<const core::contracts::ISourceMaterializationService> materialization_service;
     /// Backend-owned worker slot whose lifetime outlives this persistent service collaborator.
@@ -477,13 +494,14 @@ public:
     /// Persists currentness manifests after every shared header was generated through a durable file task.
     [[nodiscard]] core::Result<void> finalize_queued_project_headers(std::uint64_t expected_project_revision);
 
-    /// Streams one initialized non-code region into its standalone MASM section artifact.
-    /// Reads only the selected region's bytes and indexed symbols/references from one pinned project revision.
-    [[nodiscard]] core::Result<void> regenerate_masm_data_section(const core::MemoryRegion& region,
-                                                                  std::string_view artifact_name,
-                                                                  std::uint64_t requested_revision,
-                                                                  std::string_view input_fingerprint,
-                                                                  std::stop_token stop);
+    /// Plans, publishes one part, or finalizes the root for an initialized non-code section.
+    /// A zero part index and zero part count requests the complete-boundary plan; a positive index publishes one part;
+    /// a zero index and positive count publishes the root after all child tasks complete.
+    [[nodiscard]] core::Result<std::vector<std::pair<std::uint64_t, std::uint64_t>>> regenerate_masm_data_section(
+        const core::MemoryRegion& region, std::string_view artifact_name, std::uint64_t requested_revision,
+        std::string_view input_fingerprint, std::uint32_t part_index, std::uint32_t part_count,
+        std::optional<std::pair<std::uint64_t, std::uint64_t>> part_range,
+        const std::function<core::Result<bool>()>& publication_gate, std::stop_token stop);
 
     /// Returns a bounded source-tree summary without enumerating model entities for large projects.
     /// @param type_count Exact count of canonical data-type records used to bound initial source inventory work.

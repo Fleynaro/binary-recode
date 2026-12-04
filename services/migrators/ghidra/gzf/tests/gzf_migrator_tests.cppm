@@ -27,6 +27,46 @@ namespace gzf = recode::services::migrators::ghidra::gzf;
 namespace telemetry = recode::observability::telemetry;
 namespace core = recode::core;
 
+TEST(GzfProgramAddressDecoder, PreservesTypedNonMemoryAddressSpaces) {
+    const std::vector<gzf::GzfDatabaseRecord> program_rows{
+        {"Image Offset", R"([{"name":"Value","value":"140000000"}])"},
+    };
+    const std::vector<gzf::GzfDatabaseRecord> address_rows{
+        {"0", R"([{"name":"Segment","value":0},{"name":"Space Name","value":"ram"},{"name":"Deleted","value":false}])"},
+    };
+    const auto decoder = gzf::GzfProgramAddressDecoder::create(program_rows, address_rows);
+    ASSERT_TRUE(decoder);
+
+    const auto stack_key = 0x40000000fffffff8ULL;
+    const auto stack = decoder->decode_address(stack_key);
+    EXPECT_EQ(gzf::GzfProgramAddressDecoder::decode_kind(stack_key), gzf::GzfAddressKind::stack);
+    EXPECT_EQ(stack.space, "stack");
+    EXPECT_EQ(stack.offset, static_cast<std::uint64_t>(static_cast<std::int64_t>(-8)));
+
+    const auto register_key = 0x3000000300000010ULL;
+    const auto register_address = decoder->decode_address(register_key);
+    EXPECT_EQ(gzf::GzfProgramAddressDecoder::decode_kind(register_key), gzf::GzfAddressKind::register_location);
+    EXPECT_EQ(register_address.space, "register_namespace_3");
+    EXPECT_EQ(register_address.offset, 0x10U);
+
+    const auto external_key = 0x5000000200001234ULL;
+    const auto external = decoder->decode_address(external_key);
+    EXPECT_EQ(gzf::GzfProgramAddressDecoder::decode_kind(external_key), gzf::GzfAddressKind::external);
+    EXPECT_EQ(external.space, "external_namespace_2");
+    EXPECT_EQ(external.offset, 0x1234U);
+
+    const auto variable_key = 0x6000000000004321ULL;
+    EXPECT_EQ(decoder->decode_address(variable_key).space, "variable");
+    const auto hash_key = 0x7000123456789abcULL;
+    const auto hash = decoder->decode_address(hash_key);
+    EXPECT_EQ(hash.space, "hash");
+    EXPECT_EQ(hash.offset, 0x000123456789abcULL);
+
+    const auto opaque_key = 0x8000000000000042ULL;
+    EXPECT_EQ(gzf::GzfProgramAddressDecoder::decode_kind(opaque_key), gzf::GzfAddressKind::opaque);
+    EXPECT_EQ(decoder->decode_address(opaque_key).space, "ghidra-key");
+}
+
 /// Verifies the native provider registry resolves GZF dynamic datatypes through the shared domain contract.
 TEST(GzfDynamicDataTypeTest, RegistryResolvesUnwindDialogMenuAndRichInstances) {
     const auto registry = gzf::dynamic_data_type_registry();
@@ -1898,6 +1938,12 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
                     reference.source.offset == std::numeric_limits<std::uint64_t>::max() - 1U;
                 EXPECT_EQ(reference.entry_point, is_ghidra_external_entry_point) << entity.source_id;
                 exported_entry_point_reference_found |= is_ghidra_external_entry_point;
+                if (reference.location_kind == recode::core::ReferenceLocationKind::stack) {
+                    EXPECT_TRUE(reference.stack_offset.has_value()) << entity.source_id;
+                    EXPECT_TRUE(reference.target->space.name().starts_with("stack")) << entity.source_id;
+                } else if (reference.location_kind == recode::core::ReferenceLocationKind::register_location) {
+                    EXPECT_TRUE(reference.target->space.name().starts_with("register")) << entity.source_id;
+                }
                 EXPECT_EQ(reference.provenance, "ghidra_gzf") << entity.source_id;
             }
         } else if (entity.kind == "program") {

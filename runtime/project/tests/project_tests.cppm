@@ -18,6 +18,7 @@ import recode.runtime.project.runtime_core;
 import recode.runtime.decompilation_index.index;
 import recode.runtime.decompilation_index.snapshot;
 import recode.runtime.task_queue.sqlite_store;
+import recode.runtime.storage.sqlite_connection;
 import recode.runtime.workers.task;
 import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.workers.pool;
@@ -29,6 +30,7 @@ namespace recode::runtime::project::tests {
 namespace {
 
 namespace telemetry = recode::observability::telemetry;
+namespace storage = recode::runtime::storage;
 
 /// Creates a deterministic copy-on-test project path under the platform temp directory.
 [[nodiscard]] std::filesystem::path test_directory() {
@@ -1972,13 +1974,22 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
     };
     const auto expected_sections = static_cast<std::size_t>(std::ranges::count_if(regions, is_data_like));
     ASSERT_GE(expected_sections, 2U) << "The PE fixture should contain multiple initialized non-code sections";
+    const auto expected_parts = static_cast<std::uint32_t>(
+        2U * std::ranges::count_if(regions, [&](const auto& region) {
+            return is_data_like(region) && region.range.end.offset > region.range.start.offset;
+        }) + std::ranges::count_if(regions, [&](const auto& region) {
+            return is_data_like(region) && region.range.end.offset == region.range.start.offset;
+        }));
 
     std::atomic_uint32_t active_publishers{};
     std::atomic_uint32_t maximum_active_publishers{};
     std::atomic_uint32_t completed_publishers{};
     session->set_generated_masm_data_section_task_publisher(
         [&](const core::MemoryRegion& region, std::string_view artifact_name, std::uint64_t revision,
-            std::string_view fingerprint, std::stop_token stop) {
+            std::string_view fingerprint, std::uint32_t part_index, std::uint32_t part_count,
+            std::optional<std::pair<std::uint64_t, std::uint64_t>> part_range,
+            const std::function<core::Result<bool>()>& publication_gate, std::stop_token stop)
+            -> core::Result<std::vector<std::pair<std::uint64_t, std::uint64_t>>> {
             EXPECT_TRUE(is_data_like(region));
             EXPECT_FALSE(artifact_name.empty());
             if (!region.file_backed)
@@ -1986,14 +1997,51 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
             EXPECT_EQ(revision, expected_revision);
             EXPECT_FALSE(fingerprint.empty());
             EXPECT_FALSE(stop.stop_requested());
+            if (part_index != 0U || part_count != 0U) {
+                if (!publication_gate)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "MASM part publication gate is missing"));
+                const auto current_plan = publication_gate();
+                if (!current_plan)
+                    return std::unexpected(current_plan.error());
+                if (!*current_plan)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                             "MASM section plan changed during test publication"));
+            }
+            const auto section_size = region.range.end.offset - region.range.start.offset + 1U;
+            if (part_index == 0U && part_count == 0U && !part_range) {
+                const auto midpoint = section_size / 2U;
+                if (midpoint == 0U)
+                    return std::vector<std::pair<std::uint64_t, std::uint64_t>>{{0U, section_size}};
+                return std::vector<std::pair<std::uint64_t, std::uint64_t>>{{0U, midpoint}, {midpoint, section_size}};
+            }
+            if (part_index == 0U && part_count != 0U && !part_range)
+                return std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
+            EXPECT_GT(part_index, 0U);
+            const auto midpoint = section_size / 2U;
+            const auto expected_part_count = midpoint == 0U ? 1U : 2U;
+            EXPECT_EQ(part_count, expected_part_count);
+            if (!part_range)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "part range was absent"));
+            EXPECT_EQ(part_range->first,
+                      expected_part_count == 1U || part_index == 1U ? 0U : midpoint);
+            EXPECT_EQ(part_range->second,
+                      expected_part_count == 1U || part_index == 2U ? section_size : midpoint);
             const auto active = active_publishers.fetch_add(1U, std::memory_order_acq_rel) + 1U;
             auto maximum = maximum_active_publishers.load(std::memory_order_relaxed);
             while (active > maximum &&
                    !maximum_active_publishers.compare_exchange_weak(maximum, active, std::memory_order_relaxed)) {}
+            // Hold the first part briefly so another dispatcher slot has time to claim an independent sibling.
+            const auto parallel_probe_deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds{100};
+            while (maximum_active_publishers.load(std::memory_order_acquire) < 2U &&
+                   std::chrono::steady_clock::now() < parallel_probe_deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
             std::this_thread::sleep_for(std::chrono::milliseconds{5});
             active_publishers.fetch_sub(1U, std::memory_order_acq_rel);
             completed_publishers.fetch_add(1U, std::memory_order_release);
-            return core::Result<void>{};
+            return std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
         });
 
     const auto queued = session->enqueue_masm_data_section_generation(expected_revision);
@@ -2001,7 +2049,8 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
     EXPECT_EQ(*queued, expected_sections);
     const auto lane = session->runtime_task_queue()->configuration("masm_generation");
     ASSERT_TRUE(lane.has_value()) << (lane ? "" : lane.error().message);
-    EXPECT_EQ(lane->concurrency_limit, 1U);
+    EXPECT_GE(lane->concurrency_limit, 1U);
+    EXPECT_LE(lane->concurrency_limit, 4U);
     const auto companion_lane = session->runtime_task_queue()->configuration("masm_companion_generation");
     ASSERT_TRUE(companion_lane.has_value()) << (companion_lane ? "" : companion_lane.error().message);
     EXPECT_EQ(companion_lane->concurrency_limit, 8U);
@@ -2013,16 +2062,34 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
         ASSERT_TRUE(page.has_value()) << (page ? "" : page.error().message);
         tasks = *page;
         const auto complete = std::ranges::count_if(tasks, [](const auto& task) {
-            return task.status == "completed";
+            return task.task_kind == "regenerate_masm_data_section" && task.status == "completed";
         });
         if (static_cast<std::size_t>(complete) == expected_sections)
             break;
         std::this_thread::sleep_for(std::chrono::milliseconds{10});
     }
-    ASSERT_EQ(tasks.size(), expected_sections);
-    EXPECT_TRUE(std::ranges::all_of(tasks, [](const auto& task) { return task.status == "completed"; }));
-    EXPECT_EQ(completed_publishers.load(std::memory_order_acquire), expected_sections);
-    EXPECT_EQ(maximum_active_publishers.load(std::memory_order_acquire), lane->concurrency_limit);
+    auto coordinators = tasks | std::views::filter([](const auto& task) {
+                            return task.task_kind == "regenerate_masm_data_section";
+                        });
+    EXPECT_EQ(std::ranges::distance(coordinators), expected_sections);
+    std::string task_diagnostics;
+    for (const auto& task : tasks) {
+        if (task.task_kind == "regenerate_masm_data_section" ||
+            task.task_kind == "regenerate_masm_data_section_part") {
+            task_diagnostics += std::format("{}#{} status={} error={}; ", task.task_kind,
+                                            task.function_identity, task.status, task.last_error);
+            EXPECT_NE(task.task_name.find("asm/"), std::string::npos) << task.task_name;
+            if (task.task_kind == "regenerate_masm_data_section_part")
+                EXPECT_TRUE(task.task_name.ends_with(".asm") || task.task_name.ends_with(".inc"))
+                    << task.task_name;
+        }
+    }
+    EXPECT_TRUE(std::ranges::all_of(coordinators, [](const auto& task) { return task.status == "completed"; }))
+        << task_diagnostics;
+    EXPECT_EQ(completed_publishers.load(std::memory_order_acquire), expected_parts);
+    EXPECT_GE(maximum_active_publishers.load(std::memory_order_acquire),
+              std::min<std::uint32_t>(lane->concurrency_limit,
+                                      expected_parts));
 
     const auto selected_region = std::ranges::find_if(regions, is_data_like);
     ASSERT_NE(selected_region, regions.end());
@@ -2031,7 +2098,7 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
     ASSERT_TRUE(targeted_refresh.has_value())
         << (targeted_refresh ? "" : targeted_refresh.error().message);
     EXPECT_GE(*targeted_refresh, 1U);
-    EXPECT_EQ(completed_publishers.load(std::memory_order_acquire), expected_sections)
+    EXPECT_EQ(completed_publishers.load(std::memory_order_acquire), expected_parts)
         << "An identical section revision should coalesce with its already completed task";
 
     snapshot.reset();
@@ -2356,6 +2423,17 @@ TEST(ProjectRuntimeTest, DecompileAllRetriesOnlyFailedSourceFilesAfterArtifactsC
     const auto started = session->start_decompile_all_functions();
     ASSERT_TRUE(started) << (started ? "" : started.error().message);
     ASSERT_TRUE(started->new_run);
+    auto runtime_queue = storage::SqliteConnection::open_readonly(
+        config.directory / ".recode" / "runtime" / "runtime.sqlite");
+    ASSERT_TRUE(runtime_queue) << (runtime_queue ? "" : runtime_queue.error().message);
+    const std::array<std::string, 1> coordinator_identity{std::to_string(started->task_id)};
+    const auto coordinator_priority = (*runtime_queue)->query_text_rows(
+        "SELECT priority FROM runtime_tasks WHERE task_id=?;", coordinator_identity);
+    ASSERT_TRUE(coordinator_priority) << (coordinator_priority ? "" : coordinator_priority.error().message);
+    ASSERT_EQ(coordinator_priority->size(), 1U);
+    ASSERT_EQ(coordinator_priority->front().size(), 1U);
+    EXPECT_EQ(coordinator_priority->front().front(), "0")
+        << "The explicit all-functions coordinator must run alongside the work it enables, not behind its waiters";
     const auto wait_for_parent = [&](std::string_view result_key) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
         while (std::chrono::steady_clock::now() < deadline) {
@@ -2380,6 +2458,25 @@ TEST(ProjectRuntimeTest, DecompileAllRetriesOnlyFailedSourceFilesAfterArtifactsC
                                                                "decompile_function");
     ASSERT_TRUE(function_task_page) << (function_task_page ? "" : function_task_page.error().message);
     ASSERT_FALSE(function_task_page->empty());
+    std::string function_task_placeholders;
+    std::vector<std::string> function_task_ids;
+    function_task_ids.reserve(function_task_page->size());
+    for (const auto& function_task : *function_task_page) {
+        if (!function_task_placeholders.empty())
+            function_task_placeholders.push_back(',');
+        function_task_placeholders.push_back('?');
+        function_task_ids.push_back(std::to_string(function_task.task_id));
+    }
+    const auto function_priorities = (*runtime_queue)->query_text_rows(
+        "SELECT priority FROM runtime_tasks WHERE task_id IN (" + function_task_placeholders + ");",
+        function_task_ids);
+    ASSERT_TRUE(function_priorities) << (function_priorities ? "" : function_priorities.error().message);
+    ASSERT_EQ(function_priorities->size(), function_task_page->size());
+    for (const auto& row : *function_priorities) {
+        ASSERT_EQ(row.size(), 1U);
+        EXPECT_EQ(row.front(), "0")
+            << "Bulk function pages must not be starved by source files waiting on those function artifacts";
+    }
     for (const auto& function_task : *function_task_page)
         EXPECT_FALSE(function_task.parent_task_id.has_value())
             << "Project-wide discovery must enqueue globally shared function work without coordinator ownership";

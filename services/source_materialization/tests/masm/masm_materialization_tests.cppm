@@ -7,6 +7,7 @@ export module recode.services.source_materialization.tests.masm_materialization;
 
 import recode.core;
 import recode.source_materialization.masm;
+import recode.source_materialization.masm.data_sections;
 import recode.source_materialization.msvc_name_mangler;
 import std;
 
@@ -148,6 +149,13 @@ TEST(MasmMaterialization, RejectsEmptyOrDuplicatePersistedFunctionLinkages) {
     EXPECT_NE(duplicate_result.error().message.find("duplicate function identity"), std::string::npos);
 }
 
+TEST(MasmMaterializationService, RendersErrorDirectivesConsistentlyForStrictness) {
+    EXPECT_EQ(masm::assembler_error_directive("unresolved target at 0x14001234", true),
+              ";.ERR <unresolved target at 0x14001234>\n");
+    EXPECT_EQ(masm::assembler_error_directive("unresolved target at 0x14001234", false),
+              ".ERR <unresolved target at 0x14001234>\n");
+}
+
 TEST(MasmMaterializationService, AttachesResolvedReferencesAndCreatesPrivateFunctionStubs) {
     const core::AddressSpaceId ram{"ram"};
     const core::Address source{ram, 0x140001000U};
@@ -202,6 +210,31 @@ TEST(MasmMaterializationService, AttachesResolvedReferencesAndCreatesPrivateFunc
     EXPECT_EQ(captured.instructions[2].references.front().kind, masm::ReferenceKind::local_label);
     EXPECT_FALSE(input.functions.back().public_definition);
     EXPECT_EQ(input.functions.back().instructions.front().assembly, "RET");
+}
+
+TEST(MasmMaterializationService, TreatsDirectBranchAsLocalOnlyWhenTargetIsInTheSameFunction) {
+    const core::AddressSpaceId ram{"ram"};
+    const core::Address source{ram, 0x140001000U};
+    const core::Address target{ram, 0x140002000U};
+    masm::Input input;
+    masm::Function source_function;
+    source_function.entity_id = "fn.source";
+    source_function.instructions.push_back({source, {0xe9U}, "JMP 140002000h", target, {}});
+    input.functions.push_back(std::move(source_function));
+    masm::Function target_function;
+    target_function.entity_id = "fn.target";
+    target_function.instructions.push_back({target, {0xc3U}, "RET", {}, {}});
+    input.functions.push_back(std::move(target_function));
+
+    masm::InstructionLocationIndex locations;
+    locations[source].emplace_back(0U, 0U);
+    locations[target].emplace_back(1U, 0U);
+
+    EXPECT_FALSE(masm::MaterializationService::is_local_branch_target(input, locations, source, target));
+
+    input.functions.front().instructions.push_back({target, {0xc3U}, "RET", {}, {}});
+    locations[target].emplace_back(0U, 1U);
+    EXPECT_TRUE(masm::MaterializationService::is_local_branch_target(input, locations, source, target));
 }
 
 TEST(MasmMaterializationService, RejectsStaleInstructionReferenceLocations) {
@@ -277,6 +310,23 @@ TEST(MasmMaterialization, LowersDirectRecursiveCallWithoutRewritingAnIndirectOpe
     EXPECT_NE(output->content.find("CALL L_ram_140001000\n"), std::string::npos);
     EXPECT_NE(output->content.find("CALL QWORD PTR [RAX]\n"), std::string::npos);
     EXPECT_EQ(output->content.find("EXTERN"), std::string::npos);
+}
+
+TEST(MasmMaterialization, RelocatesDirectTailJumpToResolvedFunctionSymbol) {
+    auto input = mixed_input();
+    auto& jump = input.functions.front().instructions[1U];
+    const core::Address target{jump.address.space, 0x140001100U};
+    jump.bytes = {0xE9U, 0U, 0U, 0U, 0U};
+    jump.assembly = "JMP 140001100h";
+    jump.branch_target = target;
+    jump.references = {{target, masm::ReferenceKind::function, "ns::beta", "?beta@@YAXXZ"}};
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("JMP ?beta@@YAXXZ"), std::string::npos);
+    EXPECT_EQ(output->content.find("JMP 140001100h"), std::string::npos);
+    EXPECT_NE(output->content.find("EXTERN ?beta@@YAXXZ:PROC"), std::string::npos);
 }
 
 /// An indexed edge into a mapped section can name the region even without a covering global. Preserve
@@ -410,6 +460,7 @@ TEST(MasmMaterialization, PreservesCopiedArrayExtentAndRelocatesEmbeddedAddressF
 /// Ensures an unrelocatable copied pointer triggers an assembler error while retaining its captured bytes for diagnosis.
 TEST(MasmMaterialization, RetainsAndDiagnosesUnresolvedCopiedAddressFieldBytes) {
     auto input = mixed_input();
+    input.non_strict_errors = false;
     const core::AddressSpaceId ram{"ram"};
     masm::ReadOnlyData copy{core::Address{ram, 0x140003200U}, "L_rdata_ram_140003200",
                             {0xDEU, 0xADU, 0xBEU, 0xEFU, 0x11U, 0x22U, 0x33U, 0x44U}, 8U};
@@ -574,11 +625,13 @@ TEST(MasmMaterialization, NeverUsesImageBaseRvaForReferencedGlobalWithoutAUsable
     const auto output = masm::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_FALSE(output->compile_ready);
+    EXPECT_TRUE(output->compile_ready);
     EXPECT_EQ(output->instruction_count, 1U);
     EXPECT_EQ(output->content.find("__ImageBase +"), std::string::npos);
     EXPECT_EQ(output->content.find("EXTERN __ImageBase:BYTE"), std::string::npos);
     EXPECT_NE(output->content.find("MOV EAX, DWORD PTR [140003000h]"), std::string::npos);
+    EXPECT_NE(output->content.find(";.ERR <Unresolved MASM reference at 0x140001000 to 0x140003000>"),
+              std::string::npos);
     EXPECT_FALSE(output->diagnostics.empty());
 }
 
@@ -827,6 +880,7 @@ TEST(MasmMaterialization, ConvertsGhidraLockAndRepeatMnemonicSuffixesToMasmPrefi
 /// Ensures a missing decoded body is a hard assembly error instead of being replaced by a fabricated NOP.
 TEST(MasmMaterialization, EmitsAssemblyErrorForAnInstructionWithoutDecodedListingText) {
     auto input = mixed_input();
+    input.non_strict_errors = false;
     input.functions.front().instructions[0U].assembly.clear();
 
     const auto output = masm::MaterializationService{}.materialize(input);
@@ -865,6 +919,7 @@ TEST(MasmMaterialization, RejectsMissingDecoratedFunctionIdentity) {
 /// Ensures an address reference without a linker identity fails assembly at the originating instruction.
 TEST(MasmMaterialization, MarksUnresolvedReferencesWithoutDiscardingTheCapturedBody) {
     auto input = mixed_input();
+    input.non_strict_errors = false;
     input.functions.front().instructions[2U].references.front().link_name.clear();
 
     const auto output = masm::MaterializationService{}.materialize(input);
@@ -875,6 +930,35 @@ TEST(MasmMaterialization, MarksUnresolvedReferencesWithoutDiscardingTheCapturedB
     EXPECT_NE(output->content.find(".ERR <Unresolved MASM reference at 0x140001007 to 0x140001100>"),
               std::string::npos);
     EXPECT_NE(output->content.find("MOV EAX, 2Ah"), std::string::npos);
+}
+
+TEST(MasmMaterialization, CommentsUnresolvedReferenceErrorsByDefault) {
+    auto input = mixed_input();
+    input.functions.front().instructions[2U].references.front().link_name.clear();
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find(";.ERR <Unresolved MASM reference at 0x140001007 to 0x140001100>"),
+              std::string::npos);
+    EXPECT_FALSE(output->diagnostics.empty());
+}
+
+TEST(MasmMaterialization, DoesNotTreatRegisterDerivedMemoryReferencesAsRelocations) {
+    auto input = mixed_input();
+    input.non_strict_errors = false;
+    auto& instruction = input.functions.front().instructions[2U];
+    instruction.assembly = "MOV RCX, QWORD PTR [RCX - 8h]";
+    instruction.references.front().kind = masm::ReferenceKind::global;
+    instruction.references.front().link_name.clear();
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find("MOV RCX, QWORD PTR [RCX - 8h]"), std::string::npos);
+    EXPECT_EQ(output->content.find(".ERR <Unresolved MASM reference"), std::string::npos);
 }
 
 TEST(MasmMaterialization, DoesNotInventDataForUnresolvedReferenceBesideStackOperand) {
@@ -1697,6 +1781,15 @@ TEST(MasmMaterializationService, SelectsSwitchDispatchesFromCapturedInstructionA
     EXPECT_EQ(selected.front().table, (core::Address{entry.space, 0x140003000U}));
     EXPECT_EQ(selected.front().allowed, (std::set<core::Address>{*dispatch.target}));
 
+    input.functions.front().instructions.front().assembly = "LEA R10, [__ImageBase]";
+    input.functions.front().instructions.front().references.push_back(
+        {core::Address{entry.space, input.preferred_image_base}, masm::ReferenceKind::global,
+         "__ImageBase", "__ImageBase", 0U});
+    const auto symbol_anchored = masm::MaterializationService{}.detect_switch_table_dispatches(
+        input, locations, references);
+    ASSERT_EQ(symbol_anchored.size(), 1U);
+    EXPECT_EQ(symbol_anchored.front().table, selected.front().table);
+
     function.instructions[2U].assembly = "ADD RAX, R11";
     input.functions.front() = std::move(function);
     EXPECT_TRUE(masm::MaterializationService{}.detect_switch_table_dispatches(
@@ -1772,6 +1865,24 @@ TEST(MasmMaterializationService, PlansBoundedMemoryCopyRelocationsAndConservativ
     EXPECT_EQ(pointer_plan->relocations.front().target.link_name, "global.target");
     EXPECT_EQ(pointer_plan->target_addresses, (std::vector<core::Address>{target}));
     EXPECT_EQ(pointer_plan->target_entity_ids, (std::vector<std::string>{"global.target"}));
+
+    auto stack_reference = pointer_reference;
+    stack_reference.kind = core::ReferenceKind::stack;
+    const std::array stack_kind_references{stack_reference};
+    const auto stack_kind_plan = service.plan_memory_copy_relocations(
+        pointer_copy, source, 0U, pointer_bytes, stack_kind_references, {}, image_base, locations);
+    ASSERT_TRUE(stack_kind_plan) << stack_kind_plan.error().message;
+    EXPECT_TRUE(stack_kind_plan->relocations.empty());
+    EXPECT_TRUE(stack_kind_plan->target_addresses.empty());
+
+    stack_reference.kind = core::ReferenceKind::read;
+    stack_reference.location_kind = core::ReferenceLocationKind::stack;
+    const std::array stack_location_references{stack_reference};
+    const auto stack_location_plan = service.plan_memory_copy_relocations(
+        pointer_copy, source, 0U, pointer_bytes, stack_location_references, {}, image_base, locations);
+    ASSERT_TRUE(stack_location_plan) << stack_location_plan.error().message;
+    EXPECT_TRUE(stack_location_plan->relocations.empty());
+    EXPECT_TRUE(stack_location_plan->target_addresses.empty());
 
     const core::Address halo_source{source.space, source.offset + 1U};
     masm::ReadOnlyData clipped_copy{halo_source, "L_clipped",
@@ -1866,6 +1977,320 @@ TEST(MasmMaterializationService, CapturesOnlyContiguousStraightLineSwitchCaseTai
     EXPECT_EQ(rejected_branch->addresses, (std::vector<core::Address>{first}));
 }
 
+TEST(MasmMaterializationService, CapturesBoundedAddressTakenCodeThunksThroughTerminalJump) {
+    const core::Address first{core::AddressSpaceId{"ram"}, 0x140227FA0U};
+    const core::Address target{first.space, 0x140068160U};
+    core::contracts::ListingQueryRecord setup;
+    setup.instruction.key.address = first;
+    setup.instruction.length = 7U;
+    setup.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x48U, 0x8DU, 0x0DU, 0x89U, 0xC0U, 0x05U, 0U}};
+    setup.instruction.mnemonic = "LEA";
+    setup.instruction.assembly = "RCX, [140284030h]";
+    core::contracts::ListingQueryRecord tail_jump;
+    tail_jump.instruction.key.address = {first.space, first.offset + 7U};
+    tail_jump.instruction.length = 5U;
+    tail_jump.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xE9U, 0xB4U, 0x01U, 0xE4U, 0xFFU}};
+    tail_jump.instruction.mnemonic = "JMP";
+    tail_jump.instruction.assembly = "140068160h";
+    tail_jump.instruction.flow.kind = core::FlowKind::branch;
+    tail_jump.instruction.flow.target = target;
+    tail_jump.instruction.flow.has_fallthrough = false;
+    tail_jump.instruction.flow.terminal = true;
+    const std::array records{setup, tail_jump};
+    const masm::MaterializationService service;
+
+    const auto captured = service.capture_address_taken_code_target(
+        records, first, "masm.address_taken_code.ram:140227fa0",
+        masm::local_function_link_name(first, "address-taken-code"));
+
+    ASSERT_TRUE(captured);
+    EXPECT_FALSE(captured->function.public_definition);
+    ASSERT_EQ(captured->function.instructions.size(), 2U);
+    EXPECT_EQ(captured->function.instructions[0].assembly, "LEA RCX, [140284030h]");
+    EXPECT_EQ(captured->function.instructions[1].assembly, "JMP 140068160h");
+    EXPECT_EQ(captured->function.instructions[1].branch_target, target);
+    ASSERT_EQ(captured->control_references.size(), 1U);
+    EXPECT_EQ(captured->control_references.front().source, tail_jump.instruction.key.address);
+    EXPECT_EQ(captured->control_references.front().target, target);
+    EXPECT_EQ(captured->control_references.front().kind, core::ReferenceKind::unconditional_jump);
+}
+
+TEST(MasmMaterializationService, CapturesIndirectTerminalBranchWithAddressOperand) {
+    const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
+    core::contracts::ListingQueryRecord setup;
+    setup.instruction.key.address = first;
+    setup.instruction.length = 1U;
+    setup.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    setup.instruction.mnemonic = "NOP";
+    setup.instruction.assembly = "NOP";
+
+    core::contracts::ListingQueryRecord indirect_jump;
+    indirect_jump.instruction.key.address = {first.space, first.offset + 1U};
+    indirect_jump.instruction.length = 6U;
+    indirect_jump.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xFFU, 0x25U, 0U, 0U, 0U, 0U}};
+    indirect_jump.instruction.mnemonic = "JMP";
+    indirect_jump.instruction.assembly = "qword ptr [140030000h]";
+    indirect_jump.instruction.flow.kind = core::FlowKind::indirect_branch;
+    indirect_jump.instruction.flow.target = {first.space, 0x140030000U};
+    indirect_jump.instruction.flow.has_fallthrough = false;
+    indirect_jump.instruction.flow.terminal = true;
+    const std::array records{setup, indirect_jump};
+
+    const masm::MaterializationService service;
+    const auto captured = service.capture_address_taken_code_target(
+        records, first, "masm.address_taken_code.ram:140001000",
+        masm::local_function_link_name(first, "address-taken-code"));
+
+    ASSERT_TRUE(captured);
+    ASSERT_EQ(captured->function.instructions.size(), 2U);
+    EXPECT_EQ(captured->function.instructions.back().assembly, "JMP qword ptr [140030000h]");
+    EXPECT_TRUE(captured->control_references.empty());
+    EXPECT_TRUE(service.address_taken_code_target_transfer_targets(*captured).empty());
+}
+
+TEST(MasmMaterializationService, FindsUniqueDirectTransfersOutsideCapturedAddressTakenBody) {
+    const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const core::Address called{first.space, 0x140010000U};
+    const core::Address conditional_target{first.space, 0x140020000U};
+    core::contracts::ListingQueryRecord direct_call;
+    direct_call.instruction.key.address = first;
+    direct_call.instruction.length = 5U;
+    direct_call.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xE8U, 0U, 0U, 0U, 0U}};
+    direct_call.instruction.mnemonic = "CALL";
+    direct_call.instruction.assembly = "140010000h";
+    direct_call.instruction.flow.kind = core::FlowKind::call;
+    direct_call.instruction.flow.target = called;
+    direct_call.instruction.flow.has_fallthrough = true;
+
+    core::contracts::ListingQueryRecord conditional_branch;
+    conditional_branch.instruction.key.address = {first.space, first.offset + 5U};
+    conditional_branch.instruction.length = 2U;
+    conditional_branch.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x75U, 0U}};
+    conditional_branch.instruction.mnemonic = "JNZ";
+    conditional_branch.instruction.assembly = "140020000h";
+    conditional_branch.instruction.flow.kind = core::FlowKind::conditional_branch;
+    conditional_branch.instruction.flow.target = conditional_target;
+    conditional_branch.instruction.flow.has_fallthrough = true;
+
+    core::contracts::ListingQueryRecord terminal_jump;
+    terminal_jump.instruction.key.address = {first.space, first.offset + 7U};
+    terminal_jump.instruction.length = 5U;
+    terminal_jump.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xE9U, 0U, 0U, 0U, 0U}};
+    terminal_jump.instruction.mnemonic = "JMP";
+    terminal_jump.instruction.assembly = "140001000h";
+    terminal_jump.instruction.flow.kind = core::FlowKind::branch;
+    terminal_jump.instruction.flow.target = first;
+    terminal_jump.instruction.flow.has_fallthrough = false;
+    terminal_jump.instruction.flow.terminal = true;
+    const std::array records{direct_call, conditional_branch, terminal_jump};
+
+    const masm::MaterializationService service;
+    const auto captured = service.capture_address_taken_code_target(
+        records, first, "masm.address_taken_code.ram:140001000",
+        masm::local_function_link_name(first, "address-taken-code"));
+
+    ASSERT_TRUE(captured);
+    EXPECT_EQ(service.address_taken_code_target_transfer_targets(*captured),
+              (std::vector<core::Address>{called, conditional_target}));
+}
+
+TEST(MasmMaterializationService, FindsExecutableAddressReferencesOutsideCapturedAddressTakenBody) {
+    const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const core::Address data_target{first.space, 0x140030000U};
+    const core::Address body_target{first.space, first.offset + 5U};
+    const core::Address scalar_target{first.space, 0x140040000U};
+    const core::Address stack_target{first.space, 0x140050000U};
+    core::contracts::ListingQueryRecord instruction;
+    instruction.instruction.key.address = first;
+    instruction.instruction.length = 5U;
+    instruction.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xE8U, 0U, 0U, 0U, 0U}};
+    instruction.instruction.mnemonic = "CALL";
+    instruction.instruction.assembly = "140010000h";
+    instruction.instruction.flow.kind = core::FlowKind::call;
+    instruction.instruction.flow.target = {first.space, 0x140010000U};
+    instruction.instruction.flow.has_fallthrough = true;
+    core::contracts::ListingQueryRecord return_instruction;
+    return_instruction.instruction.key.address = body_target;
+    return_instruction.instruction.length = 1U;
+    return_instruction.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xC3U}};
+    return_instruction.instruction.mnemonic = "RET";
+    return_instruction.instruction.assembly = "RET";
+    return_instruction.instruction.flow.kind = core::FlowKind::return_op;
+    const std::array records{instruction, return_instruction};
+
+    const masm::MaterializationService service;
+    const auto captured = service.capture_address_taken_code_target(
+        records, first, "masm.address_taken_code.ram:140001000",
+        masm::local_function_link_name(first, "address-taken-code"));
+    ASSERT_TRUE(captured);
+
+    core::Reference address_reference;
+    address_reference.source = first;
+    address_reference.target = data_target;
+    address_reference.kind = core::ReferenceKind::data;
+    core::Reference body_reference;
+    body_reference.source = first;
+    body_reference.target = body_target;
+    body_reference.kind = core::ReferenceKind::data;
+    core::Reference scalar_reference;
+    scalar_reference.source = first;
+    scalar_reference.target = scalar_target;
+    scalar_reference.kind = core::ReferenceKind::scalar;
+    core::Reference stack_reference;
+    stack_reference.source = first;
+    stack_reference.target = stack_target;
+    stack_reference.kind = core::ReferenceKind::stack;
+    stack_reference.location_kind = core::ReferenceLocationKind::stack;
+    const std::array references{address_reference, body_reference, scalar_reference, stack_reference};
+
+    EXPECT_EQ(service.address_taken_code_target_reference_targets(*captured, references),
+              (std::vector<core::Address>{{first.space, 0x140010000U}, data_target}));
+}
+
+TEST(MasmMaterializationService, CapturesAddressTakenBodiesWithInternalConditionalBranches) {
+    const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
+    core::contracts::ListingQueryRecord initial;
+    initial.instruction.key.address = first;
+    initial.instruction.length = 1U;
+    initial.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    initial.instruction.mnemonic = "NOP";
+    initial.instruction.assembly = "NOP";
+
+    core::contracts::ListingQueryRecord loop_branch;
+    loop_branch.instruction.key.address = {first.space, first.offset + 1U};
+    loop_branch.instruction.length = 2U;
+    loop_branch.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x75U, 0xFDU}};
+    loop_branch.instruction.mnemonic = "JNZ";
+    loop_branch.instruction.assembly = "140001000h";
+    loop_branch.instruction.flow.kind = core::FlowKind::conditional_branch;
+    loop_branch.instruction.flow.target = first;
+    loop_branch.instruction.flow.has_fallthrough = true;
+
+    core::contracts::ListingQueryRecord return_instruction;
+    return_instruction.instruction.key.address = {first.space, first.offset + 3U};
+    return_instruction.instruction.length = 1U;
+    return_instruction.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xC3U}};
+    return_instruction.instruction.mnemonic = "RET";
+    return_instruction.instruction.assembly = "RET";
+    return_instruction.instruction.flow.kind = core::FlowKind::return_op;
+    return_instruction.instruction.flow.has_fallthrough = false;
+
+    const std::array records{initial, loop_branch, return_instruction};
+    const masm::MaterializationService service;
+    const auto captured = service.capture_address_taken_code_target(
+        records, first, "masm.address_taken_code.ram:140001000",
+        masm::local_function_link_name(first, "address-taken-code"));
+
+    ASSERT_TRUE(captured);
+    ASSERT_EQ(captured->control_references.size(), 1U);
+    EXPECT_EQ(captured->control_references.front().kind, core::ReferenceKind::conditional_jump);
+    EXPECT_EQ(captured->control_references.front().target, first);
+    EXPECT_TRUE(service.address_taken_code_target_transfer_targets(*captured).empty());
+}
+
+TEST(MasmMaterializationService, CapturesAddressTakenBodiesWithinTheBoundedInstructionLimit) {
+    const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
+    std::vector<core::contracts::ListingQueryRecord> records;
+    records.reserve(41U);
+    for (std::size_t index{}; index < 40U; ++index) {
+        core::contracts::ListingQueryRecord instruction;
+        instruction.instruction.key.address = {first.space, first.offset + index};
+        instruction.instruction.length = 1U;
+        instruction.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+        instruction.instruction.mnemonic = "NOP";
+        instruction.instruction.assembly = "NOP";
+        records.push_back(std::move(instruction));
+    }
+    core::contracts::ListingQueryRecord return_instruction;
+    return_instruction.instruction.key.address = {first.space, first.offset + 40U};
+    return_instruction.instruction.length = 1U;
+    return_instruction.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xC3U}};
+    return_instruction.instruction.mnemonic = "RET";
+    return_instruction.instruction.assembly = "RET";
+    return_instruction.instruction.flow.kind = core::FlowKind::return_op;
+    return_instruction.instruction.flow.has_fallthrough = false;
+    records.push_back(std::move(return_instruction));
+
+    const masm::MaterializationService service;
+    const auto captured = service.capture_address_taken_code_target(
+        records, first, "masm.address_taken_code.ram:140001000",
+        masm::local_function_link_name(first, "address-taken-code"));
+
+    ASSERT_TRUE(captured);
+    ASSERT_EQ(captured->function.instructions.size(), records.size());
+    EXPECT_EQ(captured->function.instructions.back().address.offset, first.offset + 40U);
+}
+
+TEST(MasmReferenceResolver, ResolvesExactlyOnePastFunctionBodyAsAnEntryRelativeAddend) {
+    const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const core::Address body_end{entry.space, 0x14000102FU};
+    core::FunctionSnapshot function;
+    function.key.entity = core::EntityId{"fn.boundary"};
+    function.key.entry = entry;
+    function.body.add({entry, body_end});
+
+    EXPECT_EQ(masm::function_body_end_boundary_addend(
+                  function, {entry.space, body_end.offset + 1U}),
+              std::optional<std::uint64_t>{0x30U});
+    EXPECT_FALSE(masm::function_body_end_boundary_addend(function, body_end));
+    EXPECT_FALSE(masm::function_body_end_boundary_addend(function, {entry.space, body_end.offset + 2U}));
+    EXPECT_FALSE(masm::function_body_end_boundary_addend(
+        function, {core::AddressSpaceId{"other"}, body_end.offset + 1U}));
+}
+
+TEST(MasmMaterializationService, RejectsAddressTakenCodeWithoutAContiguousTerminalBody) {
+    const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const auto link_name = masm::local_function_link_name(first, "address-taken-code");
+    core::contracts::ListingQueryRecord instruction;
+    instruction.instruction.key.address = first;
+    instruction.instruction.length = 1U;
+    instruction.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    instruction.instruction.mnemonic = "NOP";
+    instruction.instruction.assembly = "NOP";
+    const std::array unterminated{instruction};
+    const masm::MaterializationService service;
+
+    EXPECT_FALSE(service.capture_address_taken_code_target(
+        unterminated, first, "masm.address_taken_code.ram:140001000", link_name));
+
+    auto conditional = instruction;
+    conditional.instruction.key.address.offset += 1U;
+    conditional.instruction.flow.kind = core::FlowKind::conditional_branch;
+    conditional.instruction.flow.target = core::Address{first.space, first.offset + 0x10U};
+    conditional.instruction.flow.has_fallthrough = true;
+    const std::array branched{instruction, conditional};
+    EXPECT_FALSE(service.capture_address_taken_code_target(
+        branched, first, "masm.address_taken_code.ram:140001000", link_name));
+
+    auto gap = conditional;
+    gap.instruction.key.address.offset += 1U;
+    gap.instruction.flow.kind = core::FlowKind::return_op;
+    gap.instruction.flow.target.reset();
+    const std::array discontinuous{instruction, gap};
+    EXPECT_FALSE(service.capture_address_taken_code_target(
+        discontinuous, first, "masm.address_taken_code.ram:140001000", link_name));
+}
+
+TEST(MasmCapturePolicy, ClassifiesAddressTakenCodeFlowForListingAndByteCapture)
+{
+    using Disposition = masm::AddressTakenCodeTargetFlowDisposition;
+    EXPECT_EQ(masm::classify_address_taken_code_target_flow(
+                  core::FlowKind::conditional_branch, true, true, "JZ"),
+              Disposition::continue_fallthrough);
+    EXPECT_EQ(masm::classify_address_taken_code_target_flow(
+                  core::FlowKind::conditional_branch, true, false, "JZ"),
+              Disposition::terminal);
+    EXPECT_EQ(masm::classify_address_taken_code_target_flow(
+                  core::FlowKind::indirect_branch, false, false, "JMP"),
+              Disposition::terminal);
+    EXPECT_EQ(masm::classify_address_taken_code_target_flow(
+                  core::FlowKind::none, false, true, "RETN"),
+              Disposition::terminal);
+    EXPECT_EQ(masm::classify_address_taken_code_target_flow(
+                  core::FlowKind::indirect_branch, false, true, "JMP"),
+              Disposition::unsupported);
+}
+
 TEST(MasmCapturePolicy, OwnsLinkerIdentityAndReferenceClassificationRules) {
     const core::Address address{core::AddressSpaceId{"ram-space"}, 0x140001234U};
     const auto stub = masm::local_function_link_name(address, "database-name");
@@ -1882,6 +2307,8 @@ TEST(MasmCapturePolicy, PublishesExplicitBoundedCaptureBudgets) {
     EXPECT_EQ(masm::capture_limits.instructions, 25'000U);
     EXPECT_EQ(masm::capture_limits.instruction_bytes, 2U * 1024U * 1024U);
     EXPECT_EQ(masm::capture_limits.references, 8'192U);
+    EXPECT_EQ(masm::capture_limits.address_taken_code_target_instructions, 64U);
+    EXPECT_EQ(masm::capture_limits.address_taken_code_target_bytes, 64U * 15U);
     EXPECT_EQ(masm::capture_limits.types, 16'384U);
     EXPECT_EQ(masm::capture_limits.read_only_data_bytes, 16U * 1024U * 1024U);
     EXPECT_EQ(masm::capture_limits.read_only_data_range_bytes, 64U * 1024U);
@@ -1906,6 +2333,13 @@ TEST(MasmCapturePolicy, CopiesOnlyTypedReadsFromInitializedReadOnlyData) {
     ASSERT_TRUE(selected);
     EXPECT_EQ(selected->width, 4U);
     EXPECT_FALSE(selected->indexed);
+
+    reference.kind = core::ReferenceKind::stack;
+    EXPECT_FALSE(masm::classify_read_only_memory_read(instruction, reference, region, 0x140000000U));
+    reference.kind = core::ReferenceKind::read;
+    reference.location_kind = core::ReferenceLocationKind::stack;
+    EXPECT_FALSE(masm::classify_read_only_memory_read(instruction, reference, region, 0x140000000U));
+    reference.location_kind = core::ReferenceLocationKind::memory;
 
     reference.kind = core::ReferenceKind::write;
     EXPECT_FALSE(masm::classify_read_only_memory_read(instruction, reference, region, 0x140000000U));

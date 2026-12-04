@@ -141,6 +141,22 @@ public:
     mutable std::size_t durable_artifact_reads{};
 };
 
+TEST(SourceMaterializationRuntimeProvider, IdentifiesStackAndRegisterReferencesAsNonMemoryTargets) {
+    core::Reference reference;
+    reference.kind = core::ReferenceKind::stack;
+    EXPECT_TRUE(source_materialization::is_stack_or_register_masm_reference(reference));
+
+    reference.kind = core::ReferenceKind::read;
+    reference.location_kind = core::ReferenceLocationKind::stack;
+    EXPECT_TRUE(source_materialization::is_stack_or_register_masm_reference(reference));
+
+    reference.location_kind = core::ReferenceLocationKind::register_location;
+    EXPECT_TRUE(source_materialization::is_stack_or_register_masm_reference(reference));
+
+    reference.location_kind = core::ReferenceLocationKind::memory;
+    EXPECT_FALSE(source_materialization::is_stack_or_register_masm_reference(reference));
+}
+
 TEST(SourceMaterializationRuntimeProvider, RecoversTypedGlobalsFromDurableArtifacts) {
     auto runtime = std::make_shared<GlobalArtifactRuntimeAccess>();
     runtime->artifact_json =
@@ -2397,6 +2413,100 @@ TEST(RuntimeDependencyIndex, FirstSourcePublicationSkipsPendingIndexRowUntilSnap
 }
 
 /// Reuses an unchanged bounded edge set when a large generated file changes rendered bytes.
+TEST(RuntimeDependencyIndex, MasmSectionPartsUseUnifiedSourceFileEntityEdgesAndMetadata) {
+    ScopedDependencyIndexDirectory directory{"masm-section-source-index"};
+    auto opened = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:masm-section-source-index");
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+
+    core::SourceMaterializedFile part;
+    part.file_id = "masm-data-section-part-v1:fixture:1";
+    part.source_identity = {part.file_id};
+    part.relative_path = "asm/rdata.asm";
+    part.file_kind = core::GeneratedSourceFileKind::implementation;
+    part.generation = 1U;
+    part.project_revision = 17U;
+    part.content_digest = "sha256:masm-part";
+    part.dependency_coverage = core::SourceDependencyCoverage::complete;
+    part.dependencies = {
+        {core::SourceDependencyEntityKind::memory_region, "region:rdata", {}},
+        {core::SourceDependencyEntityKind::global_symbol, "global:config", {}},
+        {core::SourceDependencyEntityKind::data_type, "type:config", {}},
+        {core::SourceDependencyEntityKind::function, "function:read_config", {}},
+    };
+    part.artifact_metadata = core::SourceFileArtifactMetadata{
+        "masm_data_section_part", "region:rdata", "rdata", "ram", 0x4000U, 0U, 0x1800U, 1U, 2U};
+    ASSERT_TRUE((*opened)->publish_source_file_snapshot(part));
+
+    const auto global_page = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::entity,
+        {decompilation_index::DependencyEntityKind::global_symbol, "global:config", {}}, {}, {}, 10U);
+    ASSERT_TRUE(global_page) << (global_page ? "" : global_page.error().message);
+    EXPECT_EQ(global_page->source_files, (std::vector<core::SourceFileIdentity>{part.source_identity}));
+    const auto type_page = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::entity,
+        {decompilation_index::DependencyEntityKind::data_type, "type:config", {}}, {}, {}, 10U);
+    ASSERT_TRUE(type_page) << (type_page ? "" : type_page.error().message);
+    EXPECT_EQ(type_page->source_files, (std::vector<core::SourceFileIdentity>{part.source_identity}));
+    const auto function_page = (*opened)->query_dependent_source_files(
+        decompilation_index::SourceFileDependencyKind::entity,
+        {decompilation_index::DependencyEntityKind::function, "function:read_config", {}}, {}, {}, 10U);
+    ASSERT_TRUE(function_page) << (function_page ? "" : function_page.error().message);
+    EXPECT_EQ(function_page->source_files, (std::vector<core::SourceFileIdentity>{part.source_identity}));
+
+    const std::array<core::SourceFileIdentity, 1U> requested{part.source_identity};
+    const auto records = (*opened)->source_file_records_if_present(requested);
+    ASSERT_TRUE(records) << (records ? "" : records.error().message);
+    ASSERT_EQ(records->size(), 1U);
+    ASSERT_TRUE(records->front().artifact_metadata.has_value());
+    EXPECT_EQ(records->front().relative_path, "asm/rdata.asm");
+    EXPECT_EQ(records->front().artifact_metadata->owner_id, "region:rdata");
+    EXPECT_EQ(records->front().artifact_metadata->range_begin_offset, 0U);
+    EXPECT_EQ(records->front().artifact_metadata->range_end_offset, 0x1800U);
+    EXPECT_EQ(records->front().artifact_metadata->part_index, 1U);
+    EXPECT_EQ(records->front().artifact_metadata->part_count, 2U);
+
+    const auto first_part_owners = (*opened)->source_file_identities_by_path("asm/rdata.asm");
+    ASSERT_TRUE(first_part_owners) << (first_part_owners ? "" : first_part_owners.error().message);
+    EXPECT_EQ(*first_part_owners, (std::vector<core::SourceFileIdentity>{part.source_identity}));
+
+    auto later_part = part;
+    later_part.file_id = "masm-data-section-part-v1:fixture:2";
+    later_part.source_identity = {later_part.file_id};
+    later_part.relative_path = "asm/rdata_part_2.inc";
+    later_part.generation = 1U;
+    later_part.artifact_metadata = core::SourceFileArtifactMetadata{
+        "masm_data_section_part", "region:rdata", "rdata", "ram", 0x4000U, 0x1800U, 0x2000U, 2U, 2U};
+    ASSERT_TRUE((*opened)->publish_source_file_snapshot(later_part));
+    const auto stale_parts = (*opened)->source_file_records_for_artifact_owner_after_part("region:rdata", 1U);
+    ASSERT_TRUE(stale_parts) << (stale_parts ? "" : stale_parts.error().message);
+    ASSERT_EQ(stale_parts->size(), 1U);
+    EXPECT_EQ(stale_parts->front().identity, later_part.source_identity);
+    ASSERT_TRUE((*opened)->remove_source_files(
+        std::span<const core::SourceFileIdentity>{&stale_parts->front().identity, 1U}));
+    const auto remaining_stale_parts = (*opened)->source_file_records_for_artifact_owner_after_part("region:rdata", 1U);
+    ASSERT_TRUE(remaining_stale_parts)
+        << (remaining_stale_parts ? "" : remaining_stale_parts.error().message);
+    EXPECT_TRUE(remaining_stale_parts->empty());
+
+    auto query_connection = storage::SqliteConnection::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(query_connection) << (query_connection ? "" : query_connection.error().message);
+    const std::array<std::string, 3> artifact_owner_plan_parameters{"project:masm-section-source-index",
+                                                                    "region:rdata", "1"};
+    const auto artifact_owner_plan = (*query_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT source_id FROM source_file_state "
+        "INDEXED BY source_file_state_artifact_owner_parts WHERE project_id=? AND artifact_owner_id<>'' "
+        "AND artifact_owner_id=? AND artifact_part_index>? ORDER BY artifact_part_index,source_id LIMIT 16385;",
+        artifact_owner_plan_parameters);
+    ASSERT_TRUE(artifact_owner_plan) << (artifact_owner_plan ? "" : artifact_owner_plan.error().message);
+    std::string artifact_owner_plan_text;
+    for (const auto& row : *artifact_owner_plan)
+        for (const auto& cell : row)
+            artifact_owner_plan_text.append(cell).push_back(' ');
+    EXPECT_NE(artifact_owner_plan_text.find("source_file_state_artifact_owner_parts"), std::string::npos);
+    EXPECT_EQ(artifact_owner_plan_text.find("SCAN source_file_state"), std::string::npos);
+}
+
 TEST(RuntimeDependencyIndex, ReusesUnchangedLargeSourceFileDependencyEdges) {
     ScopedDependencyIndexDirectory directory{"source-file-edge-reuse"};
     auto opened = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite",

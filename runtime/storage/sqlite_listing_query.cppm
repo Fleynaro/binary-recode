@@ -2415,7 +2415,7 @@ private:
         // release a lease would serialize independent decompiler workers. Sequential scans retain their cancellation-
         // aware retry window because their results are required to complete a bulk materialization.
         constexpr std::size_t maximum_interactive_cache_admission_retries{1U};
-        constexpr std::size_t maximum_sequential_cache_admission_retries{80U};
+        constexpr std::size_t maximum_sequential_cache_admission_retries{400U};
         constexpr auto cache_admission_retry_delay = std::chrono::milliseconds{5};
         const auto maximum_cache_admission_retries =
             access == contracts::QueryAccessPattern::sequential_scan

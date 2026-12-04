@@ -39,6 +39,39 @@ TEST(MasmDataSectionMaterialization, MatchesAbsoluteReferenceOnlyWhenAllPointerB
         data_sections::match_reference_field_encoding(std::span{pointer_bytes}.first(7U), target, image_base, 8U));
 }
 
+TEST(MasmDataSectionMaterialization, EmitsSupportingCodeBesideRelocationsThatUseIt) {
+    constexpr std::string_view code_link{"?__recode_data_target@@YAXXZ"};
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.start = core::Address{core::AddressSpaceId{"ram"}, 0x140001000U};
+    input.section_size = sizeof(std::uint64_t);
+    input.original_bytes.resize(sizeof(std::uint64_t));
+    input.symbols.push_back({0U, "?callback_table@@3PEAXEA", data_sections::SymbolKind::global,
+                             "callback_table", {}, sizeof(std::uint64_t)});
+    input.local_code_target_link_names.emplace_back(code_link);
+    input.relocations.push_back({0U, 8U, data_sections::RelocationEncoding::pointer, std::string{code_link},
+                                 data_sections::SymbolKind::function, "address-taken code target", 0, {}});
+    input.supporting_code_extern_declarations.emplace_back("EXTERN recode_rdata_start:BYTE");
+    input.supporting_code_extern_declarations.emplace_back("EXTERN ?target_function@@YAXXZ:PROC");
+    input.supporting_code_definitions =
+        ".code\nALIGN 16\nPUBLIC ?__recode_data_target@@YAXXZ\n"
+        "?__recode_data_target@@YAXXZ PROC\nL_ram_140001100:\nJMP ?target_function@@YAXXZ\n"
+        "?__recode_data_target@@YAXXZ ENDP\n";
+
+    const auto rendered = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(rendered.has_value());
+    EXPECT_EQ(rendered->content.find("EXTERN ?__recode_data_target@@YAXXZ"), std::string::npos);
+    EXPECT_EQ(rendered->content.find("EXTERN recode_rdata_start:BYTE"), std::string::npos);
+    const auto code_position = rendered->content.find(input.supporting_code_definitions);
+    const auto end_position = rendered->content.rfind("\nEND\n");
+    ASSERT_NE(code_position, std::string::npos);
+    ASSERT_NE(end_position, std::string::npos);
+    EXPECT_LT(code_position, end_position);
+    EXPECT_NE(rendered->content.find("EXTERN ?target_function@@YAXXZ:PROC"), std::string::npos);
+    EXPECT_NE(rendered->content.find("DQ OFFSET ?__recode_data_target@@YAXXZ"), std::string::npos);
+}
+
 TEST(MasmDataSectionMaterialization, AllowsAnchorsForInitializedVirtualDataTails) {
     const core::AddressSpaceId ram{"ram"};
     core::MemoryRegion region;
@@ -384,6 +417,24 @@ TEST(MasmDataSectionMaterialization, RendersCStringAndUnicodeDataObjectsAsEscape
     EXPECT_EQ(output->content.find("Unicode string LABEL BYTE"), std::string::npos);
 }
 
+TEST(MasmDataSectionMaterialization, KeepsEscapedStringCommentWithinMasmLineLimit) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140050000U};
+    input.original_bytes.resize(data_sections::maximum_data_object_string_comment_bytes, 0x41U);
+    input.data_objects.push_back({0U, input.original_bytes.size(), {}, {}, true, false,
+                                  std::string(input.original_bytes.size(), 'A')});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output) << output.error().message;
+    const auto comment_start = output->content.find("; C string: ");
+    ASSERT_NE(comment_start, std::string::npos);
+    const auto comment_end = output->content.find('\n', comment_start);
+    ASSERT_NE(comment_end, std::string::npos);
+    EXPECT_LT(comment_end - comment_start, 512U);
+}
+
 TEST(MasmDataSectionMaterialization, SeparatesTypedGlobalExtentFromFollowingSectionBytes) {
     data_sections::Input input;
     input.section_name = ".data";
@@ -629,6 +680,7 @@ TEST(MasmDataSectionMaterialization, EmitsFourByteFunctionRvaAsImageRelativeAddr
 /// Ensures an unresolved pointer is marked with a hard MASM error at its storage offset, preventing a successful assembly.
 TEST(MasmDataSectionMaterialization, EmitsAssemblyErrorForUnresolvedReferenceFields) {
     data_sections::Input input;
+    input.non_strict_errors = false;
     input.section_name = ".rdata";
     input.kind = data_sections::SectionKind::read_only;
     input.start = {core::AddressSpaceId{"ram"}, 0x140019000U};
@@ -654,7 +706,9 @@ TEST(MasmDataSectionMaterialization, KeepsImportedIatBytesAndAddsConciseEnglishC
     input.start = {core::AddressSpaceId{"ram"}, 0x140040000U};
     input.original_bytes = {0x01U, 0x02U, 0x10U, 0x20U, 0x30U, 0x40U, 0x50U, 0x60U,
                             0x70U, 0x80U, 0x90U, 0x05U, 0x06U, 0x07U, 0x08U, 0x09U};
-    input.import_slots.push_back({2U, 8U, "kernel32.dll", "GetTickCount"});
+    input.import_slots.push_back({2U, 8U, {}, "GetTickCount", "ghidra-import-iat:GetTickCount"});
+    for (std::uint64_t offset = 2U; offset < 10U; ++offset)
+        input.data_objects.push_back({offset, 1U, {}, "void_t*", false, false, {}});
     input.relocations.push_back({2U, 8U, data_sections::RelocationEncoding::pointer, "__imp_GetTickCount",
                                  data_sections::SymbolKind::function, "GetTickCount", 0});
 
@@ -664,12 +718,19 @@ TEST(MasmDataSectionMaterialization, KeepsImportedIatBytesAndAddsConciseEnglishC
     EXPECT_TRUE(output->compile_ready);
     EXPECT_EQ(output->relocation_count, 0U);
     EXPECT_EQ(output->raw_byte_count, input.original_bytes.size());
-    EXPECT_NE(output->content.find("; IAT slot for imported API: kernel32.dll!GetTickCount; original bytes retained."),
+    EXPECT_NE(output->content.find("; IAT slot for imported API: GetTickCount (8 bytes); original bytes retained."),
               std::string::npos);
-    EXPECT_NE(output->content.find("DB 10h,20h,30h,40h,50h,60h,70h,80h,90h,5h,6h,7h,8h,9h ; Address: 0x140040002"),
-              std::string::npos);
+    EXPECT_NE(output->content.find("; IAT slot for imported API: GetTickCount (8 bytes); original bytes retained.\n"
+                                   "DB 10h,20h,30h,40h,50h,60h,70h,80h ; Address: 0x140040002\n"
+                                   "CHECK_OFFSET recode_rdata_start, 0Ah\n"),
+              std::string::npos)
+        << output->content;
+    EXPECT_EQ(output->content.find("void_t*"), std::string::npos);
     EXPECT_EQ(output->content.find("EXTERN __imp_GetTickCount"), std::string::npos);
     EXPECT_EQ(output->content.find("PUBLIC __imp_GetTickCount"), std::string::npos);
+    EXPECT_EQ(output->content.find("IMAGEREL __imp_GetTickCount"), std::string::npos);
+    EXPECT_EQ(output->content.find("OFFSET __imp_GetTickCount"), std::string::npos);
+    EXPECT_NE(output->content.find("DB 90h,5h,6h,7h,8h,9h ; Address: 0x14004000A"), std::string::npos);
 }
 
 TEST(MasmDataSectionMaterialization, RetainsBytesAndReportsOverlappingRelocations) {
@@ -802,8 +863,8 @@ TEST(MasmDataSectionMaterialization, KeepsUnresolvedReferenceAsOneFullWidthField
     const auto output = data_sections::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_FALSE(output->compile_ready);
-    EXPECT_NE(output->content.find(".ERR <Unresolved MASM reference at address 14000C368h>\n"),
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find(";.ERR <Unresolved MASM reference at address 14000C368h>\n"),
               std::string::npos);
     EXPECT_NE(output->content.find("DB 0B0h,20h,0h,40h,1h,0h,0h,0h ; Address: 0x14000C368\n"),
               std::string::npos);
@@ -988,6 +1049,232 @@ TEST(MasmDataSectionMaterialization, StreamsThroughBoundedWindowsAndCompressesRe
     EXPECT_NE(streamed_text.find("DB 32 DUP (0h) ; Address: 0x140090000"), std::string::npos);
     EXPECT_NE(streamed_text.find("DB 32 DUP (0A5h) ; Address: 0x140090020"), std::string::npos);
     EXPECT_NE(streamed_text.find("DB 0FFh,10h ; Address: 0x140090040"), std::string::npos);
+}
+
+TEST(MasmDataSectionChunking, PlansContiguousRangesAroundCompleteOverlappingEntities) {
+    constexpr std::uint64_t section_size{12U * 1024U};
+    const std::array boundaries{data_sections::SectionChunkBoundary{4088U, 4104U},
+                                data_sections::SectionChunkBoundary{4098U, 4112U},
+                                data_sections::SectionChunkBoundary{8190U, 8198U}};
+
+    const auto plan = data_sections::plan_section_chunks(section_size, boundaries);
+
+    ASSERT_TRUE(plan);
+    ASSERT_GE(plan->size(), 3U);
+    EXPECT_EQ(plan->front().begin_offset, 0U);
+    EXPECT_EQ(plan->back().end_offset, section_size);
+    std::uint64_t covered{};
+    for (std::size_t index{}; index < plan->size(); ++index) {
+        const auto& range = (*plan)[index];
+        EXPECT_EQ(range.part_index, index + 1U);
+        EXPECT_EQ(range.begin_offset, covered);
+        EXPECT_LT(range.begin_offset, range.end_offset);
+        for (const auto& boundary : boundaries)
+            EXPECT_FALSE(boundary.begin_offset < range.end_offset && range.end_offset < boundary.end_offset);
+        covered = range.end_offset;
+    }
+    EXPECT_EQ(covered, section_size);
+    EXPECT_EQ((*plan)[0].end_offset, 4088U); // The nearest safe boundary is before the overlapping entities.
+}
+
+TEST(MasmDataSectionChunking, HandlesExactTargetAndOversizedSingleEntities) {
+    const auto exact = data_sections::plan_section_chunks(4096U, {});
+    const auto one_over = data_sections::plan_section_chunks(4097U, {});
+    const std::array large_entity{data_sections::SectionChunkBoundary{3000U, 9000U}};
+    const auto oversized = data_sections::plan_section_chunks(10'000U, large_entity);
+
+    ASSERT_TRUE(exact);
+    ASSERT_TRUE(one_over);
+    ASSERT_TRUE(oversized);
+    EXPECT_EQ(exact->size(), 1U);
+    ASSERT_EQ(one_over->size(), 2U);
+    EXPECT_EQ((*one_over)[0].end_offset, 4096U);
+    EXPECT_EQ((*one_over)[1].begin_offset, 4096U);
+    EXPECT_EQ((*one_over)[1].end_offset, 4097U);
+    EXPECT_EQ((*oversized)[1].begin_offset, 3000U);
+    EXPECT_EQ((*oversized)[1].end_offset, 9000U);
+    EXPECT_EQ((*oversized)[1].end_offset - (*oversized)[1].begin_offset, 6000U);
+}
+
+TEST(MasmDataSectionChunking, RejectsInvalidAndOutOfSectionBoundaryExtents) {
+    const std::array empty_extent{data_sections::SectionChunkBoundary{16U, 16U}};
+    const std::array overflowing_extent{data_sections::SectionChunkBoundary{16U, 65U}};
+
+    EXPECT_FALSE(data_sections::plan_section_chunks(64U, empty_extent));
+    EXPECT_FALSE(data_sections::plan_section_chunks(64U, overflowing_extent));
+    EXPECT_FALSE(data_sections::plan_section_chunks(0U, {}));
+    EXPECT_FALSE(data_sections::plan_section_chunks(64U, {}, 0U));
+}
+
+TEST(MasmDataSectionChunking, DerivesGlobalObjectAndRelocationExtentsFromRendererFacts) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.section_size = 12U * 1024U;
+    input.symbols = {{4088U, "g_inferred", data_sections::SymbolKind::global, {}, {}, 0U},
+                     {4112U, "g_next", data_sections::SymbolKind::global, {}, {}, 8U}};
+    input.data_objects.push_back({8190U, 20U, {}, {}, false, false, {}});
+    input.relocations.push_back({10'230U, 8U, data_sections::RelocationEncoding::pointer, "target",
+                                 data_sections::SymbolKind::global, "target", 0});
+    const std::array reference_boundary{data_sections::SectionChunkBoundary{12'286U, 12'288U}};
+
+    const auto plan = data_sections::plan_input_chunks(input, reference_boundary);
+
+    ASSERT_TRUE(plan);
+    for (const auto& range : *plan) {
+        EXPECT_FALSE(4088U < range.end_offset && range.end_offset < 4112U);
+        EXPECT_FALSE(8190U < range.end_offset && range.end_offset < 8210U);
+        EXPECT_FALSE(10'230U < range.end_offset && range.end_offset < 10'238U);
+        EXPECT_FALSE(12'286U < range.end_offset && range.end_offset < 12'288U);
+    }
+}
+
+/// Verifies chained part output omits same-section definitions from EXTERN while retaining cross-section imports.
+TEST(MasmDataSectionChunking, RendersIndependentChainPartsWithExactByteCoverage) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x1400A0000U};
+    input.original_bytes.resize(10'000U);
+    for (std::size_t index{}; index < input.original_bytes.size(); ++index)
+        input.original_bytes[index] = static_cast<std::uint8_t>((index * 37U + 11U) % 251U);
+    input.symbols.push_back({4094U, "?g_boundary@@3HA", data_sections::SymbolKind::global, "g_boundary", {}, 8U});
+    input.symbols.push_back({5000U, "g_other_part", data_sections::SymbolKind::global, "g_other_part", {}, 4U});
+    input.data_objects.push_back({8000U, 100U, {}, {}, false, false, {}});
+    input.relocations.push_back({8190U, 8U, data_sections::RelocationEncoding::pointer, "g_other_part",
+                                 data_sections::SymbolKind::global, "g_other_part", 0});
+    input.relocations.push_back({9000U, 8U, data_sections::RelocationEncoding::pointer, "outside_global",
+                                 data_sections::SymbolKind::global, "outside_global", 0});
+    const std::array boundaries{data_sections::SectionChunkBoundary{4094U, 4102U},
+                                data_sections::SectionChunkBoundary{5000U, 5004U},
+                                data_sections::SectionChunkBoundary{8000U, 8100U},
+                                data_sections::SectionChunkBoundary{8190U, 8198U},
+                                data_sections::SectionChunkBoundary{9000U, 9008U}};
+    const auto plan = data_sections::plan_section_chunks(input.original_bytes.size(), boundaries);
+    ASSERT_TRUE(plan);
+
+    std::vector<std::uint8_t> byte_reads(input.original_bytes.size(), 0U);
+    std::vector<std::string> part_texts;
+    std::size_t raw_bytes{};
+    for (const auto& range : *plan) {
+        std::string part_text;
+        const data_sections::ByteReader read_bytes = [&](std::uint64_t offset,
+                                                         std::span<std::uint8_t> destination) -> core::Result<void> {
+            if (offset < range.begin_offset || offset > range.end_offset ||
+                destination.size() > range.end_offset - offset)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "part read escaped its planned range"));
+            for (std::size_t index{}; index < destination.size(); ++index)
+                ++byte_reads[static_cast<std::size_t>(offset) + index];
+            std::ranges::copy(std::span<const std::uint8_t>{input.original_bytes}.subspan(
+                                  static_cast<std::size_t>(offset), destination.size()),
+                              destination.begin());
+            return {};
+        };
+        const data_sections::TextSink write_text = [&](std::string_view fragment) {
+            part_text.append(fragment);
+            return true;
+        };
+        auto part_input = input;
+        if (!(range.begin_offset <= 5000U && 5000U < range.end_offset)) {
+            std::erase_if(part_input.symbols, [](const auto& symbol) { return symbol.link_name == "g_other_part"; });
+            part_input.sibling_part_symbol_link_names.push_back("g_other_part");
+        }
+        const auto rendered = data_sections::MaterializationService{}.materialize_to(
+            part_input, read_bytes, write_text, range, static_cast<std::uint32_t>(plan->size()));
+        ASSERT_TRUE(rendered) << rendered.error().message;
+        EXPECT_EQ(rendered->relative_path, data_sections::section_part_relative_path(".rdata", range.part_index));
+        EXPECT_EQ(rendered->raw_byte_count, range.end_offset - range.begin_offset);
+        if (range.part_index == 1U) {
+            EXPECT_NE(part_text.find("\nEND\n"), std::string::npos);
+            for (std::uint32_t continuation_part{2U}; continuation_part <= plan->size(); ++continuation_part)
+                EXPECT_NE(part_text.find("\nINCLUDE asm\\rdata_part_" + std::to_string(continuation_part) +
+                                         ".inc\n"), std::string::npos);
+        } else {
+            EXPECT_EQ(part_text.find("\nEND\n"), std::string::npos);
+            EXPECT_EQ(part_text.find("\nINCLUDE asm\\"), std::string::npos);
+        }
+        if (range.part_index == 1U) {
+            EXPECT_NE(part_text.find("CHECK_OFFSET MACRO base_label, expected_offset\n"
+                                     "    .ERRNZ (($ - base_label) - expected_offset)\nENDM\n"),
+                      std::string::npos);
+            EXPECT_NE(part_text.find("PUBLIC recode_rdata_start"), std::string::npos);
+        } else {
+            EXPECT_EQ(part_text.find("CHECK_OFFSET MACRO"), std::string::npos);
+            EXPECT_EQ(part_text.find("CHECK_OFFSET_"), std::string::npos);
+            EXPECT_EQ(part_text.find("PUBLIC recode_rdata_start"), std::string::npos);
+        }
+        // All section-owned definitions are present in this one included assembly module; redeclaring them as EXTERN
+        // would either conflict with an earlier PUBLIC or misclassify a later local definition as another object.
+        EXPECT_EQ(part_text.find("EXTERN recode_rdata_start:BYTE"), std::string::npos);
+        if (range.begin_offset <= 8190U && 8198U <= range.end_offset) {
+            EXPECT_EQ(part_text.find("EXTERN g_other_part:BYTE"), std::string::npos);
+            EXPECT_NE(part_text.find("EXTERN outside_global:BYTE"), std::string::npos);
+        } else {
+            EXPECT_EQ(part_text.find("EXTERN g_other_part:BYTE"), std::string::npos);
+            EXPECT_EQ(part_text.find("EXTERN outside_global:BYTE"), std::string::npos);
+        }
+        raw_bytes += rendered->raw_byte_count;
+        part_texts.push_back(std::move(part_text));
+    }
+
+    EXPECT_EQ(raw_bytes, input.original_bytes.size());
+    EXPECT_TRUE(std::ranges::all_of(byte_reads, [](std::uint8_t count) { return count <= 1U; }));
+    EXPECT_EQ(std::ranges::count_if(part_texts, [](const auto& part) {
+                  return part.find("CHECK_OFFSET MACRO base_label, expected_offset") != std::string::npos;
+              }), 1);
+    EXPECT_NE(part_texts[0].find("\nEND\n"), std::string::npos);
+    EXPECT_EQ(std::ranges::count_if(part_texts, [](const auto& part) {
+                  return part.find("\nEND\n") != std::string::npos;
+              }), 1);
+}
+
+TEST(MasmDataSectionChunking, UsesArtifactNameForContinuationFilesWhenRegionHasMultipleArtifacts) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.artifact_name = "data_rva_140288200";
+    input.section_file_backed = false;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140288200U};
+    input.original_bytes.resize(5'000U, 0xA5U);
+
+    const std::array<data_sections::SectionChunkBoundary, 0> no_boundaries{};
+    const auto plan = data_sections::plan_section_chunks(input.original_bytes.size(), no_boundaries);
+    ASSERT_TRUE(plan);
+    ASSERT_EQ(plan->size(), 2U);
+
+    std::vector<std::string> part_texts;
+    for (const auto& range : *plan) {
+        std::string part_text;
+        const data_sections::ByteReader read_bytes = [&](std::uint64_t offset,
+                                                         std::span<std::uint8_t> destination) -> core::Result<void> {
+            if (offset > input.original_bytes.size() || destination.size() > input.original_bytes.size() - offset)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "part read escaped its section"));
+            std::ranges::copy(std::span<const std::uint8_t>{input.original_bytes}.subspan(
+                                  static_cast<std::size_t>(offset), destination.size()),
+                              destination.begin());
+            return {};
+        };
+        const data_sections::TextSink write_text = [&](std::string_view fragment) {
+            part_text.append(fragment);
+            return true;
+        };
+        const auto rendered = data_sections::MaterializationService{}.materialize_to(
+            input, read_bytes, write_text, range, static_cast<std::uint32_t>(plan->size()));
+        ASSERT_TRUE(rendered) << rendered.error().message;
+        EXPECT_EQ(rendered->relative_path,
+                  data_sections::section_part_relative_path(input.artifact_name, range.part_index));
+        if (range.part_index == 1U) {
+            EXPECT_NE(part_text.find("recode_data_virtual_start"), std::string::npos);
+            EXPECT_NE(part_text.find("INCLUDE asm\\data_rva_140288200_part_2.inc"), std::string::npos);
+            EXPECT_NE(part_text.find("\nEND\n"), std::string::npos);
+        } else {
+            EXPECT_EQ(part_text.find("\nINCLUDE asm\\"), std::string::npos);
+            EXPECT_EQ(part_text.find("\nEND\n"), std::string::npos);
+        }
+        part_texts.push_back(std::move(part_text));
+    }
+
+    EXPECT_EQ(part_texts[0].find("INCLUDE asm\\data_part_2.inc"), std::string::npos);
 }
 
 } // namespace recode::services::source_materialization::tests
