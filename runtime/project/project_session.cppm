@@ -1488,6 +1488,10 @@ struct ProjectHeadersTask final {
 
 /// Bounds the number of identity/fingerprint pairs retained by the persistent all-functions coordinator.
 inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
+/// Keeps explicit project-wide decompilation ahead of source refreshes that are waiting for those function artifacts.
+/// The queue is FIFO by ascending priority; coordinator and function pages share this class so dependent refreshes
+/// cannot starve the work that makes their function sources generatable.
+inline constexpr std::int32_t project_decompile_all_priority{0};
 /// Keeps enough distinct output files in flight to saturate the source workers' 14 x 50 work-unit capacity.
 inline constexpr std::size_t maximum_decompile_all_source_file_page_size{1'000U};
 /// Limits one project-header coordinator page so task payloads and child-count queries stay bounded.
@@ -4493,7 +4497,7 @@ public:
             .payload_json = retry_partial_source_refresh ? restart_payload : initial_payload,
             .input_fingerprint = std::to_string(revision),
             .requested_revision = revision,
-            .priority = 200,
+            .priority = project_session_detail::project_decompile_all_priority,
             .parameters_json = project_session_detail::serialize_decompile_all_parameters(),
             .persistent = true,
             .restart_if_terminal = terminal,
@@ -6631,7 +6635,8 @@ private:
                 const auto task_name = task_names.find(function.function_identity);
                 requests.push_back(project_session_detail::make_decompile_function_task_request(
                     function.function_identity, current_revision,
-                    project_session_detail::DurableTaskOptions{state.force_all}, 100, std::nullopt, true,
+                    project_session_detail::DurableTaskOptions{state.force_all},
+                    project_session_detail::project_decompile_all_priority, std::nullopt, true,
                     project_session_detail::serialize_task_options(
                         project_session_detail::DurableTaskOptions{true}),
                     task_name == task_names.end() ? std::string{} : task_name->second,

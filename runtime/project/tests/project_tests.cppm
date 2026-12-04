@@ -18,6 +18,7 @@ import recode.runtime.project.runtime_core;
 import recode.runtime.decompilation_index.index;
 import recode.runtime.decompilation_index.snapshot;
 import recode.runtime.task_queue.sqlite_store;
+import recode.runtime.storage.sqlite_connection;
 import recode.runtime.workers.task;
 import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.workers.pool;
@@ -29,6 +30,7 @@ namespace recode::runtime::project::tests {
 namespace {
 
 namespace telemetry = recode::observability::telemetry;
+namespace storage = recode::runtime::storage;
 
 /// Creates a deterministic copy-on-test project path under the platform temp directory.
 [[nodiscard]] std::filesystem::path test_directory() {
@@ -2421,6 +2423,17 @@ TEST(ProjectRuntimeTest, DecompileAllRetriesOnlyFailedSourceFilesAfterArtifactsC
     const auto started = session->start_decompile_all_functions();
     ASSERT_TRUE(started) << (started ? "" : started.error().message);
     ASSERT_TRUE(started->new_run);
+    auto runtime_queue = storage::SqliteConnection::open_readonly(
+        config.directory / ".recode" / "runtime" / "runtime.sqlite");
+    ASSERT_TRUE(runtime_queue) << (runtime_queue ? "" : runtime_queue.error().message);
+    const std::array<std::string, 1> coordinator_identity{std::to_string(started->task_id)};
+    const auto coordinator_priority = (*runtime_queue)->query_text_rows(
+        "SELECT priority FROM runtime_tasks WHERE task_id=?;", coordinator_identity);
+    ASSERT_TRUE(coordinator_priority) << (coordinator_priority ? "" : coordinator_priority.error().message);
+    ASSERT_EQ(coordinator_priority->size(), 1U);
+    ASSERT_EQ(coordinator_priority->front().size(), 1U);
+    EXPECT_EQ(coordinator_priority->front().front(), "0")
+        << "The explicit all-functions coordinator must run alongside the work it enables, not behind its waiters";
     const auto wait_for_parent = [&](std::string_view result_key) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
         while (std::chrono::steady_clock::now() < deadline) {
@@ -2445,6 +2458,25 @@ TEST(ProjectRuntimeTest, DecompileAllRetriesOnlyFailedSourceFilesAfterArtifactsC
                                                                "decompile_function");
     ASSERT_TRUE(function_task_page) << (function_task_page ? "" : function_task_page.error().message);
     ASSERT_FALSE(function_task_page->empty());
+    std::string function_task_placeholders;
+    std::vector<std::string> function_task_ids;
+    function_task_ids.reserve(function_task_page->size());
+    for (const auto& function_task : *function_task_page) {
+        if (!function_task_placeholders.empty())
+            function_task_placeholders.push_back(',');
+        function_task_placeholders.push_back('?');
+        function_task_ids.push_back(std::to_string(function_task.task_id));
+    }
+    const auto function_priorities = (*runtime_queue)->query_text_rows(
+        "SELECT priority FROM runtime_tasks WHERE task_id IN (" + function_task_placeholders + ");",
+        function_task_ids);
+    ASSERT_TRUE(function_priorities) << (function_priorities ? "" : function_priorities.error().message);
+    ASSERT_EQ(function_priorities->size(), function_task_page->size());
+    for (const auto& row : *function_priorities) {
+        ASSERT_EQ(row.size(), 1U);
+        EXPECT_EQ(row.front(), "0")
+            << "Bulk function pages must not be starved by source files waiting on those function artifacts";
+    }
     for (const auto& function_task : *function_task_page)
         EXPECT_FALSE(function_task.parent_task_id.has_value())
             << "Project-wide discovery must enqueue globally shared function work without coordinator ownership";
