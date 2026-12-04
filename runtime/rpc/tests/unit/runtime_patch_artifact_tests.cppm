@@ -76,6 +76,7 @@ TEST(RuntimePatchArtifact, InitializesReadOnlySourceExecutableBuildAndBatchScrip
         const std::string config_text{std::istreambuf_iterator<char>{config_input}, std::istreambuf_iterator<char>{}};
         EXPECT_NE(config_text.find("\"mode\": \"all\""), std::string::npos) << config_text;
         EXPECT_NE(config_text.find("\"includeAllHeaders\": true"), std::string::npos) << config_text;
+        EXPECT_NE(config_text.find("\"entryPoint\": \"\""), std::string::npos) << config_text;
         EXPECT_NE(config_text.find("\"pathRules\": ["), std::string::npos) << config_text;
         EXPECT_NE(config_text.find("\"pathRules\": []"), std::string::npos) << config_text;
         const std::string user_config{
@@ -88,6 +89,9 @@ TEST(RuntimePatchArtifact, InitializesReadOnlySourceExecutableBuildAndBatchScrip
     std::ifstream target_input{materialized_target, std::ios::binary};
     const std::string target_text{std::istreambuf_iterator<char>{target_input}, std::istreambuf_iterator<char>{}};
     EXPECT_NE(target_text.find("materialized_sources.json"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("entryPoint must be an unquoted MSVC linker symbol name"), std::string::npos)
+        << target_text;
+    EXPECT_NE(target_text.find("/ENTRY:${RECODE_MATERIALIZED_ENTRY_POINT}"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("fallback mode 'all'"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("^(all|types|selected)$"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("pathRules"), std::string::npos) << target_text;

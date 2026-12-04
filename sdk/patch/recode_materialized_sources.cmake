@@ -11,6 +11,7 @@ set(RECODE_MATERIALIZED_CONFIG "${CMAKE_SOURCE_DIR}/materialized_sources.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${RECODE_MATERIALIZED_CONFIG}")
 set(RECODE_MATERIALIZED_MODE "all")
 set(RECODE_MATERIALIZED_INCLUDE_ALL_HEADERS TRUE)
+set(RECODE_MATERIALIZED_ENTRY_POINT "")
 set(RECODE_MATERIALIZED_RULE_COUNT 0)
 
 # A missing project config is a legacy-compatible request for a complete build; a present malformed config is an
@@ -33,6 +34,20 @@ if(EXISTS "${RECODE_MATERIALIZED_CONFIG}")
     endif()
     string(JSON RECODE_MATERIALIZED_INCLUDE_ALL_HEADERS
         GET "${RECODE_MATERIALIZED_CONFIG_JSON}" includeAllHeaders)
+
+    string(JSON entry_point_type ERROR_VARIABLE entry_point_type_error
+        TYPE "${RECODE_MATERIALIZED_CONFIG_JSON}" entryPoint)
+    if(entry_point_type_error STREQUAL "NOTFOUND")
+        if(NOT entry_point_type STREQUAL "STRING")
+            message(FATAL_ERROR "${RECODE_MATERIALIZED_CONFIG} entryPoint must be a string when provided.")
+        endif()
+        string(JSON RECODE_MATERIALIZED_ENTRY_POINT GET "${RECODE_MATERIALIZED_CONFIG_JSON}" entryPoint)
+        if(NOT RECODE_MATERIALIZED_ENTRY_POINT STREQUAL "" AND
+            NOT RECODE_MATERIALIZED_ENTRY_POINT MATCHES "^[A-Za-z_?$@][A-Za-z0-9_?$@.]*$")
+            message(FATAL_ERROR
+                "${RECODE_MATERIALIZED_CONFIG} entryPoint must be an unquoted MSVC linker symbol name.")
+        endif()
+    endif()
 
     string(JSON rules_type ERROR_VARIABLE rules_type_error
         TYPE "${RECODE_MATERIALIZED_CONFIG_JSON}" pathRules)
@@ -198,6 +213,62 @@ function(recode_materialized_make_header_translation_unit header category output
     set(${output_source} "${header_source}" PARENT_SCOPE)
 endfunction()
 
+function(recode_materialized_collect_masm_include_dependencies source output_dependencies)
+    # Visual Studio's MASM task does not infer INCLUDE dependencies from source text. Walk literal includes
+    # recursively so changes to any generated include rebuild the owning object on every supported generator.
+    set(pending_sources "${source}")
+    set(visited_sources "${source}")
+    set(include_dependencies)
+
+    while(pending_sources)
+        list(POP_FRONT pending_sources including_source)
+        if(NOT EXISTS "${including_source}")
+            continue()
+        endif()
+
+        file(STRINGS "${including_source}" include_lines
+            REGEX "^[ \t]*[Ii][Nn][Cc][Ll][Uu][Dd][Ee][ \t]+")
+        get_filename_component(including_directory "${including_source}" DIRECTORY)
+        foreach(include_line IN LISTS include_lines)
+            string(REGEX REPLACE "^[ \t]*[Ii][Nn][Cc][Ll][Uu][Dd][Ee][ \t]+" "" include_argument "${include_line}")
+            if(include_argument MATCHES "^\"([^\"]+)\"")
+                set(include_path "${CMAKE_MATCH_1}")
+            elseif(include_argument MATCHES "^([^ \t;]+)")
+                set(include_path "${CMAKE_MATCH_1}")
+            else()
+                # Macro-based include names are left to MASM's own include search path.
+                continue()
+            endif()
+
+            string(REPLACE "\\" "/" include_path "${include_path}")
+            if(IS_ABSOLUTE "${include_path}")
+                set(include_candidates "${include_path}")
+            else()
+                # Generated data-section sources commonly use a root-relative INCLUDE such as asm/foo.inc.
+                set(include_candidates
+                    "${including_directory}/${include_path}"
+                    "${RECODE_MATERIALIZED_ROOT}/${include_path}")
+            endif()
+
+            foreach(include_candidate IN LISTS include_candidates)
+                if(EXISTS "${include_candidate}" AND NOT IS_DIRECTORY "${include_candidate}")
+                    get_filename_component(include_dependency "${include_candidate}" ABSOLUTE)
+                    file(TO_CMAKE_PATH "${include_dependency}" include_dependency)
+                    list(FIND visited_sources "${include_dependency}" visited_index)
+                    if(visited_index EQUAL -1)
+                        list(APPEND visited_sources "${include_dependency}")
+                        list(APPEND pending_sources "${include_dependency}")
+                        list(APPEND include_dependencies "${include_dependency}")
+                    endif()
+                    break()
+                endif()
+            endforeach()
+        endforeach()
+    endwhile()
+
+    set(${output_dependencies} "${include_dependencies}" PARENT_SCOPE)
+endfunction()
+
 file(GLOB_RECURSE RECODE_MATERIALIZED_FUNCTION_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
     "${RECODE_MATERIALIZED_ROOT}/functions/*.cpp"
     "${RECODE_MATERIALIZED_ROOT}/classes/*.cpp"
@@ -230,6 +301,9 @@ file(GLOB_RECURSE RECODE_MATERIALIZED_ASM_CANDIDATES CONFIGURE_DEPENDS LIST_DIRE
     "${RECODE_MATERIALIZED_ROOT}/classes/*.asm"
     "${RECODE_MATERIALIZED_ROOT}/globals/*.asm"
     "${RECODE_MATERIALIZED_ROOT}/types/*.asm"
+)
+file(GLOB_RECURSE RECODE_MATERIALIZED_MASM_INCLUDE_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+    "${RECODE_MATERIALIZED_ROOT}/*.inc"
 )
 file(GLOB RECODE_MATERIALIZED_AGGREGATE_ASM_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
     "${RECODE_MATERIALIZED_ROOT}/functions.asm"
@@ -274,8 +348,24 @@ foreach(asm_source IN LISTS RECODE_MATERIALIZED_ASM_CANDIDATES)
             # with A1000 when its output directory has not already been created. Keep assembly objects flat and
             # deterministic; a full SHA-256 avoids collisions when many functions share the same filename.
             string(SHA256 asm_object_hash "${asm_relative_path}")
-            set_source_files_properties("${asm_source}" PROPERTIES
-                VS_SETTINGS "ObjectFileName=$(IntDir)materialized-${asm_object_hash}.obj")
+            recode_materialized_collect_masm_include_dependencies(
+                "${asm_source}" asm_include_dependencies)
+            # Reconfigure when a source changes its INCLUDE graph, and when an included file changes its own
+            # nested INCLUDE graph. Visual Studio consumes AdditionalDependencies for MASM; OBJECT_DEPENDS also
+            # carries the same edges to Ninja and Makefile generators.
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                "${asm_source}" ${asm_include_dependencies})
+            set(asm_vs_settings "ObjectFileName=$(IntDir)materialized-${asm_object_hash}.obj")
+            if(asm_include_dependencies)
+                string(JOIN "\\;" asm_include_dependency_list ${asm_include_dependencies})
+                list(APPEND asm_vs_settings "AdditionalDependencies=${asm_include_dependency_list}")
+                set_source_files_properties("${asm_source}" PROPERTIES
+                    OBJECT_DEPENDS "${asm_include_dependencies}"
+                    VS_SETTINGS "${asm_vs_settings}")
+            else()
+                set_source_files_properties("${asm_source}" PROPERTIES
+                    VS_SETTINGS "${asm_vs_settings}")
+            endif()
             string(REGEX REPLACE "\\.asm$" ".cpp" cpp_relative_path "${asm_relative_path}")
             set(cpp_sibling "${RECODE_MATERIALIZED_ROOT}/${cpp_relative_path}")
             # Generated function MASM companions replace their same-base function implementations. Global MASM
@@ -506,6 +596,10 @@ if(RECODE_MATERIALIZED_ASM_ONLY)
 else()
     # Mixed read-only source builds may define CRT identities already provided by the selected dynamic runtime.
     target_link_options(ReCodeMaterializedSources PRIVATE /FORCE:MULTIPLE)
+endif()
+if(NOT RECODE_MATERIALIZED_ENTRY_POINT STREQUAL "")
+    target_link_options(ReCodeMaterializedSources PRIVATE "/ENTRY:${RECODE_MATERIALIZED_ENTRY_POINT}")
+    message(STATUS "Materialized executable entry point: ${RECODE_MATERIALIZED_ENTRY_POINT}")
 endif()
 set_property(TARGET ReCodeMaterializedSources PROPERTY CXX_SCAN_FOR_MODULES OFF)
 

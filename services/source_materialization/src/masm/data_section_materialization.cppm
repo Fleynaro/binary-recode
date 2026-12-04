@@ -246,6 +246,36 @@ match_reference_field_encoding(std::span<const std::uint8_t> bytes, std::uint64_
     return result;
 }
 
+/// Checks whether an original PE section name can be represented as an 8-byte COFF section alias in MASM.
+/// MASM receives the name inside a quoted ALIAS string, so control bytes and quotes cannot be emitted verbatim.
+[[nodiscard]] inline bool valid_coff_section_alias(std::string_view name) noexcept {
+    return !name.empty() && name.size() <= 8U &&
+           std::ranges::all_of(name, [](const char value) {
+               const auto byte = static_cast<unsigned char>(value);
+               return byte >= 0x20U && byte <= 0x7EU && value != '"';
+           });
+}
+
+/// Keeps copied PE payloads out of COFF sections whose contents are interpreted or synthesized by link.exe.
+/// The returned names are ordinary data sections and remain distinct from the original PE aliases.
+[[nodiscard]] inline std::string_view materialized_coff_section_alias(std::string_view name) noexcept {
+    constexpr std::array reserved_aliases{
+        std::pair{std::string_view{".pdata"}, std::string_view{".rcdpd"}},
+        std::pair{std::string_view{".xdata"}, std::string_view{".rcdxd"}},
+        std::pair{std::string_view{".reloc"}, std::string_view{".rcdrl"}},
+        std::pair{std::string_view{".drectve"}, std::string_view{".rcddr"}},
+        std::pair{std::string_view{".sxdata"}, std::string_view{".rcdsx"}},
+        std::pair{std::string_view{".gfids$y"}, std::string_view{".rcdgf"}},
+        std::pair{std::string_view{".giats$y"}, std::string_view{".rcdgi"}},
+        std::pair{std::string_view{".gljmp$y"}, std::string_view{".rcdlj"}},
+        std::pair{std::string_view{".gehcont"}, std::string_view{".rcdgh"}},
+    };
+    const auto reserved = std::ranges::find_if(reserved_aliases, [name](const auto& alias) {
+        return alias.first == name;
+    });
+    return reserved == reserved_aliases.end() ? name : reserved->second;
+}
+
 /// Creates the readable COFF anchor for a mapped PE section's beginning.
 /// @param section_name Original PE section name, such as `.rdata` or `.data`.
 /// @return The same `recode_<section>_start` label emitted by that section's artifact.
@@ -559,7 +589,8 @@ public:
         const Input& input, const ByteReader& read_bytes, const TextSink& write_text,
         std::optional<SectionChunkRange> part = std::nullopt, std::uint32_t part_count = 1U) const {
         const auto section_size = input.section_size == 0U ? input.original_bytes.size() : input.section_size;
-        if (input.section_name.empty() || input.section_name.size() > 128U || input.start.space.empty() ||
+        if (input.section_name.empty() || input.section_name.size() > 128U ||
+            !valid_coff_section_alias(input.section_name) || input.start.space.empty() ||
             section_size == 0U || section_size > input.maximum_section_bytes || !read_bytes || !write_text ||
             (!input.original_bytes.empty() && input.original_bytes.size() != section_size) ||
             input.maximum_output_bytes == 0U || (input.pointer_size != 4U && input.pointer_size != 8U) ||
@@ -570,7 +601,7 @@ public:
             section_size - 1U > std::numeric_limits<std::uint64_t>::max() - input.start.offset)
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::invalid_argument,
-                                  "MASM data-section input has an invalid name, range, bytes, or limits"));
+                                  "MASM data-section input has an invalid COFF section name, range, bytes, or limits"));
 
         StreamSummary output;
         const auto safe_section = safe_section_file_stem(input.section_name);
@@ -1160,8 +1191,10 @@ public:
             return output_limit_error();
 
         const auto segment_name = "recode_" + safe_section + " SEGMENT ALIGN(16) " +
-                                  (input.kind == SectionKind::read_only ? "READ ALIAS(\".rdata\") 'CONST'\n"
-                                                                        : "READ WRITE ALIAS(\".data\") 'DATA'\n");
+                                  (input.kind == SectionKind::read_only ? "READ ALIAS(\""
+                                                                        : "READ WRITE ALIAS(\"") +
+                                  std::string{materialized_coff_section_alias(input.section_name)} +
+                                  (input.kind == SectionKind::read_only ? "\") 'CONST'\n" : "\") 'DATA'\n");
         if (!assembly.append(segment_name))
             return output_limit_error();
         if (render_begin == 0U &&

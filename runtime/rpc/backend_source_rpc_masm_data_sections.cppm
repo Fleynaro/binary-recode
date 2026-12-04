@@ -17,6 +17,296 @@ namespace source_materialization = recode::runtime::source_materialization;
 
 constexpr std::size_t maximum_masm_data_section_symbols{131'072U};
 constexpr std::size_t maximum_masm_data_section_type_descriptors{16'384U};
+constexpr std::size_t maximum_pe_relocation_directory_bytes{64U * 1024U * 1024U};
+constexpr std::size_t pe_relocation_read_chunk_bytes{64U * 1024U};
+constexpr std::size_t pe_relocation_pointer_window_bytes{64U * 1024U};
+
+struct PeRelocationSourceField final {
+    std::uint64_t section_offset{};
+    std::uint8_t width{};
+};
+
+struct PeRelocationCapture final {
+    std::uint64_t image_base{};
+    std::uint32_t image_size{};
+    std::uint32_t directory_rva{};
+    std::uint32_t directory_size{};
+    std::size_t entry_count{};
+    std::vector<PeRelocationSourceField> fields;
+};
+
+[[nodiscard]] std::uint16_t read_u16(std::span<const std::uint8_t> bytes, std::size_t offset) noexcept {
+    return static_cast<std::uint16_t>(bytes[offset]) |
+           static_cast<std::uint16_t>(static_cast<std::uint16_t>(bytes[offset + 1U]) << 8U);
+}
+
+[[nodiscard]] std::uint32_t read_u32(std::span<const std::uint8_t> bytes, std::size_t offset) noexcept {
+    return static_cast<std::uint32_t>(bytes[offset]) |
+           (static_cast<std::uint32_t>(bytes[offset + 1U]) << 8U) |
+           (static_cast<std::uint32_t>(bytes[offset + 2U]) << 16U) |
+           (static_cast<std::uint32_t>(bytes[offset + 3U]) << 24U);
+}
+
+[[nodiscard]] std::uint64_t read_u64(std::span<const std::uint8_t> bytes, std::size_t offset) noexcept {
+    std::uint64_t value{};
+    for (std::size_t index{}; index < sizeof(std::uint64_t); ++index)
+        value |= static_cast<std::uint64_t>(bytes[offset + index]) << (index * 8U);
+    return value;
+}
+
+[[nodiscard]] core::Result<core::Bytes> read_masm_image_bytes(
+    const source_materialization::ProjectSourceMaterializationQueryProvider& provider, core::Address address,
+    std::size_t size, std::string_view description) {
+    if (size == 0U || address.offset > std::numeric_limits<std::uint64_t>::max() - (size - 1U))
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "MASM PE metadata read has an invalid address range"));
+    auto bytes = provider.read_project_memory(std::move(address), size);
+    if (!bytes)
+        return std::unexpected(bytes.error());
+    if (bytes->size() != size)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Project memory returned incomplete " + std::string{description}));
+    return *bytes;
+}
+
+/// Reads validated PE base-relocation cells from the mapped image and retains only cells in the current data-section
+/// capture. Relocations are loader evidence for absolute pointer fields even when Listing has no indexed reference.
+[[nodiscard]] core::Result<PeRelocationCapture> capture_pe_relocation_fields(
+    const source_materialization::ProjectSourceMaterializationQueryProvider& provider,
+    const core::Address& section_start, const core::AddressRange& capture_range, std::uint64_t preferred_image_base,
+    std::uint8_t pointer_size, std::stop_token stop) {
+    telemetry::Span span{"source.masm_data_section.capture_pe_relocations", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "source"};
+    PeRelocationCapture capture;
+    const auto fail = [&span](core::Error error, std::string_view stage)
+        -> core::Result<PeRelocationCapture> {
+        span.fail(error, stage);
+        return std::unexpected(std::move(error));
+    };
+    if (preferred_image_base == 0U || (pointer_size != 4U && pointer_size != 8U)) {
+        span.result("unavailable_image_mapping");
+        return capture;
+    }
+    const core::Address image_base{section_start.space, preferred_image_base};
+    const auto header_regions = provider.memory_regions_in_range(core::AddressRange{image_base, image_base}, 1U);
+    if (!header_regions)
+        return fail(header_regions.error(), "resolve_mapped_header_region");
+    if (header_regions->empty() || !header_regions->front().initialized ||
+        !header_regions->front().permissions.readable) {
+        span.result("unavailable_mapped_headers");
+        return capture;
+    }
+    const auto dos = read_masm_image_bytes(provider, image_base, 0x40U, "PE DOS header");
+    if (!dos)
+        return fail(dos.error(), "read_dos_header");
+    const auto dos_bytes = dos->view();
+    if (dos_bytes[0] != 'M' || dos_bytes[1] != 'Z') {
+        span.result("not_a_pe_image");
+        return capture;
+    }
+    constexpr std::uint32_t maximum_nt_header_offset{16U * 1024U * 1024U};
+    const auto nt_header_offset = read_u32(dos_bytes, 0x3cU);
+    if (nt_header_offset == 0U || nt_header_offset > maximum_nt_header_offset)
+        return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                                      "PE DOS header contains an invalid NT-header offset"),
+                    "validate_nt_header_offset");
+    if (preferred_image_base > std::numeric_limits<std::uint64_t>::max() - nt_header_offset)
+        return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                      "PE NT-header address overflows image addressing"),
+                    "validate_nt_header_address");
+    const auto coff_address = core::Address{section_start.space, preferred_image_base + nt_header_offset};
+    const auto coff = read_masm_image_bytes(provider, coff_address, 24U, "PE COFF header");
+    if (!coff)
+        return fail(coff.error(), "read_coff_header");
+    const auto coff_bytes = coff->view();
+    if (coff_bytes[0] != 'P' || coff_bytes[1] != 'E' || coff_bytes[2] != 0U || coff_bytes[3] != 0U)
+        return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                                      "PE DOS header does not point to a valid PE signature"),
+                    "validate_pe_signature");
+    const auto optional_header_size = static_cast<std::size_t>(read_u16(coff_bytes, 20U));
+    constexpr std::size_t maximum_optional_header_bytes{64U * 1024U};
+    if (optional_header_size < 64U || optional_header_size > maximum_optional_header_bytes ||
+        preferred_image_base + nt_header_offset >
+            std::numeric_limits<std::uint64_t>::max() - coff_bytes.size())
+        return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                                      "PE optional-header size is outside the supported bound"),
+                    "validate_optional_header_size");
+    const auto optional_address = core::Address{section_start.space,
+                                                 preferred_image_base + nt_header_offset + coff_bytes.size()};
+    const auto optional = read_masm_image_bytes(provider, optional_address, optional_header_size,
+                                                "PE optional header");
+    if (!optional)
+        return fail(optional.error(), "read_optional_header");
+    const auto optional_bytes = optional->view();
+    const auto magic = read_u16(optional_bytes, 0U);
+    const bool pe32_plus = magic == 0x20bU;
+    if (!pe32_plus && magic != 0x10bU)
+        return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                                      "PE optional header has an unsupported magic value"),
+                    "validate_optional_header_magic");
+    const std::size_t directory_count_offset = pe32_plus ? 108U : 92U;
+    const std::size_t directory_table_offset = pe32_plus ? 112U : 96U;
+    constexpr std::size_t base_relocation_directory_index{5U};
+    const auto required_optional_bytes = directory_table_offset + (base_relocation_directory_index + 1U) * 8U;
+    if (optional_bytes.size() < required_optional_bytes || optional_bytes.size() < directory_count_offset + 4U)
+        return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                                      "PE optional header does not contain the base-relocation directory entry"),
+                    "validate_data_directory_extent");
+    const auto directory_count = read_u32(optional_bytes, directory_count_offset);
+    capture.image_size = read_u32(optional_bytes, 56U);
+    capture.image_base = pe32_plus ? read_u64(optional_bytes, 24U) : read_u32(optional_bytes, 28U);
+    if (capture.image_base != preferred_image_base || capture.image_size == 0U ||
+        capture.image_base > std::numeric_limits<std::uint64_t>::max() - capture.image_size)
+        return fail(core::Error::make(core::DiagnosticCode::conflict,
+                                      "PE header mapping does not match the project's preferred image mapping"),
+                    "validate_image_mapping");
+    if (directory_count <= base_relocation_directory_index) {
+        span.result("no_base_relocation_directory");
+        return capture;
+    }
+    const auto directory_entry_offset = directory_table_offset + base_relocation_directory_index * 8U;
+    capture.directory_rva = read_u32(optional_bytes, directory_entry_offset);
+    capture.directory_size = read_u32(optional_bytes, directory_entry_offset + 4U);
+    if (capture.directory_rva == 0U || capture.directory_size == 0U) {
+        span.result("empty_base_relocation_directory");
+        return capture;
+    }
+    if (capture.directory_size > maximum_pe_relocation_directory_bytes ||
+        capture.directory_rva >= capture.image_size ||
+        capture.directory_size > capture.image_size - capture.directory_rva ||
+        capture.image_base > std::numeric_limits<std::uint64_t>::max() - capture.directory_rva)
+        return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                      "PE base-relocation directory exceeds its mapped-image or 64 MiB bound"),
+                    "validate_base_relocation_directory");
+
+    std::uint32_t directory_offset{};
+    while (directory_offset < capture.directory_size) {
+        if (stop.stop_requested())
+            return fail(core::Error::make(core::DiagnosticCode::cancelled,
+                                          "MASM PE relocation capture was cancelled"),
+                        "cancelled");
+        const auto remaining = capture.directory_size - directory_offset;
+        if (remaining < 8U)
+            return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                                          "PE base-relocation directory ends with a truncated block header"),
+                        "read_relocation_block_header");
+        const auto block_address = core::Address{section_start.space,
+                                                  capture.image_base + capture.directory_rva + directory_offset};
+        const auto block_header = read_masm_image_bytes(provider, block_address, 8U,
+                                                        "PE base-relocation block header");
+        if (!block_header)
+            return fail(block_header.error(), "read_relocation_block_header");
+        const auto block_bytes = block_header->view();
+        const auto page_rva = read_u32(block_bytes, 0U);
+        const auto block_size = read_u32(block_bytes, 4U);
+        if (page_rva == 0U && block_size == 0U)
+            break;
+        if (block_size < 8U || (block_size & 1U) != 0U || block_size > remaining || page_rva >= capture.image_size)
+            return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                                          "PE base-relocation block has invalid bounds"),
+                        "validate_relocation_block");
+        const auto entry_bytes = block_size - 8U;
+        std::uint32_t entry_offset{};
+        while (entry_offset < entry_bytes) {
+            if (stop.stop_requested())
+                return fail(core::Error::make(core::DiagnosticCode::cancelled,
+                                              "MASM PE relocation capture was cancelled"),
+                            "cancelled");
+            const auto chunk_size = static_cast<std::size_t>(std::min<std::uint32_t>(
+                static_cast<std::uint32_t>(pe_relocation_read_chunk_bytes), entry_bytes - entry_offset));
+            const auto entries_address = core::Address{section_start.space,
+                capture.image_base + capture.directory_rva + directory_offset + 8U + entry_offset};
+            const auto entries = read_masm_image_bytes(provider, entries_address, chunk_size,
+                                                       "PE base-relocation entries");
+            if (!entries)
+                return fail(entries.error(), "read_relocation_entries");
+            const auto entry_values = entries->view();
+            for (std::size_t index{}; index < entry_values.size(); index += 2U) {
+                ++capture.entry_count;
+                const auto entry = read_u16(entry_values, index);
+                const auto type = static_cast<std::uint16_t>(entry >> 12U);
+                const auto target_rva = static_cast<std::uint64_t>(page_rva) + (entry & 0x0fffU);
+                if (target_rva >= capture.image_size)
+                    return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                  "PE base-relocation target lies outside the mapped image"),
+                                "validate_relocation_target");
+                const std::uint8_t width = pe32_plus && type == 10U ? 8U : !pe32_plus && type == 3U ? 4U : 0U;
+                if (width == 0U || target_rva + width > capture.image_size ||
+                    capture.image_base > std::numeric_limits<std::uint64_t>::max() - target_rva)
+                    continue;
+                const auto field_address = capture.image_base + target_rva;
+                if (field_address < capture_range.start.offset || field_address > capture_range.end.offset ||
+                    width - 1U > capture_range.end.offset - field_address ||
+                    field_address < section_start.offset ||
+                    field_address - section_start.offset > std::numeric_limits<std::uint64_t>::max() - width)
+                    continue;
+                capture.fields.push_back({field_address - section_start.offset, width});
+                if (capture.fields.size() > data_sections::maximum_reference_candidates)
+                    return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                  "MASM data section exceeds its base-relocation capture limit"),
+                                "bound_relocation_fields");
+            }
+            entry_offset += static_cast<std::uint32_t>(chunk_size);
+        }
+        directory_offset += block_size;
+    }
+    std::ranges::sort(capture.fields, {}, &PeRelocationSourceField::section_offset);
+    capture.fields.erase(std::unique(capture.fields.begin(), capture.fields.end(), [](const auto& left, const auto& right) {
+        return left.section_offset == right.section_offset && left.width == right.width;
+    }), capture.fields.end());
+    span.attribute("recode.source.masm.section.relocation_directory_rva",
+                   static_cast<std::int64_t>(capture.directory_rva));
+    span.attribute("recode.source.masm.section.relocation_directory_size",
+                   static_cast<std::int64_t>(capture.directory_size));
+    span.attribute("recode.source.masm.section.relocation_entry_count",
+                   static_cast<std::int64_t>(capture.entry_count));
+    span.attribute("recode.source.masm.section.relocation_field_count",
+                   static_cast<std::int64_t>(capture.fields.size()));
+    span.result(capture.fields.empty() ? "no_relocation_fields_in_section" : "captured_relocation_fields");
+    return capture;
+}
+
+/// Converts mapped relocation fields to candidates by reading fixed, bounded windows of the current data section.
+[[nodiscard]] core::Result<std::vector<masm::DataSectionReferenceCandidate>> relocation_reference_candidates(
+    const source_materialization::ProjectSourceMaterializationQueryProvider& provider,
+    const core::MemoryRegion& region, std::size_t section_size, std::stop_token stop,
+    const PeRelocationCapture& capture) {
+    std::vector<masm::DataSectionReferenceCandidate> candidates;
+    if (capture.fields.empty())
+        return candidates;
+    const auto image_end = capture.image_base + capture.image_size;
+    std::size_t cursor{};
+    while (cursor < capture.fields.size()) {
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "MASM relocation target capture was cancelled"));
+        constexpr auto safe_window_stride = pe_relocation_pointer_window_bytes - 8U;
+        const auto window_start = (capture.fields[cursor].section_offset / safe_window_stride) * safe_window_stride;
+        const auto window_size = std::min(pe_relocation_pointer_window_bytes, section_size -
+            static_cast<std::size_t>(window_start));
+        const auto window_address = core::Address{region.range.start.space,
+                                                   region.range.start.offset + window_start};
+        const auto bytes = read_masm_image_bytes(provider, window_address, window_size,
+                                                 "relocation-backed section data");
+        if (!bytes)
+            return std::unexpected(bytes.error());
+        const auto values = bytes->view();
+        while (cursor < capture.fields.size() && capture.fields[cursor].section_offset < window_start + window_size) {
+            const auto& field = capture.fields[cursor++];
+            if (field.section_offset < window_start || field.width > window_start + window_size - field.section_offset)
+                continue;
+            const auto local_offset = static_cast<std::size_t>(field.section_offset - window_start);
+            std::uint64_t target_address{};
+            for (std::size_t index{}; index < field.width; ++index)
+                target_address |= static_cast<std::uint64_t>(values[local_offset + index]) << (index * 8U);
+            if (target_address < capture.image_base || target_address >= image_end)
+                continue;
+            const core::Address target{region.range.start.space, target_address};
+            candidates.push_back({field.section_offset, target, {}, {}, false});
+        }
+    }
+    return candidates;
+}
 
 /// Builds the address-backed global identity exposed by Global Search for reverse source-dependency lookup.
 [[nodiscard]] std::string global_symbol_dependency_id(std::string_view space, std::uint64_t offset) {
@@ -326,6 +616,25 @@ BackendSourceRpcService::regenerate_masm_data_section(
         });
     if (!reference_capture)
         return fail(reference_capture.error(), "capture_section_references");
+    const auto pe_relocations = capture_pe_relocation_fields(
+        project_provider, region.range.start, capture_range, context_.query_state.preferred_image_base,
+        input.pointer_size, stop);
+    if (!pe_relocations)
+        return fail(pe_relocations.error(), "capture_pe_base_relocations");
+    const auto relocation_candidates = relocation_reference_candidates(
+        project_provider, region, section_size, stop, *pe_relocations);
+    if (!relocation_candidates)
+        return fail(relocation_candidates.error(), "resolve_pe_base_relocation_targets");
+    if (relocation_candidates->size() > data_sections::maximum_reference_candidates -
+                                           std::min(reference_candidates.size(),
+                                                    data_sections::maximum_reference_candidates))
+        return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                      "MASM data section exceeds its combined reference capture limit"),
+                    "bound_section_references");
+    reference_candidates.insert(reference_candidates.end(), relocation_candidates->begin(),
+                                 relocation_candidates->end());
+    reference_span.attribute("recode.source.masm.section.pe_relocation_candidates",
+                             static_cast<std::int64_t>(relocation_candidates->size()));
     std::ranges::sort(reference_candidates, [](const auto& left, const auto& right) {
         if (left.source_offset != right.source_offset)
             return left.source_offset < right.source_offset;
@@ -333,8 +642,16 @@ BackendSourceRpcService::regenerate_masm_data_section(
             return left.target < right.target;
         if (left.target_entity != right.target_entity)
             return left.target_entity < right.target_entity;
+        if (left.location_name != right.location_name)
+            return left.location_name < right.location_name;
         return left.external < right.external;
     });
+    reference_candidates.erase(std::unique(reference_candidates.begin(), reference_candidates.end(),
+        [](const auto& left, const auto& right) {
+            return left.source_offset == right.source_offset && left.target == right.target &&
+                   left.target_entity == right.target_entity && left.location_name == right.location_name &&
+                   left.external == right.external;
+        }), reference_candidates.end());
     reference_span.attribute("recode.source.masm.section.reference_count",
                              static_cast<std::int64_t>(reference_candidates.size()));
     reference_span.attribute("recode.source.masm.section.reference_row_count",

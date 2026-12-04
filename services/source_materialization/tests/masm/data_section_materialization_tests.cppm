@@ -656,6 +656,65 @@ TEST(MasmDataSectionMaterialization, KeepsRvaAndAdjacentSizeAsSeparateFourByteFi
     EXPECT_EQ(output->relocation_count, 1U);
 }
 
+TEST(MasmDataSectionMaterialization, PreservesDistinctOriginalCoffSectionAliases) {
+    data_sections::Input writable;
+    writable.section_name = ".fptable";
+    writable.start = {core::AddressSpaceId{"ram"}, 0x1402E0000U};
+    writable.original_bytes.resize(0x100U, 0U);
+
+    const auto writable_output = data_sections::MaterializationService{}.materialize(writable);
+
+    ASSERT_TRUE(writable_output) << writable_output.error().message;
+    EXPECT_NE(writable_output->content.find("READ WRITE ALIAS(\".fptable\") 'DATA'"), std::string::npos);
+
+    data_sections::Input read_only;
+    read_only.section_name = ".reloc";
+    read_only.kind = data_sections::SectionKind::read_only;
+    read_only.start = {core::AddressSpaceId{"ram"}, 0x1402E1000U};
+    read_only.original_bytes.resize(0x80U, 0U);
+
+    const auto read_only_output = data_sections::MaterializationService{}.materialize(read_only);
+
+    ASSERT_TRUE(read_only_output) << read_only_output.error().message;
+    EXPECT_NE(read_only_output->content.find("READ ALIAS(\".rcdrl\") 'CONST'"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, IsolatesLinkerManagedPeSectionsFromGeneratedCoffMetadata) {
+    const auto materialize = [](std::string section_name) {
+        data_sections::Input input;
+        input.section_name = std::move(section_name);
+        input.kind = data_sections::SectionKind::read_only;
+        input.start = {core::AddressSpaceId{"ram"}, 0x1402E1000U};
+        input.original_bytes.resize(0x20U, 0U);
+        return data_sections::MaterializationService{}.materialize(input);
+    };
+
+    for (const auto& [pe_name, safe_alias] : std::array{
+             std::pair{".pdata", ".rcdpd"}, std::pair{".xdata", ".rcdxd"}, std::pair{".reloc", ".rcdrl"},
+             std::pair{".drectve", ".rcddr"}, std::pair{".sxdata", ".rcdsx"},
+             std::pair{".gfids$y", ".rcdgf"}, std::pair{".giats$y", ".rcdgi"},
+             std::pair{".gljmp$y", ".rcdlj"}, std::pair{".gehcont", ".rcdgh"}}) {
+        const auto output = materialize(pe_name);
+        ASSERT_TRUE(output) << output.error().message << " section=" << pe_name;
+        EXPECT_NE(output->content.find("READ ALIAS(\"" + std::string{safe_alias} + "\") 'CONST'"),
+                  std::string::npos) << " section=" << pe_name;
+        EXPECT_EQ(output->content.find("ALIAS(\"" + std::string{pe_name} + "\")"), std::string::npos)
+            << " section=" << pe_name;
+    }
+}
+
+TEST(MasmDataSectionMaterialization, RejectsSectionNamesThatCannotBeRepresentedAsCoffAliases) {
+    data_sections::Input input;
+    input.section_name = ".too-long";
+    input.start = {core::AddressSpaceId{"ram"}, 0x1402E0000U};
+    input.original_bytes.resize(8U, 0U);
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_FALSE(output.has_value());
+    EXPECT_NE(output.error().message.find("invalid COFF section name"), std::string::npos);
+}
+
 TEST(MasmDataSectionMaterialization, EmitsFourByteFunctionRvaAsImageRelativeAddress) {
     data_sections::Input input;
     input.section_name = ".rdata";
