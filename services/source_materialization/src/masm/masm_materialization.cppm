@@ -432,6 +432,7 @@ struct Output final {
     std::string content;
     std::vector<std::string> diagnostics;
     std::size_t instruction_count{};
+    std::size_t switch_table_reference_count{}; ///< Instruction operands redirected into captured table copies.
     bool compile_ready{};
 };
 
@@ -1014,7 +1015,11 @@ public:
         std::size_t global_definition_bytes{};
         std::size_t read_only_data_bytes{};
         std::map<std::string, core::Address, std::less<>> read_only_data_addresses;
-        std::map<core::Address, std::string> switch_table_labels;
+        struct SwitchTableLabel final {
+            std::string name;
+            std::uint64_t size{};
+        };
+        std::map<core::Address, SwitchTableLabel> switch_table_labels;
         std::map<std::string, std::pair<std::string, std::uint64_t>, std::less<>> global_aliases;
         std::set<core::Address> exported_instruction_labels;
         for (const auto& blob : input.read_only_data) {
@@ -1027,7 +1032,10 @@ public:
                     core::DiagnosticCode::invalid_argument,
                     "A MASM read-only data range has an invalid label, alignment, extent, or duplicate identity"));
             read_only_data_bytes += blob.bytes.size();
-            if (blob.switch_table && !switch_table_labels.emplace(blob.source_address, blob.label).second)
+            if (blob.switch_table &&
+                !switch_table_labels.emplace(blob.source_address,
+                                             SwitchTableLabel{blob.label, static_cast<std::uint64_t>(blob.bytes.size())})
+                     .second)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::conflict,
                     "Multiple captured MASM switch tables share one source address"));
@@ -1094,6 +1102,7 @@ public:
             if (!function.public_definition)
                 ordered_functions.push_back(std::addressof(function));
         std::set<std::string, std::less<>> used_operand_symbols;
+        std::size_t switch_table_reference_count{};
         auto remaining_instruction_labels = exported_instruction_labels;
         for (const auto* function_pointer : ordered_functions) {
             const auto& function = *function_pointer;
@@ -1166,14 +1175,23 @@ public:
                     if (reference.kind == ReferenceKind::local_label || reference.kind == ReferenceKind::function ||
                         reference.kind == ReferenceKind::import_pointer)
                         continue;
-                    if (const auto table = switch_table_labels.find(reference.target);
-                        table != switch_table_labels.end()) {
-                        if (!alias_adjusted_instruction)
-                            alias_adjusted_instruction = instruction;
-                        auto& adjusted = alias_adjusted_instruction->references[reference_index];
-                        adjusted.kind = ReferenceKind::local_data;
-                        adjusted.link_name = table->second;
-                        adjusted.addend = 0U;
+                    auto table = switch_table_labels.upper_bound(reference.target);
+                    if (table != switch_table_labels.begin()) {
+                        --table;
+                        const auto& table_address = table->first;
+                        if (table_address.space == reference.target.space &&
+                            reference.target.offset >= table_address.offset) {
+                            const auto table_offset = reference.target.offset - table_address.offset;
+                            if (table_offset < table->second.size) {
+                                if (!alias_adjusted_instruction)
+                                    alias_adjusted_instruction = instruction;
+                                auto& adjusted = alias_adjusted_instruction->references[reference_index];
+                                adjusted.kind = ReferenceKind::local_data;
+                                adjusted.link_name = table->second.name;
+                                adjusted.addend = table_offset;
+                                ++switch_table_reference_count;
+                            }
+                        }
                     }
                 }
                 const auto& rendered_instruction = alias_adjusted_instruction
@@ -1414,6 +1432,7 @@ public:
             assembly << read_only_data.str();
         assembly << "END\n";
         output.content = assembly.str();
+        output.switch_table_reference_count = switch_table_reference_count;
         if (output.content.size() > input.maximum_output_bytes)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                       "MASM output exceeds its per-file byte budget"));

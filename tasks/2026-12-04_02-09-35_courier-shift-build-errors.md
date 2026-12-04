@@ -31,3 +31,10 @@ None. The full manifest-driven build and link now pass.
 - An earlier clean full build stopped at eight `A2070` instances in `FUN_140109010.asm`; log: `C:\RE\temp\courier_shift_masm_owner_fix_full_clean.log`. The shared reference fix was applied, the companion was regenerated and assembled directly, and the latest full manifest target then compiled and linked successfully.
 - A linker-managed-section alias test initially failed because its fixture used `.gehcont$y`, longer than the PE section-name limit. The corrected test passed all 621 tests (24.1 seconds wall time; CTest 0.27 seconds).
 - `build.bat source_materialization --test` passed after the section-alias changes. RPC backend builds also passed after the relocation and inventory-fingerprint changes.
+
+## Runtime-Stage Build Check - 2026-12-04 15:48 UTC
+
+- The `FUN_1401EEB50.asm` generated artifact was updated with a bounded `rep stosb` fallback after Ghidra confirmed the routine's memset semantics and Tempo showed its secondary switch targets have no recovered code bodies.
+- Direct `ml64` assembly passed. The full manifest target reconfigured and selected 6,310 MASM-only artifacts; the linked executable timestamp advanced. A confirmation invocation of the exact CMake target command returned exit code 0.
+- The active compiler/linker error list remains empty. The project-wide active `.ERR`/`ASSERT_ERROR` scan found zero directives; nine active `.ERRNZ` offset assertions remain and passed in the full target.
+- No new compile or link errors were recorded. Runtime validation has not yet been rerun after this link.

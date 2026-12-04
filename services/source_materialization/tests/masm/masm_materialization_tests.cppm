@@ -759,6 +759,40 @@ TEST(MasmMaterialization, BindsSwitchTableReferenceToCapturedTableInsteadOfCppGl
     EXPECT_NE(output->content.find("_recode_jt_ram_140003000 LABEL DWORD"), std::string::npos);
 }
 
+TEST(MasmMaterialization, BindsInteriorSwitchTableReferenceToCapturedTableOffset) {
+    auto input = mixed_input();
+    input.preferred_image_base = 0x140000000U;
+    auto& function = input.functions.front();
+    auto& anchor = function.instructions.front();
+    anchor.assembly = "LEA R8, [140000000h]";
+    anchor.references.push_back(
+        {core::Address{anchor.address.space, 0x140000000U}, masm::ReferenceKind::global, "image base", ""});
+
+    auto& indexed = function.instructions[3U];
+    const core::Address table_address{indexed.address.space, 0x140003000U};
+    const core::Address interior_address{indexed.address.space, table_address.offset + 4U};
+    constexpr std::string_view original_global{"?switchdata@@3IA"};
+    indexed.assembly = "MOV EAX, DWORD PTR [R8 + R13*4h + 3004h]";
+    indexed.references = {{interior_address, masm::ReferenceKind::global, "switch table interior",
+                           std::string{original_global}, 4U}};
+    input.read_only_data.push_back(
+        {table_address, "_recode_jt_ram_140003000", std::vector<std::uint8_t>(8U, 0U), 4U,
+         {{0U, 4U, masm::MemoryRelocationEncoding::image_relative,
+           {function.instructions[2U].address, masm::ReferenceKind::local_label, {}, {}}},
+          {4U, 4U, masm::MemoryRelocationEncoding::image_relative,
+           {function.instructions[4U].address, masm::ReferenceKind::local_label, {}, {}}}},
+         true});
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_EQ(output->switch_table_reference_count, 1U);
+    EXPECT_NE(output->content.find(
+                  "[R8 + R13*4h + IMAGEREL _recode_jt_ram_140003000 + 4h]"),
+              std::string::npos);
+    EXPECT_EQ(output->content.find("EXTERN " + std::string{original_global}), std::string::npos);
+}
+
 TEST(MasmMaterialization, HashesLongMsvcNamesWithoutLinkerAliases) {
     auto input = mixed_input();
     auto long_definition = std::string{"?"} + std::string(300U, 'd') + "@@YAXXZ";

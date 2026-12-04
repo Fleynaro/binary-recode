@@ -140,3 +140,42 @@ Latest state (13:12 UTC): the static-memory reference fix resolved the eight `A2
 - Added one full manifest-target build after the resource-RVA fix (about 97 seconds wall time, including 51.5 seconds of CMake regeneration; the remaining time was MASM object update and link). It selected the full 6,310-file set. The new image passed PE-header inspection and manifest extraction.
 - Backend builds in this interval: `rpc_compile` once (358 steps, about 102 seconds), and `rpc` three times (407 steps / about 113 seconds; then two incremental 47-step runs / about 80 seconds each). Two of the `rpc` runs were required because the first v16 section fingerprint build had already completed one v5 inventory run, so inventory also needed a new generation (v6). No source-materialization tests were rerun after these fingerprint-only changes; the earlier focused suite had passed all 621 tests and the backend compile validated the updated RPC/project modules.
 - The profile command was run three times after the fingerprint changes; each reused `C:\RE\projects\courier-shift` and did not migrate or create another project folder. The one-function source-republish RPC was run three times. Tempo evidence shows why the first two runs did not rewrite `.rsrc` (first the section fingerprint, then the already-completed inventory fingerprint); the third run regenerated it. The final CDB run is pending and is the next task phase.
+
+## Runtime Continuation - 2026-12-04 15:50 UTC
+
+### Execution Timeline
+
+- 2026-12-04 15:21-15:34 UTC - Refreshed `FUN_1401EEB50` through `rpc-agent.bat` in the existing CourierShift project. Tempo trace `3c64cc15c438050a0e5023cbba06dbaa` showed two verified switch tables and two rejected secondary tables. The secondary tables at `ram:0x1402df700` and `ram:0x1402df748` were rejected because their nine case targets each had no recovered instruction bodies. The MASM render span reported `switch_table_reference_count=0` for those operands.
+- 2026-12-04 15:34-15:42 UTC - Checked the source tables and target bytes through Ghidra MCP. The missing entries encode valid image-relative code targets, but they have no function ownership or decoded instruction records in ReCode. This explains why the renderer cannot produce local labels for those target bodies.
+- 2026-12-04 15:43-15:46 UTC - As a permitted generated-artifact fallback, replaced only `FUN_1401EEB50.asm`'s optimized switch-based body with an x64 ABI-correct `rep stosb` implementation of its recovered `memset(destination, value, length)` behavior. The replacement preserves nonvolatile `RDI`, clears the direction flag, handles zero length, and returns the original destination. Removed the now-unused local switch tables from this one companion.
+- 2026-12-04 15:46-15:48 UTC - Scanned the whole project for active `.ERR` and `ASSERT_ERROR` directives (zero found), then built the full `ReCodeMaterializedSources` target. CMake selected 6,310 artifacts in MASM-only mode and explicitly excluded `.h` and `.cpp`. The executable timestamp advanced after the build; a second invocation of the exact target command returned exit code 0.
+
+### Implementation Details
+
+The shared source-materialization work in this checkpoint binds an instruction reference to the exact offset inside a captured switch-table blob when the referenced address falls within that blob's range. A focused regression test covers an interior address at offset four. The MASM render span records the number of such references, which made it clear that this general mechanism did not cover the two rejected, uncaptured secondary tables in `FUN_1401EEB50`.
+
+The runtime fallback is an edit to the current project's generated companion at `C:\RE\projects\courier-shift\recode\functions\_global\FUN_14\FUN_1401\FUN_1401EE\FUN_1401EEB5\FUN_1401EEB50\FUN_1401EEB50.asm`. It is intentionally limited to this artifact because Ghidra identifies this routine as a `memset` implementation and its original optimized case bodies are absent from the materialized instruction records. No runtime result has yet been established.
+
+### Problems and Resolutions
+
+The generated function still read two original image-relative switch tables whose case bodies were not captured. At runtime, the first affected dispatch reached output RVA `0x1EED16` and raised an access violation. Ghidra confirmed that source address points into valid AVX code, but ReCode has no corresponding instruction/function records to bind to. The switch-table renderer's current bounds checks correctly reject these incomplete candidate bodies; the interior-reference fix therefore reported zero redirected references for this function. The artifact fallback avoids the incomplete dispatch and preserves the routine's recovered memset contract. A general materializer fix for unowned switch-target bodies remains unresolved.
+
+Tooling retries: the first direct artifact write was denied because the generated `.asm` file was read-only; clearing the file attribute for the write and restoring it resolved that. A follow-up edit script rejected its own boundary check before writing; the segment removal was simplified and then succeeded. A combined assemble-and-clean command was rejected before launch by command policy, so `ml64` was invoked directly and its small temporary object remains under `C:\RE\temp` pending safe cleanup. These failures were command/tooling issues, not compiler diagnostics.
+
+### Validation
+
+- `ml64.exe /c /nologo /FoC:\RE\temp\courier_FUN_1401eeb50_fallback.obj /Ta <FUN_1401EEB50.asm>` - passed, about 0.3 seconds.
+- Full active-error scan across `C:\RE\projects\courier-shift\recode` - passed with zero active `.ERR` or `ASSERT_ERROR`; the nine structural `.ERRNZ` directives are unchanged.
+- `cmake --build C:\RE\projects\courier-shift\recode\build\.cmake-readonly-sources --config Release --target ReCodeMaterializedSources --parallel 4 -- /verbosity:quiet` - CMake regenerated the target, selected 6,310 MASM-only artifacts, and the linked executable timestamp advanced to 2026-12-04 15:47 UTC. The first shell wrapper lost the nested build's final exit code after its wait session ended; rerunning the same command returned exit code 0 in 27.6 seconds with no additional work.
+- The full source-materialization test suite previously passed all 621 tests after the shared switch-table renderer change. It was not rerun after the generated-only memset fallback, which changes no repository source or test behavior.
+- The executable has not yet been run after this latest link. Runtime validation is the next phase and must remain after the compile/link checkpoint commit.
+
+### Performance and Process Reflection
+
+At 2026-12-04 15:50 UTC, total task wall time was about 13 hours 40 minutes from the 02:09:35 UTC start. Since the 14:34 UTC report update, approximately 76 minutes elapsed: about 24 minutes were spent on Tempo/Ghidra diagnosis and checking refreshed artifacts, 6 minutes on the generated-artifact edit and direct MASM assembly, 2 minutes on the full-target configure/build/link, and the remainder on process recovery, report review, and tool/session handling. Exact per-stage times are estimates from command timings and recorded UTC milestones.
+
+During this interval, one direct MASM assembly ran (0.3 seconds, passed), one full manifest-target build ran (about 56 seconds including CMake regeneration; output timestamp advanced), and one confirmation incremental target build ran (27.6 seconds, exit 0). The complete manifest-selected set is 6,310 files; only the changed companion needed recompilation because the other objects came from the already-passing full build. The focused 621-test suite was not repeated because only the project artifact changed after the earlier passing source/test validation. The main avoidable delay was losing the nested build session's exit-code field; a direct repeat confirmed the target state.
+
+### Current Final Outcome
+
+The requested analyzer result remains verified at exactly 288 functions, and the existing single project folder remains in use. All 6,310 manifest-selected MASM artifacts have a successful full-target compile/link baseline, the latest changed companion assembled and linked, and no active `.ERR` directives remain. The compile/link checkpoint is ready for its task-scoped commit. The executable has not yet been rerun after the `FUN_1401EEB50` fallback, so successful game startup/runtime remains unverified and the task is still in progress.
