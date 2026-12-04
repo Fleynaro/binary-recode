@@ -73,16 +73,124 @@ namespace telemetry = recode::observability::telemetry;
     return recovered;
 }
 
+/// Adds address references omitted by Listing for statically addressable decoded memory operands.
+[[nodiscard]] core::Result<void> append_decoded_operand_references(
+    source_materialization::ProjectSourceMaterializationQueryProvider& provider,
+    const core::DecodedInstruction& decoded, const core::Instruction& instruction,
+    std::uint64_t preferred_image_base, std::string_view provenance,
+    std::vector<core::Reference>& references) {
+    for (std::size_t operand_index{}; operand_index < decoded.operands.size(); ++operand_index) {
+        const auto& operand = decoded.operands[operand_index];
+        std::optional<std::uint64_t> target_offset;
+        if (operand.kind == core::OperandKind::address)
+            target_offset = operand.value;
+        else if (operand.kind == core::OperandKind::memory)
+            target_offset = masm::references::parse_static_memory_operand_value(operand.text);
+        if (!target_offset || operand_index > std::numeric_limits<std::uint32_t>::max())
+            continue;
+
+        core::Address target{instruction.key.address.space, *target_offset};
+        if (operand.kind == core::OperandKind::memory && preferred_image_base != 0U) {
+            const auto direct_region = provider.memory_region_at(target);
+            if (!direct_region)
+                return std::unexpected(direct_region.error());
+            const bool direct_mapped = *direct_region && (**direct_region).range.contains(target);
+            if (!direct_mapped && *target_offset <=
+                                       std::numeric_limits<std::uint64_t>::max() - preferred_image_base) {
+                const core::Address rva_target{target.space, preferred_image_base + *target_offset};
+                const auto rva_region = provider.memory_region_at(rva_target);
+                if (!rva_region)
+                    return std::unexpected(rva_region.error());
+                if (*rva_region && (**rva_region).range.contains(rva_target))
+                    target = rva_target;
+            }
+        }
+        if (instruction.flow.target == target)
+            continue;
+
+        core::Reference reference;
+        reference.source = instruction.key.address;
+        reference.target = target;
+        reference.operand_index = static_cast<std::uint32_t>(operand_index);
+        reference.kind = core::ReferenceKind::data;
+        reference.location_name = operand.text;
+        reference.provenance = provenance;
+        references.push_back(std::move(reference));
+    }
+    return {};
+}
+
 } // namespace
 
 core::Result<detail::AddressTakenCodeTargetListingCapture> detail::capture_address_taken_code_target_listing(
     source_materialization::ProjectSourceMaterializationQueryProvider& provider, const core::Address& address,
-    const core::MemoryRegion& region, std::stop_token stop) {
+    const core::MemoryRegion& region, std::stop_token stop, std::optional<core::Address> end_exclusive,
+    std::uint64_t preferred_image_base) {
     if (!region.initialized || !region.permissions.executable || address.space != region.range.start.space ||
         address.offset < region.range.start.offset || address.offset > region.range.end.offset)
         return std::unexpected(core::Error::make(
             core::DiagnosticCode::invalid_argument,
             "An address-taken MASM code target must lie in initialized executable memory."));
+
+    if (end_exclusive) {
+        if (end_exclusive->space != address.space || end_exclusive->offset <= address.offset ||
+            end_exclusive->offset - address.offset > masm::capture_limits.code_gap_bytes ||
+            end_exclusive->offset > region.range.end.offset ||
+            end_exclusive->offset - 1U > region.range.end.offset)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "A bounded MASM code gap must end within its executable memory region."));
+
+        const auto gap_bytes = static_cast<std::size_t>(end_exclusive->offset - address.offset);
+        const auto code = provider.read_project_memory(address, gap_bytes);
+        if (!code || code->size() != gap_bytes)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "Unable to read the executable bytes for a bounded MASM code gap."));
+
+        detail::AddressTakenCodeTargetListingCapture capture;
+        capture.missing_listing_start = true;
+        const core::ProcessorContext processor_context{{
+            {"addrsize", 2U}, {"opsize", 1U}, {"rexprefix", 0U}, {"longMode", 1U}}};
+        const auto bytes = std::span<const std::uint8_t>{code->values()};
+        auto decoded_offset = std::size_t{};
+        const auto maximum_records = std::min(masm::capture_limits.code_gap_instructions, gap_bytes);
+        capture.records.reserve(maximum_records);
+        while (decoded_offset < bytes.size() && capture.records.size() < maximum_records) {
+            if (stop.stop_requested())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::cancelled, "MASM code-gap recovery was cancelled."));
+            const core::Address instruction_address{address.space, address.offset + decoded_offset};
+            const auto probe = bytes.subspan(decoded_offset, std::min<std::size_t>(15U, bytes.size() - decoded_offset));
+            const auto decoded = provider.decode_instruction(
+                core::contracts::DecodeRequest{instruction_address, core::Bytes{probe}, processor_context});
+            if (!decoded || decoded->length == 0U || decoded->length > probe.size() ||
+                decoded->length != decoded->bytes.size() || decoded->assembly.empty()) {
+                capture.rejected_decode = true;
+                capture.records.clear();
+                return capture;
+            }
+
+            auto instruction = core::materialize_decoded_instruction(*decoded, instruction_address);
+            const auto decoded_references = append_decoded_operand_references(
+                provider, *decoded, instruction, preferred_image_base,
+                "masm bounded code-gap SLEIGH decode", capture.decoded_operand_references);
+            if (!decoded_references)
+                return std::unexpected(decoded_references.error());
+            core::contracts::ListingQueryRecord record;
+            record.instruction = std::move(instruction);
+            capture.records.push_back(std::move(record));
+            decoded_offset += decoded->length;
+        }
+        if (decoded_offset != bytes.size()) {
+            capture.rejected_decode = true;
+            capture.records.clear();
+            capture.decoded_operand_references.clear();
+            return capture;
+        }
+        capture.decoded = true;
+        return capture;
+    }
 
     const auto remaining = region.range.end.offset - address.offset;
     const auto capture_bytes = std::min<std::uint64_t>(
@@ -128,22 +236,11 @@ core::Result<detail::AddressTakenCodeTargetListingCapture> detail::capture_addre
             break;
 
         auto instruction = core::materialize_decoded_instruction(*decoded, instruction_address);
-        for (std::size_t operand_index{}; operand_index < decoded->operands.size(); ++operand_index) {
-            const auto& operand = decoded->operands[operand_index];
-            if (operand.kind != core::OperandKind::address || !operand.value ||
-                (instruction.flow.target &&
-                 instruction.flow.target == core::Address{address.space, *operand.value}) ||
-                operand_index > std::numeric_limits<std::uint32_t>::max())
-                continue;
-            core::Reference reference;
-            reference.source = instruction_address;
-            reference.target = core::Address{address.space, *operand.value};
-            reference.operand_index = static_cast<std::uint32_t>(operand_index);
-            reference.kind = core::ReferenceKind::data;
-            reference.location_name = operand.text;
-            reference.provenance = "masm address-taken code SLEIGH decode";
-            capture.decoded_operand_references.push_back(std::move(reference));
-        }
+        const auto decoded_references = append_decoded_operand_references(
+            provider, *decoded, instruction, preferred_image_base,
+            "masm address-taken code SLEIGH decode", capture.decoded_operand_references);
+        if (!decoded_references)
+            return std::unexpected(decoded_references.error());
         core::contracts::ListingQueryRecord record;
         record.instruction = std::move(instruction);
         decoded_records.push_back(std::move(record));
@@ -770,112 +867,261 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         auto missing = std::move(slot_resolution->value().missing_function_instructions);
         switch_table_slot_count += slots.size();
         if (!missing.empty()) {
-            std::vector<core::AddressRange> exact_targets;
-            for (const auto& target : missing)
-                exact_targets.emplace_back(target, target);
-            std::set<core::Address> labelled;
-            constexpr auto batch_limit = core::contracts::maximum_project_model_symbol_address_ranges;
-            for (std::size_t offset{}; offset < exact_targets.size(); offset += batch_limit) {
-                const auto count = std::min(batch_limit, exact_targets.size() - offset);
-                const auto labels = project_provider.symbols_of_kind_in_address_ranges(core::SymbolKind::label,
-                    std::span<const core::AddressRange>{exact_targets}.subspan(offset, count));
-                if (labels)
-                    for (const auto& symbol : *labels)
-                        if (symbol.address)
-                            labelled.emplace(*symbol.address);
-            }
-            if (candidate.allowed.empty() && !std::ranges::all_of(missing, [&](const auto& target) {
-                    return labelled.contains(target);
-                })) {
-                record_switch_candidate(candidate, "rejected_missing_case_labels", slots.size(), missing.size());
-                continue;
+            // Computed-jump xrefs can omit targets even when the image-relative dispatch is structurally proven.
+            // Capture each missing destination as a bounded terminal body and keep it with its existing owner (or
+            // the dispatching function when the image has no recorded owner). Refuse cross-function and byte overlap.
+            const auto target_owners = project_provider.function_candidates_containing_batch(missing);
+            if (!target_owners)
+                throw RpcError{-32001, "Unable to resolve MASM switch target owners: " +
+                                           target_owners.error().message};
+            std::map<core::Address, core::FunctionSnapshot> owners_by_target;
+            for (const auto& owner : *target_owners)
+                if (owner.address_index < missing.size())
+                    owners_by_target.insert_or_assign(missing[owner.address_index], owner.function);
+
+            const auto overlaps_existing_instruction = [&](const masm::Instruction& candidate_instruction) {
+                if (candidate_instruction.bytes.empty() ||
+                    candidate_instruction.address.offset > std::numeric_limits<std::uint64_t>::max() -
+                                                               candidate_instruction.bytes.size())
+                    return true;
+                const auto candidate_end = candidate_instruction.address.offset + candidate_instruction.bytes.size();
+                const auto check_locations = [&](const auto& locations) {
+                    for (const auto& [function_index, instruction_index] : locations) {
+                        if (function_index >= input.functions.size() ||
+                            instruction_index >= input.functions[function_index].instructions.size())
+                            continue;
+                        const auto& existing = input.functions[function_index].instructions[instruction_index];
+                        if (!existing.bytes.empty() && existing.address.offset <=
+                                std::numeric_limits<std::uint64_t>::max() - existing.bytes.size() &&
+                            existing.address.offset + existing.bytes.size() > candidate_instruction.address.offset)
+                            return true;
+                    }
+                    return false;
+                };
+                auto next = instruction_locations.lower_bound(candidate_instruction.address);
+                for (auto previous = next; previous != instruction_locations.begin();) {
+                    --previous;
+                    if (previous->first.space != candidate_instruction.address.space ||
+                        candidate_instruction.address.offset - previous->first.offset > 15U)
+                        break;
+                    if (check_locations(previous->second))
+                        return true;
+                }
+                for (auto current = next; current != instruction_locations.end() &&
+                     current->first.space == candidate_instruction.address.space &&
+                     current->first.offset < candidate_end; ++current)
+                    if (!current->second.empty())
+                        return true;
+                return false;
+            };
+
+            std::vector<core::Address> recovered_instruction_addresses;
+            std::vector<core::Reference> recovered_manual_references;
+            std::vector<std::pair<std::size_t, masm::Instruction>> staged_instructions;
+            std::map<core::Address, std::uint64_t> staged_instruction_ranges;
+            std::size_t staged_instruction_bytes{};
+            bool recovered_all_missing_targets{true};
+            for (const auto& target : missing) {
+                if (instruction_locations.contains(target))
+                    continue;
+                std::size_t target_function_index = candidate.function_index;
+                auto expected_owner_id = input.functions[target_function_index].entity_id;
+                bool selected_owner{};
+                if (const auto owner = owners_by_target.find(target); owner != owners_by_target.end()) {
+                    expected_owner_id = owner->second.key.entity.value();
+                    const auto selected_owner_function = std::ranges::find(input.functions, expected_owner_id,
+                                                                           &masm::Function::entity_id);
+                    if (selected_owner_function == input.functions.end()) {
+                        record_switch_candidate(candidate, "rejected_external_case_owner", slots.size(), missing.size());
+                        recovered_all_missing_targets = false;
+                        break;
+                    }
+                    target_function_index = static_cast<std::size_t>(selected_owner_function - input.functions.begin());
+                    selected_owner = true;
+                }
+
+                const auto region = project_provider.memory_region_at(target);
+                if (!region || !*region || !(**region).initialized || !(**region).permissions.executable ||
+                    !(**region).range.contains(target)) {
+                    record_switch_candidate(candidate, "rejected_non_executable_case_target", slots.size(), missing.size());
+                    recovered_all_missing_targets = false;
+                    break;
+                }
+                std::optional<core::Address> next_owner_instruction;
+                // When analysis has no owner for a switch destination, it is materialized into the dispatching
+                // function. Bound that missing gap by the next known instruction in whichever function owns the
+                // recovered body; requiring an indexed owner here would force valid multi-block gaps back to the
+                // terminal-body fallback precisely when the owner record is missing.
+                for (auto next = instruction_locations.upper_bound(target);
+                     next != instruction_locations.end() && next->first.space == target.space; ++next)
+                    if (std::ranges::any_of(next->second, [&](const auto& location) {
+                            return location.first == target_function_index;
+                        })) {
+                        next_owner_instruction = next->first;
+                        break;
+                    }
+                const bool bounded_function_gap = next_owner_instruction &&
+                    next_owner_instruction->offset - target.offset <= masm::capture_limits.code_gap_bytes;
+                const auto listing = detail::capture_address_taken_code_target_listing(
+                    project_provider, target, **region, {},
+                    bounded_function_gap ? next_owner_instruction : std::optional<core::Address>{},
+                    input.preferred_image_base);
+                if (!listing)
+                    throw RpcError{-32001, "Unable to inspect a MASM switch case target: " +
+                                               listing.error().message};
+                const auto code_identity = "masm.switch_case." + target.space.name() + ":" +
+                                           std::format("{:x}", target.offset);
+                auto captured = bounded_function_gap
+                    ? materialization_service.capture_function_instruction_gap(
+                          listing->records, target, *next_owner_instruction, code_identity,
+                          masm::local_function_link_name(target, "switch-case"))
+                    : materialization_service.capture_address_taken_code_target(
+                          listing->records, target, code_identity,
+                          masm::local_function_link_name(target, "switch-case"));
+                if (!captured || captured->function.instructions.size() >
+                                     masm::capture_limits.instructions - instruction_count - staged_instructions.size()) {
+                    record_switch_candidate(candidate, "rejected_unbounded_case_body", slots.size(), missing.size());
+                    recovered_all_missing_targets = false;
+                    break;
+                }
+                const auto new_instruction_bytes = std::ranges::fold_left(
+                    captured->function.instructions, std::size_t{}, [](std::size_t total, const masm::Instruction& item) {
+                        return total + item.bytes.size();
+                    });
+                if (new_instruction_bytes > masm::capture_limits.instruction_bytes - instruction_bytes -
+                                                staged_instruction_bytes) {
+                    record_switch_candidate(candidate, "rejected_case_body_budget", slots.size(), missing.size());
+                    recovered_all_missing_targets = false;
+                    break;
+                }
+
+                std::vector<core::Address> body_addresses;
+                body_addresses.reserve(captured->function.instructions.size());
+                bool overlaps{};
+                for (const auto& decoded : captured->function.instructions) {
+                    const bool invalid_byte_range = decoded.bytes.empty() ||
+                        decoded.address.offset > std::numeric_limits<std::uint64_t>::max() - decoded.bytes.size();
+                    const auto decoded_end = invalid_byte_range
+                        ? decoded.address.offset : decoded.address.offset + decoded.bytes.size();
+                    const auto next_staged = staged_instruction_ranges.lower_bound(decoded.address);
+                    const bool overlaps_staged_next = next_staged != staged_instruction_ranges.end() &&
+                        next_staged->first.space == decoded.address.space &&
+                        next_staged->first.offset < decoded_end;
+                    const bool overlaps_staged_previous = next_staged != staged_instruction_ranges.begin() &&
+                        std::prev(next_staged)->first.space == decoded.address.space &&
+                        std::prev(next_staged)->second > decoded.address.offset;
+                    if (!(*region)->range.contains(decoded.address) || overlaps_existing_instruction(decoded) ||
+                        overlaps_staged_next || overlaps_staged_previous) {
+                        overlaps = true;
+                        break;
+                    }
+                    body_addresses.push_back(decoded.address);
+                    staged_instruction_ranges.emplace(decoded.address, decoded_end);
+                }
+                if (overlaps) {
+                    record_switch_candidate(candidate, "rejected_overlapping_case_body", slots.size(), missing.size());
+                    recovered_all_missing_targets = false;
+                    break;
+                }
+                const auto body_owners = project_provider.function_candidates_containing_batch(body_addresses);
+                if (!body_owners)
+                    throw RpcError{-32001, "Unable to validate MASM switch case body ownership: " +
+                                               body_owners.error().message};
+                const bool crosses_function_owner = std::ranges::any_of(*body_owners, [&](const auto& owner) {
+                    return owner.address_index >= body_addresses.size() ||
+                           owner.function.key.entity.value() != expected_owner_id;
+                });
+                if (crosses_function_owner) {
+                    record_switch_candidate(candidate, "rejected_cross_function_case_body", slots.size(), missing.size());
+                    recovered_all_missing_targets = false;
+                    break;
+                }
+
+                for (auto& decoded : captured->function.instructions) {
+                    recovered_instruction_addresses.push_back(decoded.address);
+                    staged_instructions.emplace_back(target_function_index, std::move(decoded));
+                }
+                staged_instruction_bytes += new_instruction_bytes;
+                recovered_manual_references.insert(recovered_manual_references.end(),
+                    listing->decoded_operand_references.begin(), listing->decoded_operand_references.end());
+                recovered_manual_references.insert(recovered_manual_references.end(),
+                    captured->control_references.begin(), captured->control_references.end());
+                if (switch_table_diagnostic_event_count < masm::capture_limits.diagnostic_events) {
+                    const auto address_text = [](const core::Address& address) {
+                        return address.space.name() + ":0x" + std::format("{:x}", address.offset);
+                    };
+                    const std::array fields{
+                        telemetry::Field{"recode.source.masm.table", address_text(candidate.table)},
+                        telemetry::Field{"recode.source.masm.case_target", address_text(target)},
+                        telemetry::Field{"recode.source.masm.case_owner", expected_owner_id},
+                        telemetry::Field{"recode.source.masm.case_instruction_count",
+                                         static_cast<std::int64_t>(body_addresses.size())},
+                        telemetry::Field{"recode.source.masm.case_listing_rows",
+                                         static_cast<std::int64_t>(listing->records.size())},
+                        telemetry::Field{"recode.source.masm.case_decoded_from_image", listing->decoded},
+                        telemetry::Field{"recode.source.masm.case_bounded_function_gap", bounded_function_gap}};
+                    switch_table_span->event("switch_case_body_captured", fields);
+                    ++switch_table_diagnostic_event_count;
+                }
             }
 
-            // Imported function bodies can omit symbolized fallthrough case tails. Recover only one bounded
-            // contiguous Listing tail ending in RET; never take code from a different function or invent bytes.
-            const auto first = missing.front();
-            const auto last = missing.back();
-            if (last.offset - first.offset <= 240U && last.offset <= std::numeric_limits<std::uint64_t>::max() - 15U) {
-                core::contracts::ListingQueryRange range;
-                range.address_space = first.space;
-                range.start_offset = first.offset;
-                range.end_offset_inclusive = last.offset + 15U;
-                range.limit = 256U;
-                range.direction = core::contracts::ListingQueryDirection::forward;
-                range.include_instructions_overlapping_start = false;
-                const auto page = project_provider.listing_range_page(
-                    range, {}, core::contracts::QueryAccessPattern::bounded_transient);
-                std::vector<masm::Instruction> tail;
-                std::vector<core::Address> tail_addresses;
-                bool returned{};
-                if (page) {
-                    const auto captured_tail = materialization_service.capture_switch_table_case_tail(
-                        page->records, first);
-                    if (!captured_tail)
-                        throw RpcError{-32001, "Unable to validate the MASM switch case tail: " +
-                                                   captured_tail.error().message};
-                    tail = std::move(captured_tail->instructions);
-                    tail_addresses = std::move(captured_tail->addresses);
-                    returned = captured_tail->ends_in_return;
-                }
-                if (!returned && tail.empty() && page) {
-                    // Some archives preserve named case entries but no decoded instructions there. Decode at
-                    // most one bounded straight-line image slice, and require no conflict with saved Listing.
-                    const auto owner_region = project_provider.memory_region_at(first);
-                    if (owner_region && *owner_region && (*owner_region)->initialized &&
-                        (*owner_region)->permissions.executable && (*owner_region)->range.contains(last)) {
-                        const auto end = std::min(range.end_offset_inclusive, (*owner_region)->range.end.offset);
-                        const auto code = project_provider.read_project_memory(first, end - first.offset + 1U);
-                        if (code) {
-                            const core::ProcessorContext processor_context{{
-                                {"addrsize", 2U}, {"opsize", 1U}, {"rexprefix", 0U}, {"longMode", 1U}}};
-                            const auto data = std::span<const std::uint8_t>{code->values()};
-                            for (std::size_t offset{}; offset < data.size();) {
-                                const core::Address address{first.space, first.offset + offset};
-                                const auto probe = data.subspan(offset, std::min<std::size_t>(15U, data.size() - offset));
-                                const auto decoded = project_provider.decode_instruction(
-                                    core::contracts::DecodeRequest{address, core::Bytes{probe},
-                                                                   processor_context});
-                                if (!decoded || decoded->length == 0U || decoded->length > probe.size() ||
-                                    (decoded->flow.kind != core::FlowKind::none &&
-                                     decoded->flow.kind != core::FlowKind::return_op) || decoded->assembly.empty() ||
-                                    std::ranges::any_of(decoded->operands, [](const auto& operand) {
-                                        return operand.kind == core::OperandKind::address;
-                                    }))
-                                    break;
-                                // Native probe may be wider than the decoded instruction. Retain only its exact bytes.
-                                auto assembly = decoded->assembly;
-                                if (!decoded->mnemonic.empty() && !assembly.starts_with(decoded->mnemonic))
-                                    assembly = decoded->mnemonic + ' ' + assembly;
-                                tail_addresses.push_back(address);
-                                tail.push_back({address, {probe.begin(), probe.begin() + decoded->length},
-                                                std::move(assembly), {}, {}});
-                                offset += decoded->length;
-                                if (decoded->flow.kind == core::FlowKind::return_op || decoded->mnemonic == "RET") {
-                                    returned = page->records.empty() ||
-                                        page->records.front().instruction.key.address.offset >= first.offset + offset;
-                                    break;
-                                }
-                            }
-                        }
+            if (!recovered_all_missing_targets)
+                continue;
+            if (!std::ranges::all_of(slots, [&](const core::Address& slot) {
+                    return instruction_locations.contains(slot) || staged_instruction_ranges.contains(slot);
+                })) {
+                record_switch_candidate(candidate, "rejected_unresolved_case_target", slots.size(), missing.size());
+                continue;
+            }
+            for (auto& [function_index, decoded] : staged_instructions) {
+                auto& body = input.functions[function_index].instructions;
+                instruction_locations[decoded.address].emplace_back(function_index, body.size());
+                body.push_back(std::move(decoded));
+                ++instruction_count;
+                ++supplemental_switch_instruction_count;
+            }
+            instruction_bytes += staged_instruction_bytes;
+
+            std::ranges::sort(recovered_instruction_addresses);
+            recovered_instruction_addresses.erase(
+                std::unique(recovered_instruction_addresses.begin(), recovered_instruction_addresses.end()),
+                recovered_instruction_addresses.end());
+            if (!recovered_instruction_addresses.empty()) {
+                const auto recovered_references = recode::runtime::source_materialization::capture_masm_references(
+                    query, recovered_instruction_addresses, source_file.relative_path);
+                if (!recovered_references)
+                    throw RpcError{-32001, "Unable to capture references in recovered MASM switch case blocks: " +
+                                               recovered_references.error().message};
+                for (auto& [source, references] : recovered_references->references_by_address) {
+                    auto& destination = references_by_address[source];
+                    for (auto& reference : references) {
+                        if (reference.target)
+                            reference_target_addresses.push_back(*reference.target);
+                        if (std::ranges::none_of(destination, [&](const auto& existing) {
+                                return existing.target == reference.target && existing.kind == reference.kind &&
+                                       existing.operand_index == reference.operand_index;
+                            }))
+                            destination.push_back(std::move(reference));
                     }
                 }
-                if (returned && std::ranges::includes(tail_addresses, missing) &&
-                    tail.size() <= masm::capture_limits.instructions - instruction_count) {
-                    const auto owners = project_provider.function_candidates_containing_batch(tail_addresses);
-                    const auto code_refs = project_provider.has_masm_references_in_range(
-                        {first, tail_addresses.back()});
-                    // A recovered tail has no existing byte ownership or address references to resolve.
-                    if (owners && owners->empty() && code_refs && !*code_refs) {
-                        auto& body = input.functions[candidate.function_index].instructions;
-                        for (auto& decoded : tail) {
-                            instruction_locations[decoded.address].emplace_back(candidate.function_index, body.size());
-                            body.push_back(std::move(decoded));
-                            ++instruction_count;
-                            ++supplemental_switch_instruction_count;
-                        }
-                    }
+                reference_target_ids.insert(reference_target_ids.end(),
+                    recovered_references->target_entity_ids.begin(), recovered_references->target_entity_ids.end());
+                for (auto& reference : recovered_manual_references) {
+                    if (reference.target)
+                        reference_target_addresses.push_back(*reference.target);
+                    auto& destination = references_by_address[reference.source];
+                    if (std::ranges::none_of(destination, [&](const auto& existing) {
+                            return existing.target == reference.target && existing.kind == reference.kind &&
+                                   existing.operand_index == reference.operand_index;
+                        }))
+                        destination.push_back(std::move(reference));
                 }
+                std::ranges::sort(reference_target_addresses);
+                reference_target_addresses.erase(
+                    std::unique(reference_target_addresses.begin(), reference_target_addresses.end()),
+                    reference_target_addresses.end());
+                auto recovered_regions = capture_regions(reference_target_addresses);
+                target_memory_regions.merge(recovered_regions);
             }
         }
         const auto [table, inserted] = switch_slots.try_emplace(candidate.table, std::move(slots));
@@ -990,7 +1236,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             !region->second.permissions.executable || address.offset > region->second.range.end.offset)
             continue;
         auto listing = detail::capture_address_taken_code_target_listing(
-            project_provider, address, region->second);
+            project_provider, address, region->second, {}, {}, input.preferred_image_base);
         if (!listing)
             throw RpcError{-32001, "Unable to inspect an address-taken MASM code target: " + listing.error().message};
         if (listing->missing_listing_start)

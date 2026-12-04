@@ -880,7 +880,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
             !target_region->second.permissions.executable || address.offset > target_region->second.range.end.offset)
             continue;
         auto listing = detail::capture_address_taken_code_target_listing(
-            project_provider, address, target_region->second, stop);
+            project_provider, address, target_region->second, stop, {}, context_.query_state.preferred_image_base);
         if (!listing)
             return fail(listing.error(), "capture_address_taken_code_target_listing");
         if (listing->missing_listing_start)

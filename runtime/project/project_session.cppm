@@ -2756,7 +2756,7 @@ make_regenerate_masm_companion_task_request(const RegenerateMasmCompanionTask& t
     const nlohmann::json parameters{{"fileId", task.identity.id}};
     // Bump when companion capture or resolution semantics change so completed artifacts are regenerated.
     const auto input_fingerprint = recode::core::sha256_digest_hex(
-        "masm-companion-regeneration-v3;" + resource_key + ";" + std::to_string(project_revision) + ";" +
+        "masm-companion-regeneration-v5;" + resource_key + ";" + std::to_string(project_revision) + ";" +
         std::to_string(source_overlay_revision) + ";" + std::to_string(forced_generation_id));
     return {.queue_name = "masm_companion_generation",
             .task_kind = "regenerate_masm_companion",

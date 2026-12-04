@@ -61,9 +61,11 @@ struct AddressTakenCodeTargetListingCapture final {
 };
 
 /// Captures a target body from indexed Listing rows, decoding a bounded byte gap when Listing has no start row.
+/// An explicit end boundary instead decodes the complete bounded instruction gap, including multiple basic blocks.
 [[nodiscard]] core::Result<AddressTakenCodeTargetListingCapture> capture_address_taken_code_target_listing(
     recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider& provider,
-    const core::Address& address, const core::MemoryRegion& region, std::stop_token stop = {});
+    const core::Address& address, const core::MemoryRegion& region, std::stop_token stop = {},
+    std::optional<core::Address> end_exclusive = {}, std::uint64_t preferred_image_base = 0U);
 } // namespace detail
 
 namespace api = recode::runtime::api;

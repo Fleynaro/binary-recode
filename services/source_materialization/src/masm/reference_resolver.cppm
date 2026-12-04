@@ -35,18 +35,16 @@ struct NearestAddress final {
                           target.offset - nearest->offset};
 }
 
-/// Resolves a direct numeric address in a bracketed x64 memory operand using a bounded mapped region.
-/// Only one literal is accepted, so indexed or arithmetic expressions cannot be mistaken for a proven address.
-[[nodiscard]] inline std::optional<core::Address> resolve_static_memory_operand_target(
-    std::string_view assembly, core::AddressSpaceId address_space, const core::MemoryRegion& region,
-    std::uint64_t preferred_image_base) {
-    const auto open = assembly.find('[');
+/// Parses the single numeric address inside a bracketed static memory operand.
+/// Indexed and arithmetic expressions are rejected so they cannot be mistaken for fixed addresses.
+[[nodiscard]] inline std::optional<std::uint64_t> parse_static_memory_operand_value(std::string_view operand) {
+    const auto open = operand.find('[');
     if (open == std::string_view::npos)
         return std::nullopt;
-    const auto close = assembly.find(']', open + 1U);
-    if (close == std::string_view::npos || assembly.find('[', open + 1U) < close)
+    const auto close = operand.find(']', open + 1U);
+    if (close == std::string_view::npos || operand.find('[', open + 1U) < close)
         return std::nullopt;
-    auto literal = assembly.substr(open + 1U, close - open - 1U);
+    auto literal = operand.substr(open + 1U, close - open - 1U);
     while (!literal.empty() && std::isspace(static_cast<unsigned char>(literal.front())) != 0)
         literal.remove_prefix(1U);
     while (!literal.empty() && std::isspace(static_cast<unsigned char>(literal.back())) != 0)
@@ -65,10 +63,21 @@ struct NearestAddress final {
     const auto [end, error] = std::from_chars(literal.data(), literal.data() + literal.size(), value, radix);
     if (error != std::errc{} || end != literal.data() + literal.size())
         return std::nullopt;
-    if (region.range.contains(core::Address{address_space, value}))
-        return core::Address{address_space, value};
-    if (preferred_image_base != 0U && value <= std::numeric_limits<std::uint64_t>::max() - preferred_image_base) {
-        const auto va = preferred_image_base + value;
+    return value;
+}
+
+/// Resolves a direct numeric address in a bracketed x64 memory operand using a bounded mapped region.
+/// Only one literal is accepted, so indexed or arithmetic expressions cannot be mistaken for a proven address.
+[[nodiscard]] inline std::optional<core::Address> resolve_static_memory_operand_target(
+    std::string_view assembly, core::AddressSpaceId address_space, const core::MemoryRegion& region,
+    std::uint64_t preferred_image_base) {
+    const auto value = parse_static_memory_operand_value(assembly);
+    if (!value)
+        return std::nullopt;
+    if (region.range.contains(core::Address{address_space, *value}))
+        return core::Address{address_space, *value};
+    if (preferred_image_base != 0U && *value <= std::numeric_limits<std::uint64_t>::max() - preferred_image_base) {
+        const auto va = preferred_image_base + *value;
         if (region.range.contains(core::Address{address_space, va}))
             return core::Address{address_space, va};
     }

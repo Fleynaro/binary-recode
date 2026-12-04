@@ -415,6 +415,8 @@ struct CaptureLimits final {
     std::size_t references{8'192U};
     std::size_t address_taken_code_target_instructions{64U};
     std::size_t address_taken_code_target_bytes{64U * 15U};
+    std::size_t code_gap_instructions{512U};
+    std::size_t code_gap_bytes{4U * 1024U};
     std::size_t types{16'384U};
     std::size_t read_only_data_bytes{16U * 1024U * 1024U};
     std::size_t read_only_data_range_bytes{64U * 1024U};
@@ -437,6 +439,8 @@ struct Output final {
 class MaterializationService final {
 public:
     /// Selects switch dispatch candidates from captured instructions and runtime-provided address indexes.
+    /// A structurally proven image-relative load/add/jump is a candidate even when computed-jump xrefs are missing;
+    /// the caller validates captured table bytes and destination ownership before materializing it.
     /// The scan is proportional to the bounded file input and does not read project state.
     [[nodiscard]] std::vector<SwitchTableDispatchCandidate>
     detect_switch_table_dispatches(const Input& input, const InstructionLocationIndex& instruction_locations,
@@ -498,13 +502,10 @@ public:
                         if (edge.target && (edge.kind == core::ReferenceKind::computed_jump ||
                                             edge.kind == core::ReferenceKind::conditional_computed_jump))
                             candidate.allowed.emplace(*edge.target);
-                const auto load_references = references_by_address.find(load.address);
-                const bool projected_table = load_references != references_by_address.end() &&
-                    std::ranges::any_of(load_references->second, [&](const auto& edge) {
-                        return edge.target == candidate.table && !is_function_reference(edge.kind);
-                    });
-                if (!candidate.allowed.empty() || projected_table)
-                    candidates.push_back(std::move(candidate));
+                // Computed-jump xrefs are often absent or incomplete for register-indirect dispatch. The exact
+                // instruction chain and image-base-relative table load identify the candidate; bounded table bytes
+                // and destination checks later validate it.
+                candidates.push_back(std::move(candidate));
             }
         }
         return candidates;
@@ -534,18 +535,17 @@ public:
             if (rva == 0U || rva > std::numeric_limits<std::uint64_t>::max() - input.preferred_image_base)
                 break;
             const core::Address target{candidate.table.space, input.preferred_image_base + rva};
-            if (!candidate.allowed.empty() && !candidate.allowed.contains(target))
-                break;
-            // Without computed edges, accept only plausible nearby code addresses; runtime still requires exact
-            // labels and ownership checks before it recovers omitted Listing instructions.
-            if (candidate.allowed.empty() &&
+            // Computed-jump references are advisory because imported databases can omit some case edges. Keep
+            // additional slots only when they remain plausible nearby code targets; the runtime capture then
+            // verifies executable bytes, ownership, and a terminal control-flow boundary before emitting them.
+            if (!candidate.allowed.contains(target) &&
                 (target.offset < function.key.entry.offset ||
                  (target.offset > candidate.load.offset && target.offset - candidate.load.offset > 4096U)))
                 break;
             seen.emplace(target);
             resolution.slots.push_back(target);
         }
-        if (resolution.slots.empty() || (!candidate.allowed.empty() && seen != candidate.allowed))
+        if (resolution.slots.empty() || !std::ranges::includes(seen, candidate.allowed))
             return std::optional<SwitchTableSlotResolution>{};
 
         for (const auto& target : seen) {
@@ -681,6 +681,81 @@ public:
             cursor += decoded.length;
         }
         if (!terminated || capture.function.instructions.empty())
+            return std::nullopt;
+        return capture;
+    }
+
+    /// Captures a complete missing instruction gap when its next instruction boundary is already known.
+    /// Unlike unowned code targets, a gap may contain multiple basic blocks and does not need its own terminal
+    /// transfer: all bytes up to the existing boundary are independently decoded and bounded by the caller.
+    [[nodiscard]] std::optional<AddressTakenCodeTargetCapture> capture_function_instruction_gap(
+        std::span<const core::contracts::ListingQueryRecord> records, core::Address first,
+        core::Address end_exclusive, std::string entity_id, std::string link_name) const {
+        constexpr std::size_t maximum_instruction_bytes{15U};
+        if (records.empty() || records.size() > capture_limits.code_gap_instructions || first.space != end_exclusive.space ||
+            first.offset >= end_exclusive.offset || end_exclusive.offset - first.offset > capture_limits.code_gap_bytes ||
+            entity_id.empty() || !valid_msvc_link_name(link_name))
+            return std::nullopt;
+
+        AddressTakenCodeTargetCapture capture;
+        capture.function.entity_id = std::move(entity_id);
+        capture.function.display_name = "missing code instructions at " + address_text(first);
+        capture.function.msvc_link_name = std::move(link_name);
+        capture.function.public_definition = false;
+        capture.function.instructions.reserve(records.size());
+        capture.control_references.reserve(records.size());
+
+        auto cursor = first.offset;
+        std::size_t total_bytes{};
+        for (const auto& row : records) {
+            const auto& decoded = row.instruction;
+            if (decoded.key.address.space != first.space || decoded.key.address.offset != cursor ||
+                decoded.length == 0U || decoded.length > maximum_instruction_bytes ||
+                decoded.length != decoded.bytes.size() || decoded.assembly.empty() ||
+                decoded.length > capture_limits.code_gap_bytes - total_bytes ||
+                decoded.length > end_exclusive.offset - cursor)
+                return std::nullopt;
+
+            auto assembly = decoded.assembly;
+            if (!decoded.mnemonic.empty()) {
+                const auto first_token = std::string_view{assembly}.substr(0U, assembly.find_first_of(" \t"));
+                if (!std::ranges::equal(first_token, decoded.mnemonic,
+                                         [](unsigned char left, unsigned char right) {
+                                             return std::toupper(left) == std::toupper(right);
+                                         }))
+                    assembly = decoded.mnemonic + ' ' + assembly;
+            }
+            capture.function.instructions.push_back(
+                {decoded.key.address, decoded.bytes.values(), std::move(assembly), decoded.flow.target, {}});
+
+            if (decoded.flow.target) {
+                core::Reference reference;
+                reference.source = decoded.key.address;
+                reference.target = decoded.flow.target;
+                if (decoded.flow.kind == core::FlowKind::branch)
+                    reference.kind = core::ReferenceKind::unconditional_jump;
+                else if (decoded.flow.kind == core::FlowKind::conditional_branch)
+                    reference.kind = core::ReferenceKind::conditional_jump;
+                else if (decoded.flow.kind == core::FlowKind::conditional_call)
+                    reference.kind = core::ReferenceKind::conditional_call;
+                else if (decoded.flow.kind == core::FlowKind::call)
+                    reference.kind = core::ReferenceKind::unconditional_call;
+                else if (decoded.flow.kind != core::FlowKind::none &&
+                         decoded.flow.kind != core::FlowKind::indirect_branch &&
+                         decoded.flow.kind != core::FlowKind::indirect_call &&
+                         decoded.flow.kind != core::FlowKind::return_op)
+                    return std::nullopt;
+                if (reference.kind == core::ReferenceKind::conditional_jump ||
+                    reference.kind == core::ReferenceKind::unconditional_jump ||
+                    reference.kind == core::ReferenceKind::conditional_call ||
+                    reference.kind == core::ReferenceKind::unconditional_call)
+                    capture.control_references.push_back(std::move(reference));
+            }
+
+            cursor += decoded.length;
+            total_bytes += decoded.length;
+        }
+        if (cursor != end_exclusive.offset)
             return std::nullopt;
         return capture;
     }
