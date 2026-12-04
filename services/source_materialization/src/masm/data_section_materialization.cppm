@@ -513,6 +513,128 @@ plan_input_chunks(const Input& input, std::span<const SectionChunkBoundary> addi
 /// Fills one caller-owned fixed-size byte window from an absolute section-relative offset.
 using ByteReader = std::function<core::Result<void>(std::uint64_t, std::span<std::uint8_t>)>;
 
+/// One PE resource data-directory field that stores an image-relative target RVA.
+struct ResourceDataRvaField final {
+    std::uint32_t field_offset{};
+    std::uint32_t target_rva{};
+};
+
+/// Walks the bounded PE resource tree and captures every leaf's OffsetToData field without loading resource payloads.
+/// The reader is relative to the beginning of IMAGE_DIRECTORY_ENTRY_RESOURCE and should use a bounded page cache.
+[[nodiscard]] inline core::Result<std::vector<ResourceDataRvaField>> capture_resource_data_rva_fields(
+    std::uint32_t directory_size, std::uint32_t image_size, const ByteReader& read_bytes, std::stop_token stop) {
+    constexpr std::size_t maximum_directory_entries{maximum_reference_candidates};
+    constexpr std::size_t maximum_directory_nodes{16'384U};
+    constexpr std::size_t read_chunk_bytes{64U * 1024U};
+    constexpr std::uint32_t directory_header_bytes{16U};
+    constexpr std::uint32_t directory_entry_bytes{8U};
+    constexpr std::uint32_t data_entry_bytes{16U};
+    constexpr std::uint32_t directory_offset_mask{0x7fffffffU};
+    constexpr std::uint32_t directory_child_flag{0x80000000U};
+
+    if (directory_size == 0U || directory_size > maximum_section_bytes || image_size == 0U || !read_bytes)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "PE resource directory has an invalid size or reader"));
+    const auto read_checked = [&](std::uint32_t offset, std::span<std::uint8_t> destination) -> core::Result<void> {
+        if (offset > directory_size || destination.size() > directory_size - offset)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "PE resource directory contains an out-of-range entry"));
+        return read_bytes(offset, destination);
+    };
+
+    std::vector<std::uint32_t> pending_directories{0U};
+    std::unordered_set<std::uint32_t> visited_directories;
+    std::vector<ResourceDataRvaField> fields;
+    std::vector<std::uint8_t> table_chunk;
+    table_chunk.reserve(read_chunk_bytes);
+    std::array<std::uint8_t, directory_header_bytes> header{};
+    std::array<std::uint8_t, data_entry_bytes> data_entry{};
+    std::size_t total_entries{};
+    std::size_t cursor{};
+    while (cursor < pending_directories.size()) {
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "PE resource directory traversal was cancelled"));
+        const auto directory_offset = pending_directories[cursor++];
+        if (!visited_directories.emplace(directory_offset).second)
+            continue;
+        if (visited_directories.size() > maximum_directory_nodes)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "PE resource directory exceeds its node limit"));
+        const auto header_read = read_checked(directory_offset, header);
+        if (!header_read)
+            return std::unexpected(header_read.error());
+        const auto named_entries = static_cast<std::uint32_t>(header[12U]) |
+                                  (static_cast<std::uint32_t>(header[13U]) << 8U);
+        const auto id_entries = static_cast<std::uint32_t>(header[14U]) |
+                                (static_cast<std::uint32_t>(header[15U]) << 8U);
+        const auto entry_count = named_entries + id_entries;
+        if (entry_count > maximum_directory_entries - std::min(total_entries, maximum_directory_entries))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "PE resource directory exceeds its entry limit"));
+        total_entries += entry_count;
+        const auto table_offset = static_cast<std::uint64_t>(directory_offset) + directory_header_bytes;
+        const auto table_size = static_cast<std::uint64_t>(entry_count) * directory_entry_bytes;
+        if (table_offset > directory_size || table_size > directory_size - table_offset)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "PE resource directory entry table is truncated"));
+
+        std::uint32_t entries_read{};
+        while (entries_read < entry_count) {
+            if (stop.stop_requested())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "PE resource directory traversal was cancelled"));
+            const auto chunk_entries = std::min<std::uint32_t>(
+                static_cast<std::uint32_t>(read_chunk_bytes / directory_entry_bytes), entry_count - entries_read);
+            const auto chunk_size = static_cast<std::size_t>(chunk_entries) * directory_entry_bytes;
+            table_chunk.resize(chunk_size);
+            const auto chunk_offset = static_cast<std::uint32_t>(table_offset +
+                static_cast<std::uint64_t>(entries_read) * directory_entry_bytes);
+            const auto table_read = read_checked(chunk_offset, table_chunk);
+            if (!table_read)
+                return std::unexpected(table_read.error());
+            for (std::size_t byte_offset{}; byte_offset < table_chunk.size(); byte_offset += directory_entry_bytes) {
+                const auto child = static_cast<std::uint32_t>(table_chunk[byte_offset + 4U]) |
+                                   (static_cast<std::uint32_t>(table_chunk[byte_offset + 5U]) << 8U) |
+                                   (static_cast<std::uint32_t>(table_chunk[byte_offset + 6U]) << 16U) |
+                                   (static_cast<std::uint32_t>(table_chunk[byte_offset + 7U]) << 24U);
+                const auto child_offset = child & directory_offset_mask;
+                if ((child & directory_child_flag) != 0U) {
+                    if (pending_directories.size() >= maximum_directory_nodes)
+                        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                                 "PE resource directory exceeds its pending-node limit"));
+                    pending_directories.push_back(child_offset);
+                    continue;
+                }
+                const auto leaf_read = read_checked(child_offset, data_entry);
+                if (!leaf_read)
+                    return std::unexpected(leaf_read.error());
+                const auto target_rva = static_cast<std::uint32_t>(data_entry[0U]) |
+                                        (static_cast<std::uint32_t>(data_entry[1U]) << 8U) |
+                                        (static_cast<std::uint32_t>(data_entry[2U]) << 16U) |
+                                        (static_cast<std::uint32_t>(data_entry[3U]) << 24U);
+                const auto payload_size = static_cast<std::uint32_t>(data_entry[4U]) |
+                                          (static_cast<std::uint32_t>(data_entry[5U]) << 8U) |
+                                          (static_cast<std::uint32_t>(data_entry[6U]) << 16U) |
+                                          (static_cast<std::uint32_t>(data_entry[7U]) << 24U);
+                if (target_rva >= image_size || payload_size > image_size - target_rva)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                             "PE resource payload RVA exceeds the mapped image"));
+                fields.push_back({child_offset, target_rva});
+                if (fields.size() > maximum_directory_entries)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                             "PE resource directory exceeds its leaf limit"));
+            }
+            entries_read += chunk_entries;
+        }
+    }
+    std::ranges::sort(fields, {}, &ResourceDataRvaField::field_offset);
+    fields.erase(std::unique(fields.begin(), fields.end(), [](const auto& left, const auto& right) {
+        return left.field_offset == right.field_offset;
+    }), fields.end());
+    return fields;
+}
+
 /// Appends one bounded text fragment to a staged file or another caller-owned sink.
 using TextSink = std::function<bool(std::string_view)>;
 

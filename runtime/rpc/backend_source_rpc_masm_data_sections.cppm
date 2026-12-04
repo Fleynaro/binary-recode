@@ -29,6 +29,8 @@ struct PeRelocationSourceField final {
 struct PeRelocationCapture final {
     std::uint64_t image_base{};
     std::uint32_t image_size{};
+    std::uint32_t resource_directory_rva{};
+    std::uint32_t resource_directory_size{};
     std::uint32_t directory_rva{};
     std::uint32_t directory_size{};
     std::size_t entry_count{};
@@ -146,13 +148,18 @@ struct PeRelocationCapture final {
                     "validate_optional_header_magic");
     const std::size_t directory_count_offset = pe32_plus ? 108U : 92U;
     const std::size_t directory_table_offset = pe32_plus ? 112U : 96U;
+    constexpr std::size_t resource_directory_index{2U};
     constexpr std::size_t base_relocation_directory_index{5U};
-    const auto required_optional_bytes = directory_table_offset + (base_relocation_directory_index + 1U) * 8U;
-    if (optional_bytes.size() < required_optional_bytes || optional_bytes.size() < directory_count_offset + 4U)
+    if (optional_bytes.size() < directory_table_offset || optional_bytes.size() < directory_count_offset + 4U)
         return fail(core::Error::make(core::DiagnosticCode::projection_failure,
-                                      "PE optional header does not contain the base-relocation directory entry"),
+                                      "PE optional header does not contain the data-directory table"),
                     "validate_data_directory_extent");
     const auto directory_count = read_u32(optional_bytes, directory_count_offset);
+    const auto available_directory_count = (optional_bytes.size() - directory_table_offset) / 8U;
+    if (directory_count > available_directory_count)
+        return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                                      "PE optional header declares directories beyond its mapped extent"),
+                    "validate_data_directory_extent");
     capture.image_size = read_u32(optional_bytes, 56U);
     capture.image_base = pe32_plus ? read_u64(optional_bytes, 24U) : read_u32(optional_bytes, 28U);
     if (capture.image_base != preferred_image_base || capture.image_size == 0U ||
@@ -160,6 +167,19 @@ struct PeRelocationCapture final {
         return fail(core::Error::make(core::DiagnosticCode::conflict,
                                       "PE header mapping does not match the project's preferred image mapping"),
                     "validate_image_mapping");
+    if (directory_count > resource_directory_index) {
+        const auto resource_entry_offset = directory_table_offset + resource_directory_index * 8U;
+        capture.resource_directory_rva = read_u32(optional_bytes, resource_entry_offset);
+        capture.resource_directory_size = read_u32(optional_bytes, resource_entry_offset + 4U);
+        if ((capture.resource_directory_rva == 0U) != (capture.resource_directory_size == 0U) ||
+            capture.resource_directory_rva >= capture.image_size ||
+            capture.resource_directory_size > capture.image_size - capture.resource_directory_rva ||
+            capture.resource_directory_size > data_sections::maximum_section_bytes ||
+            capture.image_base > std::numeric_limits<std::uint64_t>::max() - capture.resource_directory_rva)
+            return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                                          "PE resource directory has an invalid mapped-image extent"),
+                        "validate_resource_directory");
+    }
     if (directory_count <= base_relocation_directory_index) {
         span.result("no_base_relocation_directory");
         return capture;
@@ -305,6 +325,95 @@ struct PeRelocationCapture final {
             candidates.push_back({field.section_offset, target, {}, {}, false});
         }
     }
+    return candidates;
+}
+
+/// Reconstructs image-relative resource payload references that are absent from the project's reference index.
+[[nodiscard]] core::Result<std::vector<masm::DataSectionReferenceCandidate>> resource_reference_candidates(
+    const source_materialization::ProjectSourceMaterializationQueryProvider& provider,
+    const core::MemoryRegion& region, const core::AddressRange& capture_range, std::size_t section_size,
+    const PeRelocationCapture& capture, std::stop_token stop) {
+    std::vector<masm::DataSectionReferenceCandidate> candidates;
+    if (capture.resource_directory_rva == 0U || capture.resource_directory_size == 0U ||
+        capture_range.start.offset < capture.image_base || capture_range.end.offset < capture.image_base)
+        return candidates;
+    const auto directory_begin = static_cast<std::uint64_t>(capture.resource_directory_rva);
+    const auto directory_end = directory_begin + capture.resource_directory_size;
+    const auto section_begin = capture_range.start.offset - capture.image_base;
+    const auto section_end = capture_range.end.offset - capture.image_base + 1U;
+    if (section_begin >= directory_end || directory_begin >= section_end)
+        return candidates;
+
+    telemetry::Span span{"source.masm_data_section.capture_resource_rvas", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "source"};
+    constexpr std::size_t read_window_bytes{64U * 1024U};
+    std::vector<std::uint8_t> read_window;
+    std::uint64_t read_window_start{std::numeric_limits<std::uint64_t>::max()};
+    const data_sections::ByteReader read_resource_bytes =
+        [&](std::uint64_t offset, std::span<std::uint8_t> destination) -> core::Result<void> {
+        if (offset > capture.resource_directory_size ||
+            destination.size() > capture.resource_directory_size - offset)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "PE resource metadata read exceeds its directory"));
+        std::size_t written{};
+        while (written < destination.size()) {
+            if (stop.stop_requested())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "PE resource metadata capture was cancelled"));
+            const auto absolute_offset = offset + written;
+            const auto window_start = (absolute_offset / read_window_bytes) * read_window_bytes;
+            if (read_window_start != window_start) {
+                read_window_start = window_start;
+                const auto window_size = static_cast<std::size_t>(std::min<std::uint64_t>(
+                    read_window_bytes, capture.resource_directory_size - window_start));
+                const core::Address window_address{
+                    region.range.start.space, capture.image_base + capture.resource_directory_rva + window_start};
+                const auto bytes = read_masm_image_bytes(provider, window_address, window_size,
+                                                         "PE resource-directory metadata");
+                if (!bytes)
+                    return std::unexpected(bytes.error());
+                const auto values = bytes->values();
+                read_window.assign(values.begin(), values.end());
+            }
+            const auto local_offset = static_cast<std::size_t>(absolute_offset - read_window_start);
+            const auto count = std::min(destination.size() - written, read_window.size() - local_offset);
+            std::ranges::copy(std::span<const std::uint8_t>{read_window}.subspan(local_offset, count),
+                              destination.begin() + static_cast<std::ptrdiff_t>(written));
+            written += count;
+        }
+        return {};
+    };
+    const auto fields = data_sections::capture_resource_data_rva_fields(
+        capture.resource_directory_size, capture.image_size, read_resource_bytes, stop);
+    if (!fields) {
+        span.fail(fields.error(), "walk_resource_tree");
+        return std::unexpected(fields.error());
+    }
+    for (const auto& field : *fields) {
+        const auto field_rva = directory_begin + field.field_offset;
+        if (field_rva >= directory_end || sizeof(std::uint32_t) > directory_end - field_rva ||
+            field_rva > std::numeric_limits<std::uint64_t>::max() - capture.image_base)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "PE resource RVA field exceeds its directory extent"));
+        const auto field_address = capture.image_base + field_rva;
+        if (field_address < capture_range.start.offset || field_address > capture_range.end.offset ||
+            sizeof(std::uint32_t) - 1U > capture_range.end.offset - field_address ||
+            field_address < region.range.start.offset ||
+            field_address - region.range.start.offset >= section_size ||
+            sizeof(std::uint32_t) > section_size - (field_address - region.range.start.offset))
+            continue;
+        candidates.push_back({field_address - region.range.start.offset,
+                              core::Address{region.range.start.space, capture.image_base + field.target_rva},
+                              {}, {}, false});
+    }
+    span.attribute("recode.source.masm.section.resource_directory_rva",
+                   static_cast<std::int64_t>(capture.resource_directory_rva));
+    span.attribute("recode.source.masm.section.resource_directory_size",
+                   static_cast<std::int64_t>(capture.resource_directory_size));
+    span.attribute("recode.source.masm.section.resource_leaf_count", static_cast<std::int64_t>(fields->size()));
+    span.attribute("recode.source.masm.section.resource_rva_candidate_count",
+                   static_cast<std::int64_t>(candidates.size()));
+    span.result(candidates.empty() ? "no_resource_rva_fields_in_section_part" : "captured_resource_rva_fields");
     return candidates;
 }
 
@@ -625,16 +734,25 @@ BackendSourceRpcService::regenerate_masm_data_section(
         project_provider, region, section_size, stop, *pe_relocations);
     if (!relocation_candidates)
         return fail(relocation_candidates.error(), "resolve_pe_base_relocation_targets");
-    if (relocation_candidates->size() > data_sections::maximum_reference_candidates -
-                                           std::min(reference_candidates.size(),
-                                                    data_sections::maximum_reference_candidates))
+    const auto resource_candidates = resource_reference_candidates(
+        project_provider, region, capture_range, section_size, *pe_relocations, stop);
+    if (!resource_candidates)
+        return fail(resource_candidates.error(), "resolve_pe_resource_rva_targets");
+    const auto additional_candidate_count = relocation_candidates->size() + resource_candidates->size();
+    if (additional_candidate_count > data_sections::maximum_reference_candidates -
+                                         std::min(reference_candidates.size(),
+                                                  data_sections::maximum_reference_candidates))
         return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                       "MASM data section exceeds its combined reference capture limit"),
                     "bound_section_references");
     reference_candidates.insert(reference_candidates.end(), relocation_candidates->begin(),
                                  relocation_candidates->end());
+    reference_candidates.insert(reference_candidates.end(), resource_candidates->begin(),
+                                 resource_candidates->end());
     reference_span.attribute("recode.source.masm.section.pe_relocation_candidates",
                              static_cast<std::int64_t>(relocation_candidates->size()));
+    reference_span.attribute("recode.source.masm.section.pe_resource_rva_candidates",
+                             static_cast<std::int64_t>(resource_candidates->size()));
     std::ranges::sort(reference_candidates, [](const auto& left, const auto& right) {
         if (left.source_offset != right.source_offset)
             return left.source_offset < right.source_offset;

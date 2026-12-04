@@ -18,10 +18,9 @@ None. The full manifest-driven build and link now pass.
 ## Latest Validation
 
 - Command: `cmake --build C:\RE\projects\courier-shift\recode\build\.cmake-readonly-sources --config Release --target ReCodeMaterializedSources --parallel 4 -- /verbosity:quiet`
-- Log: `C:\RE\temp\courier_shift_masm_static_operand_full_build.log`
-- Result: exit code 0. The full target selected all 6,310 unique source artifacts in MASM-only mode. All 6,310 hashed MASM object files are present, including the refreshed `FUN_140109010` object; no `.h` or `.cpp` files were compiled.
-- Output: `C:\RE\projects\courier-shift\recode\build\bin\ReCodeMaterializedSources.exe`, 3,128,320 bytes (2026-12-04 18:12:36 local). `dumpbin /headers` confirms an x64 PE with entry point RVA `0x1E6FB0`.
-- No active `.ERR` or `ASSERT_ERROR` resolution placeholders were found. Nine active `.ERRNZ` offset assertions remain in section-level MASM sources; they are intentional layout checks and passed this build. Commented unresolved-reference notes remain in some companions for runtime-stage investigation.
+- Result: exit code 0 (about 97 seconds wall time, including 51.5 seconds of CMake regeneration). The full target selected 6,310 files in MASM-only mode; no `.h` or `.cpp` files were compiled.
+- Output: `C:\RE\projects\courier-shift\recode\build\bin\ReCodeMaterializedSources.exe`, 3,128,320 bytes (2026-12-04 14:28 UTC). `dumpbin /headers` confirms an x64 PE with entry point RVA `0x1E6FB0`. `mt.exe` extracted manifest resource `#1` successfully to a 406-byte XML file.
+- The refreshed `asm/rsrc.asm` contains nine `DD IMAGEREL` resource payload references, including the manifest reference at `0x1402E11F8`. An active-directive scan found no `.ERR` or `ASSERT_ERROR`; the nine structural `.ERRNZ` assertions passed in the full build.
 
 ## Earlier Failures and Timing
 

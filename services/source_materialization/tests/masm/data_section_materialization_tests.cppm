@@ -39,6 +39,64 @@ TEST(MasmDataSectionMaterialization, MatchesAbsoluteReferenceOnlyWhenAllPointerB
         data_sections::match_reference_field_encoding(std::span{pointer_bytes}.first(7U), target, image_base, 8U));
 }
 
+TEST(MasmDataSectionMaterialization, CapturesResourceLeafRvaFieldsWithoutReadingPayloads) {
+    std::array<std::uint8_t, 64U> directory{};
+    directory[14U] = 1U; // Root has one ID entry.
+    directory[20U] = 0x18U;
+    directory[23U] = 0x80U; // The entry points to a nested directory at offset 24.
+    directory[38U] = 1U; // Nested directory has one ID entry.
+    directory[44U] = 0x30U; // The entry points to an IMAGE_RESOURCE_DATA_ENTRY at offset 48.
+    directory[48U] = 0x00U;
+    directory[49U] = 0x20U; // Target RVA 0x2000.
+    directory[52U] = 0x10U; // Payload size 0x10.
+
+    const data_sections::ByteReader read_bytes = [&](std::uint64_t offset,
+                                                      std::span<std::uint8_t> destination) -> core::Result<void> {
+        if (offset > directory.size() || destination.size() > directory.size() - offset)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "test resource read is outside its fixture"));
+        std::ranges::copy(std::span<const std::uint8_t>{directory}.subspan(
+                              static_cast<std::size_t>(offset), destination.size()),
+                          destination.begin());
+        return {};
+    };
+
+    const auto fields = data_sections::capture_resource_data_rva_fields(
+        static_cast<std::uint32_t>(directory.size()), 0x4000U, read_bytes, {});
+
+    ASSERT_TRUE(fields.has_value());
+    ASSERT_EQ(fields->size(), 1U);
+    EXPECT_EQ(fields->front().field_offset, 48U);
+    EXPECT_EQ(fields->front().target_rva, 0x2000U);
+}
+
+TEST(MasmDataSectionMaterialization, RejectsMalformedResourceLeafAndBoundsCycles) {
+    std::array<std::uint8_t, 32U> directory{};
+    directory[14U] = 1U;
+    directory[23U] = 0x80U; // A cycle back to the root must terminate without duplicating nodes.
+    const data_sections::ByteReader read_bytes = [&](std::uint64_t offset,
+                                                      std::span<std::uint8_t> destination) -> core::Result<void> {
+        if (offset > directory.size() || destination.size() > directory.size() - offset)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "test resource read is outside its fixture"));
+        std::ranges::copy(std::span<const std::uint8_t>{directory}.subspan(
+                              static_cast<std::size_t>(offset), destination.size()),
+                          destination.begin());
+        return {};
+    };
+
+    const auto cycle = data_sections::capture_resource_data_rva_fields(
+        static_cast<std::uint32_t>(directory.size()), 0x4000U, read_bytes, {});
+    ASSERT_TRUE(cycle.has_value());
+    EXPECT_TRUE(cycle->empty());
+
+    directory[20U] = 0x18U; // A leaf starts at offset 24, but its 16-byte record will not fit.
+    directory[23U] = 0U;
+    const auto malformed_leaf = data_sections::capture_resource_data_rva_fields(
+        static_cast<std::uint32_t>(directory.size()), 0x4000U, read_bytes, {});
+    EXPECT_FALSE(malformed_leaf.has_value());
+}
+
 TEST(MasmDataSectionMaterialization, EmitsSupportingCodeBesideRelocationsThatUseIt) {
     constexpr std::string_view code_link{"?__recode_data_target@@YAXXZ"};
     data_sections::Input input;
