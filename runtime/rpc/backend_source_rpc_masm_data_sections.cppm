@@ -1071,7 +1071,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
             "sections/" + data_sections::safe_section_file_stem(artifact_name) + "_part_" +
             std::to_string(part_index) + "_address_taken.cpp";
         code_input.preferred_image_base = context_.query_state.preferred_image_base;
-        code_input.non_strict_errors = false;
+        code_input.non_strict_errors = context_.masm_non_strict_errors;
         code_input.functions.reserve(captured_code_targets.size());
         std::map<core::Address, std::string> code_target_links;
         std::map<core::Address, std::pair<core::Address, std::string>> code_instruction_owners;

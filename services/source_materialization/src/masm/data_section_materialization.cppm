@@ -11,6 +11,19 @@ import recode.core.source_materialization;
 import recode.core.digest;
 import recode.services.source_materialization.type_rendering;
 
+export namespace recode::source_materialization::masm {
+
+/// Renders one MASM compile-error marker, commenting it out in non-strict materialization mode.
+[[nodiscard]] inline std::string assembler_error_directive(std::string_view message, bool non_strict_errors) {
+    std::string directive;
+    directive.reserve(message.size() + 11U);
+    directive.append(non_strict_errors ? ";.ERR <" : ".ERR <");
+    directive.append(message);
+    directive.append(">\n");
+    return directive;
+}
+
+} // namespace recode::source_materialization::masm
 export namespace recode::source_materialization::masm::data_sections {
 
 namespace cpp_materialization = recode::services::source_materialization;
@@ -1456,10 +1469,10 @@ public:
             if (unresolved_reference_position != unresolved_references_at.end() &&
                 unresolved_reference_position->first == offset) {
                 const auto& reference = *unresolved_reference_position->second;
-                if (!append_tabs(layout_depth) ||
-                    !assembly.append(input.non_strict_errors ? ";.ERR <Unresolved MASM reference at address "
-                                                             : ".ERR <Unresolved MASM reference at address ") ||
-                    !assembly.append_hex_literal(input.start.offset + offset) || !assembly.append("h>\n"))
+                const auto error_line = recode::source_materialization::masm::assembler_error_directive(
+                    std::format("Unresolved MASM reference at address {:X}h", input.start.offset + offset),
+                    input.non_strict_errors);
+                if (!append_tabs(layout_depth) || !assembly.append(error_line))
                     return output_limit_error();
                 has_unresolved_reference_error = true;
                 separator_before_next_block = false;

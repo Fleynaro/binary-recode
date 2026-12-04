@@ -313,6 +313,27 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     switch_table_span->attribute("recode.source.masm.candidate_count",
                                  static_cast<std::int64_t>(switch_candidates.size()));
     switch_table_span->attribute("recode.source.masm.table_base_count", static_cast<std::int64_t>(switch_starts.size()));
+    std::size_t switch_table_diagnostic_event_count{};
+    const auto record_switch_candidate = [&](const masm::SwitchTableDispatchCandidate& candidate,
+                                             std::string_view outcome, std::size_t slot_count = 0U,
+                                             std::size_t missing_count = 0U) {
+        if (switch_table_diagnostic_event_count >= masm::capture_limits.diagnostic_events)
+            return;
+        const auto address_text = [](const core::Address& address) {
+            return address.space.name() + ":0x" + std::format("{:x}", address.offset);
+        };
+        const std::array fields{
+            telemetry::Field{"recode.source.masm.table", address_text(candidate.table)},
+            telemetry::Field{"recode.source.masm.load", address_text(candidate.load)},
+            telemetry::Field{"recode.source.masm.outcome", std::string{outcome}},
+            telemetry::Field{"recode.source.masm.allowed_target_count",
+                             static_cast<std::int64_t>(candidate.allowed.size())},
+            telemetry::Field{"recode.source.masm.slot_count", static_cast<std::int64_t>(slot_count)},
+            telemetry::Field{"recode.source.masm.missing_instruction_count",
+                             static_cast<std::int64_t>(missing_count)}};
+        switch_table_span->event("switch_table_candidate", fields);
+        ++switch_table_diagnostic_event_count;
+    };
 
     /// Resolves a bounded batch of capture bases and embedded-reference targets to their mapped regions.
     std::vector<core::MemoryRegion> section_region_catalog;
@@ -352,8 +373,10 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     std::size_t switch_table_slot_count{};
     for (const auto& candidate : switch_candidates) {
         const auto region = target_memory_regions.find(candidate.table);
-        if (region == target_memory_regions.end() || !region->second.initialized || !region->second.permissions.readable)
+        if (region == target_memory_regions.end() || !region->second.initialized || !region->second.permissions.readable) {
+            record_switch_candidate(candidate, "unmapped_or_unreadable");
             continue;
+        }
         auto extent = std::min<std::uint64_t>(256U * 4U - 1U,
                                               region->second.range.end.offset - candidate.table.offset) + 1U;
         if (const auto next = switch_starts.upper_bound(candidate.table);
@@ -370,15 +393,21 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                         extent = std::min(extent, symbol.address->offset - candidate.table.offset);
         }
         const auto bytes = project_provider.read_project_memory(candidate.table, extent);
-        if (!bytes || bytes->size() != extent)
+        if (!bytes || bytes->size() != extent) {
+            record_switch_candidate(candidate, "memory_read_failed");
             continue;
+        }
         ++switch_table_read_count;
         auto slot_resolution = materialization_service.resolve_switch_table_slots(
             input, functions, candidate, bytes->view(), instruction_locations);
-        if (!slot_resolution)
+        if (!slot_resolution) {
+            record_switch_candidate(candidate, "slot_resolution_error");
             throw RpcError{-32001, "Unable to resolve a MASM switch table: " + slot_resolution.error().message};
-        if (!slot_resolution->has_value())
+        }
+        if (!slot_resolution->has_value()) {
+            record_switch_candidate(candidate, "no_complete_slot_resolution");
             continue;
+        }
         ++switch_table_resolved_count;
         auto slots = std::move(slot_resolution->value().slots);
         auto missing = std::move(slot_resolution->value().missing_function_instructions);
@@ -400,8 +429,10 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             }
             if (candidate.allowed.empty() && !std::ranges::all_of(missing, [&](const auto& target) {
                     return labelled.contains(target);
-                }))
+                })) {
+                record_switch_candidate(candidate, "rejected_missing_case_labels", slots.size(), missing.size());
                 continue;
+            }
 
             // Imported function bodies can omit symbolized fallthrough case tails. Recover only one bounded
             // contiguous Listing tail ending in RET; never take code from a different function or invent bytes.
@@ -491,8 +522,10 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             }
         }
         const auto [table, inserted] = switch_slots.try_emplace(candidate.table, std::move(slots));
-        if (!inserted && table->second != slots)
+        if (!inserted && table->second != slots) {
+            record_switch_candidate(candidate, "rejected_conflicting_slots", slots.size());
             continue;
+        }
         auto& table_loads = switch_table_loads[candidate.table];
         if (!std::ranges::contains(table_loads, candidate.load))
             table_loads.push_back(candidate.load);
@@ -506,6 +539,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             reference.kind = core::ReferenceKind::read_indirect;
             references.push_back(std::move(reference));
         }
+        record_switch_candidate(candidate, "accepted", table->second.size());
     }
     switch_table_span->attribute("recode.source.masm.table_read_count",
                                  static_cast<std::int64_t>(switch_table_read_count));
@@ -516,7 +550,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                  static_cast<std::int64_t>(supplemental_switch_instruction_count));
     switch_table_span->result("switch_tables_resolved");
     switch_table_span.reset();
-
     std::set<core::Address> address_taken_code_candidates;
     for (const auto& [source_address, references] : references_by_address) {
         const auto locations = instruction_locations.find(source_address);

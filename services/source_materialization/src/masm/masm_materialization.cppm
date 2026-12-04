@@ -1113,17 +1113,16 @@ public:
                                         *rendered, reference.target.offset, input.preferred_image_base))
                         continue;
                     // A numeric address is not a linkable replacement for a missing owner; retain an error marker.
-                    code << (input.non_strict_errors ? ";.ERR <Unresolved MASM reference at 0x" :
-                                                       ".ERR <Unresolved MASM reference at 0x")
-                         << hex(instruction.address.offset)
-                         << " to 0x" << hex(reference.target.offset) << ">\n";
+                    code << assembler_error_directive(
+                        std::format("Unresolved MASM reference at 0x{} to 0x{}",
+                                     hex(instruction.address.offset), hex(reference.target.offset)),
+                        input.non_strict_errors);
                 }
                 if (!rendered) {
                     // Missing decoded text cannot be represented faithfully; retain an error marker at the body.
-                    code << (input.non_strict_errors ? ";.ERR <Missing decoded instruction text at 0x" :
-                                                       ".ERR <Missing decoded instruction text at 0x")
-                         << hex(instruction.address.offset)
-                         << ">\n";
+                    code << assembler_error_directive(
+                        std::format("Missing decoded instruction text at 0x{}", hex(instruction.address.offset)),
+                        input.non_strict_errors);
                     output.diagnostics.push_back("Missing decoded instruction text at " +
                                                  address_text(instruction.address) + " in " + function.entity_id +
                                                  "; emitted an assembler error.");
@@ -1204,11 +1203,9 @@ public:
                         const auto diagnostic = "Unresolved copied address field at " + address_text(source) +
                                                 "; original bytes retained because no symbolic relocation was proven.";
                         output.diagnostics.push_back(diagnostic);
-                        read_only_data << (input.non_strict_errors
-                                               ? ";.ERR <Unresolved copied address field at 0x"
-                                               : ".ERR <Unresolved copied address field at 0x")
-                                       << hex(source.offset)
-                                       << ">\n";
+                        read_only_data << assembler_error_directive(
+                            std::format("Unresolved copied address field at 0x{}", hex(source.offset)),
+                            input.non_strict_errors);
                         if (field.width > bytes.size() - cursor)
                             return std::unexpected(core::Error::make(
                                 core::DiagnosticCode::invalid_argument,

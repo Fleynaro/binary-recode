@@ -7,6 +7,7 @@ export module recode.services.source_materialization.tests.masm_materialization;
 
 import recode.core;
 import recode.source_materialization.masm;
+import recode.source_materialization.masm.data_sections;
 import recode.source_materialization.msvc_name_mangler;
 import std;
 
@@ -146,6 +147,13 @@ TEST(MasmMaterialization, RejectsEmptyOrDuplicatePersistedFunctionLinkages) {
         masm::MaterializationService{}.apply_function_linkages(input, duplicate_linkages);
     ASSERT_FALSE(duplicate_result);
     EXPECT_NE(duplicate_result.error().message.find("duplicate function identity"), std::string::npos);
+}
+
+TEST(MasmMaterializationService, RendersErrorDirectivesConsistentlyForStrictness) {
+    EXPECT_EQ(masm::assembler_error_directive("unresolved target at 0x14001234", true),
+              ";.ERR <unresolved target at 0x14001234>\n");
+    EXPECT_EQ(masm::assembler_error_directive("unresolved target at 0x14001234", false),
+              ".ERR <unresolved target at 0x14001234>\n");
 }
 
 TEST(MasmMaterializationService, AttachesResolvedReferencesAndCreatesPrivateFunctionStubs) {
