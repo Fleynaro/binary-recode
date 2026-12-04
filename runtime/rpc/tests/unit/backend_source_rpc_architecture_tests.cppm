@@ -89,6 +89,22 @@ TEST(BackendSourceRpcArchitecture, MasmSwitchTablePolicyDelegatesToMaterializati
     EXPECT_EQ(source.find("const auto rva = masm::read_little_endian_dword"), std::string::npos);
 }
 
+/// Keeps invalid persisted Listing instructions recoverable from the original image instead of emitting UNKNOWN.
+TEST(BackendSourceRpcArchitecture, MasmUnknownListingInstructionsAreRedecodedFromImageBytes) {
+    const auto source_path = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "runtime" / "rpc" /
+                             "backend_source_rpc_masm.cppm";
+    std::ifstream input{source_path, std::ios::binary};
+    ASSERT_TRUE(input.is_open()) << source_path.string();
+    const std::string source{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+
+    EXPECT_NE(source.find("has_unknown_masm_instruction_text"), std::string::npos);
+    EXPECT_NE(source.find("decode_unknown_masm_instruction"), std::string::npos);
+    EXPECT_NE(source.find("provider.read_project_memory"), std::string::npos);
+    EXPECT_NE(source.find("provider.decode_instruction"), std::string::npos);
+    EXPECT_NE(source.find("unknown_instruction_redecoded"), std::string::npos);
+    EXPECT_EQ(source.find("0x140010ffd"), std::string::npos);
+}
+
 /// Keeps indexed reference paging and range probes behind the runtime MASM provider.
 TEST(BackendSourceRpcArchitecture, MasmReferenceRangeReadsUseRuntimeProvider) {
     const auto source_path = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "runtime" / "rpc" /

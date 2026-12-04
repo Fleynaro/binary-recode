@@ -35,6 +35,16 @@ struct Function final {
     bool public_definition{true};
 };
 
+/// One source-owned global whose definition must be present in an assembly-only build.
+/// The byte extent can include the adjacent mapped data used by an address-based reference.
+struct GlobalDefinition final {
+    core::Address source_address; ///< Address of the first byte in the imported image.
+    std::string msvc_link_name; ///< Exact COFF linker symbol used by C++ and MASM references.
+    std::vector<std::uint8_t> bytes; ///< Captured initializer bytes for this definition and its owned extent.
+    std::uint32_t alignment{1U}; ///< Power-of-two alignment of the emitted label.
+    bool writable{}; ///< Whether the source region permits writes.
+};
+
 /// One bounded private snapshot of image storage, including data read out of executable sections.
 struct ReadOnlyData final {
     core::Address source_address; ///< First byte in the imported image.
@@ -318,6 +328,7 @@ struct Input final {
     /// Emits assembler errors as comments so incomplete but useful source remains assemblable by default.
     bool non_strict_errors{true};
     std::vector<Function> functions;
+    std::vector<GlobalDefinition> global_definitions;
     std::vector<ReadOnlyData> read_only_data;
     std::size_t maximum_output_bytes{96U * 1024U * 1024U};
 };
@@ -925,6 +936,7 @@ public:
         output.relative_path = relative_path.generic_string();
         std::set<std::string, std::less<>> public_names;
         std::map<std::string, ReferenceKind, std::less<>> external_names;
+        std::size_t global_definition_bytes{};
         std::size_t read_only_data_bytes{};
         std::map<std::string, core::Address, std::less<>> read_only_data_addresses;
         std::map<core::Address, std::string> switch_table_labels;
@@ -973,6 +985,24 @@ public:
                                 core::DiagnosticCode::invalid_argument,
                                 "A MASM local-data reference has no matching copied read-only data label"));
                     }
+        for (const auto& definition : input.global_definitions) {
+            if (!valid_msvc_link_name(definition.msvc_link_name) || definition.bytes.empty() ||
+                definition.alignment == 0U || definition.alignment > 4096U ||
+                !std::has_single_bit(definition.alignment) ||
+                definition.bytes.size() > maximum_global_definition_bytes -
+                                              std::min(maximum_global_definition_bytes,
+                                                       global_definition_bytes))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "A MASM global definition has an invalid linker name, alignment, extent, or data budget"));
+            global_definition_bytes += definition.bytes.size();
+            const auto assembler_link_name = assembler_name(definition.msvc_link_name);
+            if (!public_names.emplace(assembler_link_name).second)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "Multiple MASM definitions resolve to the same MSVC decorated name: " +
+                        definition.msvc_link_name));
+        }
         const auto valid_definition_name = [](std::string_view name, bool public_definition) {
             return public_definition ? valid_symbol(name) : valid_assembler_identifier(name);
         };
@@ -1073,6 +1103,17 @@ public:
                 }
                 const auto& rendered_instruction = alias_adjusted_instruction
                     ? *alias_adjusted_instruction : instruction;
+                auto rendered_mnemonic = std::string{mnemonic(rendered_instruction.assembly)};
+                std::ranges::transform(rendered_mnemonic, rendered_mnemonic.begin(), [](unsigned char character) {
+                    return static_cast<char>(std::toupper(character));
+                });
+                if (rendered_mnemonic == "UNKNOWN")
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::unsupported,
+                        std::format("Cannot materialize UNKNOWN instruction text at {}:0x{:x}; decode the original "
+                                    "instruction bytes before MASM emission",
+                                    rendered_instruction.address.space.name(),
+                                    rendered_instruction.address.offset)));
                 std::vector<std::string_view> operand_symbols;
                 std::vector<std::uint64_t> relocated_reference_targets;
                 const auto rendered = render_instruction(rendered_instruction, local_branch_target,
@@ -1233,9 +1274,54 @@ public:
             read_only_data << "recode_masm_rdata ENDS\n";
         }
 
+        std::ostringstream global_data;
+        std::vector<const GlobalDefinition*> ordered_global_definitions;
+        ordered_global_definitions.reserve(input.global_definitions.size());
+        for (const auto& definition : input.global_definitions)
+            ordered_global_definitions.push_back(std::addressof(definition));
+        std::ranges::sort(ordered_global_definitions, [](const auto* left, const auto* right) {
+            return std::tie(left->writable, left->source_address, left->msvc_link_name) <
+                   std::tie(right->writable, right->source_address, right->msvc_link_name);
+        });
+        for (const bool writable : {false, true}) {
+            auto position = std::ranges::find_if(ordered_global_definitions, [writable](const auto* definition) {
+                return definition->writable == writable;
+            });
+            if (position == ordered_global_definitions.end())
+                continue;
+            const auto segment = writable ? "recode_masm_global_data" : "recode_masm_global_rdata";
+            global_data << segment << " SEGMENT ALIGN(16) "
+                        << (writable ? "READ WRITE ALIAS(\".data\") 'DATA'\n"
+                                     : "READ ALIAS(\".rdata\") 'CONST'\n");
+            while (position != ordered_global_definitions.end()) {
+                if ((*position)->writable != writable) {
+                    ++position;
+                    continue;
+                }
+                const auto group_begin = position;
+                const auto& first = **group_begin;
+                while (position != ordered_global_definitions.end() && (*position)->writable == writable &&
+                       (*position)->source_address == first.source_address)
+                    ++position;
+                for (auto alias = group_begin; alias != position; ++alias)
+                    if ((*alias)->bytes != first.bytes)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::conflict,
+                            "MASM globals at the same source address have inconsistent captured extents"));
+                global_data << "ALIGN " << first.alignment << '\n';
+                for (auto alias = group_begin; alias != position; ++alias) {
+                    const auto name = assembler_name((*alias)->msvc_link_name);
+                    global_data << "PUBLIC " << name << '\n' << name << " LABEL BYTE\n";
+                }
+                global_data << "; Source address " << address_text(first.source_address) << '\n';
+                write_bytes(global_data, first.bytes);
+            }
+            global_data << segment << " ENDS\n";
+        }
+
         std::ostringstream assembly;
         assembly << "; Generated companion for " << safe_comment(input.implementation_relative_path) << ".\n";
-        assembly << "; Function bodies use decoded MASM instructions; generated C++ globals remain in their C++ files.\n";
+        assembly << "; Function bodies use decoded instructions; address-backed globals are emitted as MASM data.\n";
         // MSVC decorated names are case-sensitive; MASM otherwise folds identifiers to uppercase.
         assembly << "OPTION CASEMAP:NONE\n";
         for (const auto& [name, kind] : external_names) {
@@ -1248,6 +1334,7 @@ public:
         }
         assembly << "\n\n\n; Generated MASM companion from decoded instruction text; runtime equivalence is not asserted.\n";
         assembly << code.str();
+        assembly << global_data.str();
         if (has_emitted_read_only_data)
             assembly << read_only_data.str();
         assembly << "END\n";
@@ -1266,6 +1353,7 @@ public:
     }
 
 private:
+    static constexpr std::size_t maximum_global_definition_bytes{16U * 1024U * 1024U};
     static constexpr std::size_t maximum_read_only_data_bytes{16U * 1024U * 1024U};
 
     [[nodiscard]] static std::string assembler_name(std::string_view link_name) {
@@ -1463,6 +1551,14 @@ private:
                  (std::isalnum(static_cast<unsigned char>(result[digits_end + 1U])) != 0 ||
                   result[digits_end + 1U] == '_'))) {
                 cursor = std::max(cursor + 1U, digits_end);
+                continue;
+            }
+            // MASM's H-suffix literal form collides with x86 high-byte register names (AH/BH/CH/DH).
+            // Preserve those operands; treating them as numbers changes the instruction and can make it invalid.
+            const auto token_length = digits_end - cursor;
+            const auto first_character = static_cast<char>(std::toupper(static_cast<unsigned char>(result[cursor])));
+            if (token_length == 1U && first_character >= 'A' && first_character <= 'D') {
+                cursor = digits_end + 1U;
                 continue;
             }
             result.insert(cursor, 1U, '0');

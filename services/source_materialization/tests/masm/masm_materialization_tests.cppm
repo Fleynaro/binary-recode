@@ -90,6 +90,34 @@ TEST(MasmMaterialization, ConvertsCapturedListingRowsAndIndexesInstructions) {
     EXPECT_EQ(reference_addresses, (std::vector<core::Address>{entry, local_target}));
 }
 
+TEST(MasmMaterialization, RejectsUnknownInstructionTextInsteadOfEmittingInvalidMasm) {
+    auto input = mixed_input();
+    input.functions.front().instructions.front().assembly = "UNKNOWN";
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_FALSE(output);
+    EXPECT_NE(output.error().message.find("UNKNOWN instruction text"), std::string::npos);
+    EXPECT_NE(output.error().message.find("0x140001000"), std::string::npos);
+}
+
+TEST(MasmMaterialization, EmitsAddressBackedGlobalDefinitionsAsLinkableData) {
+    masm::Input input;
+    input.implementation_relative_path = "globals/text/switchD/default.cpp";
+    input.global_definitions.push_back({core::Address{core::AddressSpaceId{"ram"}, 0x140003000U},
+                                        "?switchdata@@3HA", {0xACU, 0xC3U, 0x03U, 0x00U}, 4U, false});
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find("recode_masm_global_rdata SEGMENT ALIGN(16) READ ALIAS(\".rdata\") 'CONST'"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("PUBLIC ?switchdata@@3HA\n?switchdata@@3HA LABEL BYTE"), std::string::npos);
+    EXPECT_NE(output->content.find("DB 0ACh,0C3h,03h,00h"), std::string::npos);
+    EXPECT_NE(output->content.find("recode_masm_global_rdata ENDS"), std::string::npos);
+}
+
 TEST(MasmMaterialization, RelocatesAbsoluteLeaToAnInstructionInTheSameProcedure) {
     auto input = mixed_input();
     auto& address_taken_instruction = input.functions.front().instructions[3U];
@@ -327,6 +355,28 @@ TEST(MasmMaterialization, RelocatesDirectTailJumpToResolvedFunctionSymbol) {
     EXPECT_NE(output->content.find("JMP ?beta@@YAXXZ"), std::string::npos);
     EXPECT_EQ(output->content.find("JMP 140001100h"), std::string::npos);
     EXPECT_NE(output->content.find("EXTERN ?beta@@YAXXZ:PROC"), std::string::npos);
+}
+
+TEST(MasmMaterialization, PreservesHighByteRegistersWhileNormalizingHexLiterals) {
+    auto input = mixed_input();
+    auto& instructions = input.functions.front().instructions;
+    instructions[0U].assembly = "TEST AH, AH";
+    instructions[1U].assembly = "TEST BH, BH";
+    instructions[2U].assembly = "TEST CH, CH";
+    instructions[3U].assembly = "TEST DH, DH";
+    instructions[4U].assembly = "TEST AL, f8h";
+    instructions.push_back({{instructions.front().address.space, instructions.back().address.offset + 1U},
+                            {0xC3U}, "RET", std::nullopt, {}});
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("TEST AH, AH\n"), std::string::npos);
+    EXPECT_NE(output->content.find("TEST BH, BH\n"), std::string::npos);
+    EXPECT_NE(output->content.find("TEST CH, CH\n"), std::string::npos);
+    EXPECT_NE(output->content.find("TEST DH, DH\n"), std::string::npos);
+    EXPECT_NE(output->content.find("TEST AL, 0f8h\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("TEST 0Ah, 0Ah"), std::string::npos);
 }
 
 /// An indexed edge into a mapped section can name the region even without a covering global. Preserve

@@ -12,6 +12,66 @@ namespace masm = recode::source_materialization::masm;
 namespace data_sections = recode::source_materialization::masm::data_sections;
 namespace telemetry = recode::observability::telemetry;
 
+/// Identifies placeholder instruction text that cannot be emitted as valid MASM.
+[[nodiscard]] bool has_unknown_masm_instruction_text(const core::Instruction& instruction) {
+    const auto normalize = [](std::string_view text) {
+        const auto first = text.find_first_not_of(" \t\r\n");
+        if (first == std::string_view::npos)
+            return std::string{};
+        text.remove_prefix(first);
+        const auto end = text.find_first_of(" \t\r\n");
+        auto token = std::string{text.substr(0U, end)};
+        std::ranges::transform(token, token.begin(), [](unsigned char character) {
+            return static_cast<char>(std::toupper(character));
+        });
+        return token;
+    };
+    return normalize(instruction.mnemonic) == "UNKNOWN" || normalize(instruction.assembly) == "UNKNOWN";
+}
+
+/// Recovers placeholder Listing text from the exact bytes stored in the project's executable image.
+[[nodiscard]] core::Result<core::Instruction> decode_unknown_masm_instruction(
+    const source_materialization::ProjectSourceMaterializationQueryProvider& provider,
+    const core::Instruction& stored_instruction) {
+    const auto& address = stored_instruction.key.address;
+    const auto region = provider.memory_region_at(address);
+    if (!region)
+        return std::unexpected(region.error());
+    if (!*region || !(**region).initialized || !(**region).permissions.executable ||
+        !(**region).range.contains(address))
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::unsupported,
+            "An UNKNOWN MASM instruction is not in initialized executable memory."));
+
+    // x86 instructions are at most 15 bytes; stay inside the containing executable region at its end.
+    const auto bytes_after_start = (**region).range.end.offset - address.offset;
+    const auto read_size = static_cast<std::size_t>(bytes_after_start >= 14U ? 15U : bytes_after_start + 1U);
+    const auto image_bytes = provider.read_project_memory(address, read_size);
+    if (!image_bytes || image_bytes->size() != read_size)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::projection_failure,
+            "Unable to read the executable bytes for an UNKNOWN MASM instruction."));
+
+    const core::ProcessorContext processor_context{{
+        {"addrsize", 2U}, {"opsize", 1U}, {"rexprefix", 0U}, {"longMode", 1U}}};
+    const auto decoded = provider.decode_instruction(core::contracts::DecodeRequest{
+        address, core::Bytes{image_bytes->values()}, processor_context});
+    if (!decoded)
+        return std::unexpected(decoded.error());
+    if (decoded->length == 0U || decoded->length > read_size || decoded->length != decoded->bytes.size() ||
+        decoded->assembly.empty() || decoded->mnemonic.empty())
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::unsupported,
+            "The executable bytes did not decode to a complete MASM instruction."));
+
+    auto recovered = core::materialize_decoded_instruction(*decoded, address);
+    if (has_unknown_masm_instruction_text(recovered))
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::unsupported,
+            "The executable bytes still decode to UNKNOWN MASM instruction text."));
+    recovered.provenance = "masm unknown-instruction recovery from original image bytes";
+    return recovered;
+}
 
 } // namespace
 
@@ -146,19 +206,254 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         return;
     }
     const auto& function_ids = selection->value().function_ids;
+    std::vector<std::string> definition_global_ids;
+    for (const auto& member : selection->value().layout.members)
+        if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+            member.role == core::GeneratedSourceEntityRole::definition)
+            definition_global_ids.push_back(member.entity_id);
+    std::ranges::sort(definition_global_ids);
+    definition_global_ids.erase(std::unique(definition_global_ids.begin(), definition_global_ids.end()),
+                                definition_global_ids.end());
+
+    // Data-section artifacts own initialized non-executable globals. Globals backed by executable PE regions are
+    // not part of those artifacts, so their defining MASM companion must provide the COFF symbol and bytes.
+    // Extend such a label to the next address-bearing boundary when the declared scalar size is only a start label
+    // for an indexed table (a common representation for switch dispatch data).
+    const auto capture_executable_global_definitions = [&]() {
+        telemetry::Span span{"source.file.masm.global_definition_capture", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        constexpr std::size_t maximum_memory_region_range_page_size{512U};
+        span.attribute("recode.source.masm.path", source_file.relative_path);
+        span.attribute("recode.source.masm.global_definition_candidate_count",
+                       static_cast<std::int64_t>(definition_global_ids.size()));
+        std::vector<masm::GlobalDefinition> definitions;
+        if (definition_global_ids.empty()) {
+            span.result("no_global_definitions");
+            return definitions;
+        }
+
+        std::map<std::string, GeneratedGlobalSymbol, std::less<>> globals_by_id;
+        for (std::size_t offset{}; offset < definition_global_ids.size();
+             offset += core::contracts::maximum_project_model_symbol_descriptor_lookup_count) {
+            const auto count = std::min(core::contracts::maximum_project_model_symbol_descriptor_lookup_count,
+                                        definition_global_ids.size() - offset);
+            auto globals = project_global_symbols_by_identity(
+                query, std::span<const std::string>{definition_global_ids}.subspan(offset, count));
+            apply_global_symbol_overlays(globals);
+            globals_by_id.insert(std::make_move_iterator(globals.begin()),
+                                 std::make_move_iterator(globals.end()));
+        }
+
+        struct CapturedGlobal final {
+            std::string id;
+            GeneratedGlobalSymbol symbol;
+            core::Address address;
+            core::MemoryRegion region;
+        };
+        std::vector<CapturedGlobal> candidates;
+        candidates.reserve(globals_by_id.size());
+        std::vector<core::Address> addresses;
+        addresses.reserve(globals_by_id.size());
+        for (const auto& id : definition_global_ids) {
+            const auto symbol = globals_by_id.find(id);
+            if (symbol == globals_by_id.end() || symbol->second.space.empty())
+                continue;
+            const core::Address address{core::AddressSpaceId{symbol->second.space}, symbol->second.address};
+            addresses.push_back(address);
+        }
+        std::map<core::AddressSpaceId, std::vector<core::Address>> addresses_by_space;
+        for (const auto& address : addresses)
+            addresses_by_space[address.space].push_back(address);
+        std::map<core::Address, core::MemoryRegion> regions_by_address;
+        for (const auto& [space, space_addresses] : addresses_by_space) {
+            const auto [first, last] = std::ranges::minmax_element(space_addresses);
+            const auto regions = project_provider.memory_regions_in_range(
+                core::AddressRange{*first, *last}, maximum_memory_region_range_page_size);
+            if (!regions)
+                throw RpcError{-32001, "Unable to resolve generated global memory regions for MASM: " +
+                                           regions.error().message};
+            for (const auto& address : space_addresses) {
+                const auto found = std::ranges::find_if(*regions, [&](const core::MemoryRegion& region) {
+                    return region.range.contains(address);
+                });
+                if (found != regions->end())
+                    regions_by_address.emplace(address, *found);
+            }
+            static_cast<void>(space);
+        }
+        for (const auto& id : definition_global_ids) {
+            const auto symbol = globals_by_id.find(id);
+            if (symbol == globals_by_id.end() || symbol->second.space.empty())
+                continue;
+            const core::Address address{core::AddressSpaceId{symbol->second.space}, symbol->second.address};
+            const auto region = regions_by_address.find(address);
+            if (region != regions_by_address.end() && region->second.permissions.executable)
+                candidates.push_back({id, symbol->second, address, region->second});
+        }
+        span.attribute("recode.source.masm.executable_global_candidate_count",
+                       static_cast<std::int64_t>(candidates.size()));
+        if (candidates.empty()) {
+            span.result("globals_owned_by_data_sections");
+            return definitions;
+        }
+
+        std::map<std::string, core::SourceMaterializationGlobalLinkage, std::less<>> linkages_by_id;
+        constexpr std::size_t linkage_batch_size{500U};
+        std::vector<std::string> executable_global_ids;
+        executable_global_ids.reserve(candidates.size());
+        for (const auto& candidate : candidates)
+            executable_global_ids.push_back(candidate.id);
+        std::ranges::sort(executable_global_ids);
+        executable_global_ids.erase(std::unique(executable_global_ids.begin(), executable_global_ids.end()),
+                                    executable_global_ids.end());
+        for (std::size_t offset{}; offset < executable_global_ids.size(); offset += linkage_batch_size) {
+            const auto count = std::min(linkage_batch_size, executable_global_ids.size() - offset);
+            const auto linkages = project_provider.source_global_linkages(
+                std::span<const std::string>{executable_global_ids}.subspan(offset, count));
+            if (!linkages)
+                throw RpcError{-32001, "Unable to resolve executable global linker identities for MASM: " +
+                                           linkages.error().message};
+            for (const auto& linkage : *linkages) {
+                if (linkage.link_name.empty() || !masm::valid_msvc_link_name(linkage.link_name))
+                    throw RpcError{-32001, "Executable global has no valid generated MASM linker identity: " +
+                                               linkage.global_id + ": " + linkage.diagnostic};
+                linkages_by_id.emplace(linkage.global_id, linkage);
+            }
+        }
+
+        std::map<core::Address, std::uint64_t> minimum_extents_by_address;
+        for (const auto& candidate : candidates)
+            minimum_extents_by_address[candidate.address] = std::max<std::uint64_t>(
+                minimum_extents_by_address[candidate.address], std::max<std::uint32_t>(1U, candidate.symbol.size));
+        std::map<core::Address, std::vector<std::uint8_t>> bytes_by_address;
+        std::map<core::Address, std::uint64_t> section_end_by_start;
+        std::size_t captured_byte_count{};
+        constexpr std::size_t maximum_global_definition_bytes{16U * 1024U * 1024U};
+        std::size_t extended_extent_count{};
+        for (const auto& [address, minimum_extent] : minimum_extents_by_address) {
+            const auto region_entry = regions_by_address.find(address);
+            if (region_entry == regions_by_address.end() || !region_entry->second.initialized ||
+                !region_entry->second.permissions.readable || !region_entry->second.permissions.executable)
+                throw RpcError{-32001, "An executable MASM global is outside initialized readable image storage: " +
+                                           address.space.name() + ":0x" + std::format("{:x}", address.offset)};
+            const auto& region = region_entry->second;
+            auto section_end = region.range.end.offset;
+            if (const auto cached = section_end_by_start.find(region.range.start);
+                cached != section_end_by_start.end()) {
+                section_end = cached->second;
+            } else {
+                // GZF may represent one PE section as adjacent memory regions. Extend the available section
+                // boundary over only contiguous, same-named executable regions.
+                auto cursor = section_end;
+                for (std::size_t adjacent{}; adjacent < 16U && cursor != std::numeric_limits<std::uint64_t>::max();
+                     ++adjacent) {
+                    const core::Address next{address.space, cursor + 1U};
+                    const auto next_regions =
+                        project_provider.memory_regions_in_range(core::AddressRange{next, next}, 8U);
+                    if (!next_regions)
+                        throw RpcError{-32001, "Unable to inspect an adjacent executable MASM region: " +
+                                                   next_regions.error().message};
+                    const auto next_region =
+                        std::ranges::find_if(*next_regions, [&](const core::MemoryRegion& candidate) {
+                            return candidate.range.contains(next) && candidate.name == region.name &&
+                                   candidate.initialized && candidate.permissions.readable &&
+                                   candidate.permissions.executable;
+                        });
+                    if (next_region == next_regions->end())
+                        break;
+                    cursor = next_region->range.end.offset;
+                    section_end = cursor;
+                }
+                section_end_by_start.emplace(region.range.start, section_end);
+            }
+            if (address.offset > section_end || minimum_extent - 1U > section_end - address.offset)
+                throw RpcError{-32001, "Executable global extent exceeds its mapped region at " +
+                                           address.space.name() + ":0x" + std::format("{:x}", address.offset)};
+            auto extent = minimum_extent;
+            const auto available = section_end - address.offset + 1U;
+            const auto next_offset = address.offset + extent;
+            if (next_offset > address.offset && next_offset <= section_end) {
+                const core::Address next{address.space, next_offset};
+                std::optional<std::uint64_t> next_boundary;
+                using AddressKind = core::contracts::ProjectModelAddressPageKind;
+                const auto bound_from_symbols = [&](AddressKind kind) {
+                    const auto page = project_provider.project_model_address_cursor_page({kind, next, {}, 1U});
+                    if (!page)
+                        throw RpcError{-32001, "Unable to resolve the next MASM global data boundary: " +
+                                                   page.error().message};
+                    if (kind == AddressKind::symbols) {
+                        for (const auto& symbol : std::get<std::vector<core::Symbol>>(page->rows))
+                            if (symbol.address && symbol.address->space == address.space &&
+                                symbol.address->offset >= next_offset && symbol.address->offset <= section_end)
+                                next_boundary = std::min(next_boundary.value_or(symbol.address->offset),
+                                                         symbol.address->offset);
+                    } else if (kind == AddressKind::function_entries) {
+                        for (const auto& function : std::get<std::vector<core::FunctionSnapshot>>(page->rows))
+                            if (function.key.entry.space == address.space &&
+                                function.key.entry.offset >= next_offset && function.key.entry.offset <= section_end)
+                                next_boundary = std::min(next_boundary.value_or(function.key.entry.offset),
+                                                         function.key.entry.offset);
+                    }
+                };
+                bound_from_symbols(AddressKind::symbols);
+                bound_from_symbols(AddressKind::function_entries);
+                for (const auto& candidate : candidates)
+                    if (candidate.address.space == address.space && candidate.address.offset > address.offset)
+                        next_boundary = std::min(next_boundary.value_or(candidate.address.offset),
+                                                 candidate.address.offset);
+                constexpr std::uint64_t maximum_inferred_global_extent{1024U * 1024U};
+                if (next_boundary && *next_boundary > next_offset) {
+                    const auto inferred = std::min<std::uint64_t>(*next_boundary - address.offset,
+                                                                  maximum_inferred_global_extent);
+                    if (inferred > extent) {
+                        extent = inferred;
+                        ++extended_extent_count;
+                    }
+                }
+            }
+            extent = std::min<std::uint64_t>(extent, available);
+            if (extent > maximum_global_definition_bytes - captured_byte_count)
+                throw RpcError{-32001, "Executable MASM global snapshots exceed the per-file byte budget."};
+            const auto bytes = project_provider.read_project_memory(address, static_cast<std::size_t>(extent));
+            if (!bytes || bytes->size() != extent)
+                throw RpcError{-32001, "Unable to read executable global initializer bytes at " +
+                                           address.space.name() + ":0x" + std::format("{:x}", address.offset)};
+            bytes_by_address.emplace(address, bytes->values());
+            captured_byte_count += static_cast<std::size_t>(extent);
+        }
+
+        definitions.reserve(candidates.size());
+        for (const auto& candidate : candidates) {
+            const auto linkage = linkages_by_id.find(candidate.id);
+            const auto bytes = bytes_by_address.find(candidate.address);
+            if (linkage == linkages_by_id.end() || bytes == bytes_by_address.end())
+                throw RpcError{-32001, "Executable MASM global definition metadata is incomplete for " + candidate.id};
+            const auto alignment = static_cast<std::uint32_t>(std::bit_floor(
+                std::min<std::size_t>(16U, bytes->second.size())));
+            definitions.push_back({candidate.address, linkage->second.link_name, bytes->second,
+                                   std::max(1U, alignment), candidate.region.permissions.writable});
+        }
+        span.attribute("recode.source.masm.global_definition_count", static_cast<std::int64_t>(definitions.size()));
+        span.attribute("recode.source.masm.global_definition_bytes", static_cast<std::int64_t>(captured_byte_count));
+        span.attribute("recode.source.masm.global_definition_extended_extent_count",
+                       static_cast<std::int64_t>(extended_extent_count));
+        span.result("executable_global_definitions_captured");
+        return definitions;
+    };
     // Remove an older generation before capture so a failed regeneration cannot leave a stale sidecar selected by
     // materialized_sources.json.
     remove_companion();
+    auto global_definitions = capture_executable_global_definitions();
     if (target_pointer_size() != 8U)
         throw RpcError{-32001, "MSVC MASM materialization currently supports only x64 implementation files."};
 
     if (function_ids.empty()) {
-        // Keep the requested companion artifact for global-only C++ translation units, but do not emit any global
-        // storage definitions in MASM. Their definitions stay in the C++ translation unit.
+        // Global-only translation units still own executable-section linker symbols in an assembly-only build.
         masm::Input empty_input;
         empty_input.implementation_relative_path = source_file.relative_path;
         empty_input.preferred_image_base = context_.query_state.preferred_image_base;
         empty_input.non_strict_errors = context_.masm_non_strict_errors;
+        empty_input.global_definitions = std::move(global_definitions);
         const auto empty_output = masm::MaterializationService{}.materialize(empty_input);
         if (!empty_output)
             throw RpcError{-32001, "Unable to render empty MASM companion: " + empty_output.error().message};
@@ -192,6 +487,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     input.implementation_relative_path = source_file.relative_path;
     input.preferred_image_base = context_.query_state.preferred_image_base;
     input.non_strict_errors = context_.masm_non_strict_errors;
+    input.global_definitions = std::move(global_definitions);
     std::map<core::Address, std::vector<core::Reference>> references_by_address;
     std::vector<core::Address> reference_addresses;
     masm::InstructionLocationIndex instruction_locations;
@@ -211,6 +507,10 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         telemetry::SpanKind::internal, "source"};
     instruction_capture_span->attribute("recode.source.masm.path", source_file.relative_path);
     const masm::MaterializationService materialization_service;
+    std::size_t unknown_instruction_count{};
+    std::size_t unknown_instruction_redecoded_count{};
+    std::size_t unknown_instruction_redecode_failure_count{};
+    std::size_t unknown_instruction_event_count{};
     input.functions.reserve(functions.size());
     for (const auto& function : functions) {
         masm::Function masm_function;
@@ -223,8 +523,59 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         functions, masm::capture_limits.instructions, masm::capture_limits.instruction_bytes,
         [&](std::size_t function_index, const core::FunctionSnapshot&,
             const core::contracts::ListingQueryRecord& record) -> core::Result<void> {
+            const auto* effective_record = std::addressof(record);
+            std::optional<core::contracts::ListingQueryRecord> recovered_record;
+            if (has_unknown_masm_instruction_text(record.instruction)) {
+                ++unknown_instruction_count;
+                const auto decoded = decode_unknown_masm_instruction(project_provider, record.instruction);
+                const auto& address = record.instruction.key.address;
+                const auto address_text = std::format("{}:0x{:x}", address.space.name(), address.offset);
+                if (!decoded) {
+                    ++unknown_instruction_redecode_failure_count;
+                    const auto message = "Unable to recover UNKNOWN MASM instruction at " + address_text +
+                                         " from project image bytes: " + decoded.error().message;
+                    if (unknown_instruction_event_count < masm::capture_limits.diagnostic_events) {
+                        const std::array fields{
+                            telemetry::Field{"recode.source.masm.address", address_text},
+                            telemetry::Field{"recode.source.masm.original_instruction_bytes",
+                                             static_cast<std::int64_t>(record.instruction.bytes.size())},
+                            telemetry::Field{"recode.error.message", decoded.error().message}};
+                        instruction_capture_span->event("unknown_instruction_redecode_failed", fields);
+                        ++unknown_instruction_event_count;
+                    }
+                    instruction_capture_span->attribute(
+                        "recode.source.masm.unknown_instruction_count",
+                        static_cast<std::int64_t>(unknown_instruction_count));
+                    instruction_capture_span->attribute(
+                        "recode.source.masm.unknown_instruction_redecoded_count",
+                        static_cast<std::int64_t>(unknown_instruction_redecoded_count));
+                    instruction_capture_span->attribute(
+                        "recode.source.masm.unknown_instruction_redecode_failure_count",
+                        static_cast<std::int64_t>(unknown_instruction_redecode_failure_count));
+                    instruction_capture_span->fail(
+                        core::Error::make(core::DiagnosticCode::unsupported, message),
+                        "unknown_instruction_redecode_failed");
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported, message));
+                }
+
+                recovered_record.emplace(record);
+                recovered_record->instruction = *decoded;
+                effective_record = std::addressof(*recovered_record);
+                ++unknown_instruction_redecoded_count;
+                if (unknown_instruction_event_count < masm::capture_limits.diagnostic_events) {
+                    const std::array fields{
+                        telemetry::Field{"recode.source.masm.address", address_text},
+                        telemetry::Field{"recode.source.masm.original_instruction_bytes",
+                                         static_cast<std::int64_t>(record.instruction.bytes.size())},
+                        telemetry::Field{"recode.source.masm.recovered_instruction_bytes",
+                                         static_cast<std::int64_t>(decoded->bytes.size())},
+                        telemetry::Field{"recode.source.masm.recovered_mnemonic", decoded->mnemonic}};
+                    instruction_capture_span->event("unknown_instruction_redecoded", fields);
+                    ++unknown_instruction_event_count;
+                }
+            }
             return materialization_service.append_listing_instruction(
-                input, functions, function_index, record, instruction_locations, reference_addresses);
+                input, functions, function_index, *effective_record, instruction_locations, reference_addresses);
         });
     if (!listing_capture)
         throw RpcError{-32001, "Unable to capture bounded MASM function instructions: " +
@@ -238,6 +589,12 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                         static_cast<std::int64_t>(listing_capture->page_count));
     instruction_capture_span->attribute("recode.source.masm.instruction_count", static_cast<std::int64_t>(instruction_count));
     instruction_capture_span->attribute("recode.source.masm.instruction_bytes", static_cast<std::int64_t>(instruction_bytes));
+    instruction_capture_span->attribute("recode.source.masm.unknown_instruction_count",
+                                        static_cast<std::int64_t>(unknown_instruction_count));
+    instruction_capture_span->attribute("recode.source.masm.unknown_instruction_redecoded_count",
+                                        static_cast<std::int64_t>(unknown_instruction_redecoded_count));
+    instruction_capture_span->attribute("recode.source.masm.unknown_instruction_redecode_failure_count",
+                                        static_cast<std::int64_t>(unknown_instruction_redecode_failure_count));
     instruction_capture_span->result("instructions_captured");
     instruction_capture_span.reset();
 
