@@ -6012,12 +6012,14 @@ public:
     /// Creates a one-byte function boundary without inventing Listing instruction evidence.
     /// @param entry Mapped executable procedure entry that has not already been claimed by a function.
     /// @param name Optional imported or pattern-provided spelling used as the initial primary function name.
+    /// @param analysis_provenance Stable source label persisted with the created function.
+    /// @param undefined Whether the function is inferred rather than established by a stronger source.
     /// @return True when a placeholder was inserted; false for an existing function or an invalid/conflicting entry.
     /// @sideeffects Adds a one-byte body to the function indexes and emits one function-added event without decoding.
     /// @remarks PDB import and Function Start Search use placeholders when later callbacks own code discovery or a
     /// candidate instruction would overlap an existing Listing code unit.
     [[nodiscard]] bool create_function_placeholder(Address entry, std::string name = {},
-                                                   std::string analysis_provenance = {}) {
+                                                   std::string analysis_provenance = {}, bool undefined = false) {
         MutationScope mutation{*this, "function"};
         if (functions_.contains(entry)) {
             mutation.finish("duplicate_noop");
@@ -6047,6 +6049,7 @@ public:
         }
 
         Function function{entry, name.empty() ? address_name(entry) : std::move(name), {entry}, {}, {}, false, false};
+        function.undefined = undefined;
         function.analysis_provenance = std::move(analysis_provenance);
         function.body_ranges = {AddressRange{entry, entry}};
         // The body is a listing boundary, not decoded code; leave instruction_starts empty until an analyzer decodes it.
@@ -6202,6 +6205,8 @@ public:
     /// @param work_item_total Total flow-work items forwarded to bounded progress reporting; zero means unavailable.
     /// @param referring_thunk_addresses Wrapper entries already traversed during recursive thunk resolution; the
     /// collection prevents cycles and prevents a target body from reclaiming its referring wrapper.
+    /// @param analysis_provenance Optional stable provenance persisted with the created function.
+    /// @param undefined Whether the function is inferred rather than established by a stronger source.
     /// @return True when the function is accepted and committed; false when the candidate is duplicate, undecodable,
     /// cyclic, or rejected by body ownership.
     /// @remarks May decode the proposed entry, create a target from an already-decoded local instruction, carve an
@@ -6211,7 +6216,7 @@ public:
                                        std::size_t work_item_index = 0U, std::size_t work_item_total = 0U,
                                        std::vector<Address> referring_thunk_addresses = {},
                                        SymbolSource name_source = SymbolSource::default_source,
-                                       std::string analysis_provenance = {}) {
+                                       std::string analysis_provenance = {}, bool undefined = false) {
         MutationScope mutation{*this, "function"};
         if (name.empty()) {
             if (const auto exported = exported_function_name_indices_.find(entry);
@@ -6270,7 +6275,7 @@ public:
                 }
             }
             if (candidate_instruction && candidate_end && instruction_range_overlaps(entry, *candidate_end) &&
-                create_function_placeholder(entry, name, analysis_provenance)) {
+                create_function_placeholder(entry, name, analysis_provenance, undefined)) {
                 // Ghidra can create the requested function boundary after its scheduled disassembly is rejected by
                 // an existing code unit. Keep the boundary, but do not leave an impossible overlapping instruction.
                 report_function_candidate_decision(
@@ -6354,7 +6359,8 @@ public:
                     referring_thunk_addresses.push_back(entry);
                 }
                 if (!create_function(*thunk_target, {}, {}, work_item_index, work_item_total,
-                                     referring_thunk_addresses)) {
+                                     referring_thunk_addresses, SymbolSource::default_source,
+                                     undefined ? analysis_provenance : std::string{}, undefined)) {
                     report_function_candidate_decision(entry, decision_producer, "rejected",
                                                        "thunk_target_function_creation_failed", *thunk_target);
                     return false;
@@ -6906,6 +6912,7 @@ public:
         }
 
         Function function{entry, proposal_name, {}, {}, {}, false, false};
+        function.undefined = undefined;
         function.analysis_provenance = std::move(analysis_provenance);
         if (!name.empty()) {
             function.name_source = name_source;

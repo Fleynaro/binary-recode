@@ -32,6 +32,7 @@ set(ANALYZER_NAMES
     constant_propagation
     create_address_tables
     data_reference
+    data_referenced_function_discovery
     decompiler_parameter_id
     decompiler_switch_analysis
     demangler_microsoft

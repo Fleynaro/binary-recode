@@ -525,6 +525,11 @@ private:
             analyzer_definition("subroutine-references", "Subroutine References",
                                 "Follows control-flow calls and creates discovered function bodies.",
                                 "Seeds reachable callees during automatic analysis.", true),
+            analyzer_definition(
+                "data-referenced-function-discovery", "Data Referenced Function Discovery",
+                "Creates undefined functions for unowned executable code targeted by data references.",
+                "Uses references from non-executable memory and the shared function-creation workflow to validate and build each body.",
+                true),
             analyzer_definition("undefined-function-coverage", "Undefined Function Coverage",
                                 "Creates low-confidence entries for indirect targets and decoded executable code without an owner.",
                                 "Runs late; residual entries guarantee ownership only for already-decoded instructions.", true,
@@ -587,6 +592,7 @@ private:
         options.shared_return_calls = false;
         options.stack = false;
         options.subroutine_references = false;
+        options.data_referenced_function_discovery = false;
         options.variadic_function_signature_override = false;
         options.windows_pe_x86_propagate_external_parameters = false;
         options.windows_resource_reference = false;
@@ -788,6 +794,8 @@ private:
                 options.create_stack_parameters = boolean("createParameters", false);
             } else if (id == "subroutine-references")
                 options.subroutine_references = true;
+            else if (id == "data-referenced-function-discovery")
+                options.data_referenced_function_discovery = true;
             else if (id == "undefined-function-coverage") {
                 options.undefined_function_coverage = true;
                 options.undefined_function_require_entry_reference = boolean("requireEntryReference", true);

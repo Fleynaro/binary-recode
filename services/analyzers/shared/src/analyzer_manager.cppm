@@ -123,6 +123,8 @@ private:
         if (analyzer_name == "Function Start Search After Code") return options.function_start_after_code;
         if (analyzer_name == "Function Start Search After Data") return options.function_start_after_data;
         if (analyzer_name == "Undefined Function Coverage") return options.undefined_function_coverage;
+        if (analyzer_name == "Data Referenced Function Discovery")
+            return options.data_referenced_function_discovery;
         if (analyzer_name == "Non-Returning Functions - Known") return options.known_non_returning_functions;
         if (analyzer_name == "Non-Returning Functions - Discovered") return options.discovered_non_returning_functions;
         if (analyzer_name == "PDB MSDIA") return options.pdb_msdia;

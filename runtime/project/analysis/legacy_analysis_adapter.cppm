@@ -1496,8 +1496,9 @@ public:
                 function.namespace_name = inferred_function.namespace_name;
                 if (profile_reanalyzes_function_bodies || !current_function)
                     function.analysis_status = "analyzed";
-                const bool inferred_undefined_function = !legacy_function.analysis_provenance.empty() &&
-                    (!current_function || current_function->source.starts_with("undefined_function_coverage"));
+                const bool inferred_undefined_function = legacy_function.undefined &&
+                    !legacy_function.analysis_provenance.empty() &&
+                    (!current_function || current_function->source.starts_with("undefined_function_"));
                 if (inferred_undefined_function)
                     function.analysis_status = legacy_function.analysis_provenance;
                 function.no_return = function.no_return || legacy_function.no_return;
@@ -1696,7 +1697,11 @@ public:
                 if (!function.body.empty() || legacy_function.external || legacy_function.thunk ||
                     legacy_function.thunk_target || legacy_function.signature_committed ||
                     !legacy_function.stack_variables.empty() || legacy_function.no_return) {
-                    const auto source = inferred_undefined_function ? "undefined_function_coverage" : "legacy-analyzer";
+                    const std::string source = inferred_undefined_function
+                        ? legacy_function.analysis_provenance.starts_with("undefined_function_")
+                              ? legacy_function.analysis_provenance
+                              : current_function ? current_function->source : "undefined_function_coverage"
+                        : "legacy-analyzer";
                     auto proposed = core::events::function_state_changed(config.id, function, correlation, source);
                     const auto current = current_function
                                              ? core::events::function_state_changed(config.id, *current_function,
@@ -4050,6 +4055,7 @@ public:
         options.function_id = true;
         options.function_start_search = true;
         options.undefined_function_coverage = true;
+        options.data_referenced_function_discovery = true;
         options.non_returning_functions = true;
         options.known_non_returning_functions = true;
         options.discovered_non_returning_functions = true;

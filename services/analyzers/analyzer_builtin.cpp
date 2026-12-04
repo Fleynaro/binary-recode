@@ -10,6 +10,7 @@ import analyzer_constant_propagation;
 import analyzer_condense_filler_bytes;
 import analyzer_create_address_tables;
 import analyzer_data_reference;
+import analyzer_data_referenced_function_discovery;
 import analyzer_decompiler_parameter_id;
 import analyzer_decompiler_switch_analysis;
 import analyzer_demangler_microsoft;
@@ -47,7 +48,7 @@ namespace recode::analyzer {
 void register_builtin_analyzers_impl(AutoAnalysisManager& manager) {
     recode::observability::telemetry::Span span{"analysis.legacy_registry", recode::observability::telemetry::current_operation_id(),
                                           recode::observability::telemetry::SpanKind::internal, "analyzer"};
-    constexpr std::int64_t expected_builtin_count = 37;
+    constexpr std::int64_t expected_builtin_count = 38;
     const std::size_t count_before = manager.registry().analyzers().size();
     manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
     manager.register_analyzer(std::make_unique<CreateThunksEarlyAnalyzer>());
@@ -67,6 +68,7 @@ void register_builtin_analyzers_impl(AutoAnalysisManager& manager) {
     manager.register_analyzer(std::make_unique<ScalarOperandReferencesAnalyzer>());
     manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
     manager.register_analyzer(std::make_unique<DataReferenceAnalyzer>());
+    manager.register_analyzer(std::make_unique<DataReferencedFunctionDiscoveryAnalyzer>());
     manager.register_analyzer(std::make_unique<FunctionStartPostAnalyzer>());
     manager.register_analyzer(std::make_unique<FunctionStartDataPostAnalyzer>());
     manager.register_analyzer(std::make_unique<StackAnalyzer>());

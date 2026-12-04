@@ -929,6 +929,8 @@ struct AnalysisOptions {
     bool x86_constant_reference{true};
     /// Creates low-confidence owners for decoded executable instructions left outside every function body.
     bool undefined_function_coverage{};
+    /// Discovers inferred undefined functions from existing data references outside executable memory.
+    bool data_referenced_function_discovery{true};
     /// Requires an incoming reference to the block-model-selected entry before creating a semantic undefined function.
     bool undefined_function_require_entry_reference{true};
     std::uint32_t aggressive_minimum_functions{20};

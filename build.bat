@@ -226,6 +226,11 @@ if /I "%MODE%"=="data_reference" (
     set "TEST_FILTER=^analyzer_data_reference_tests$"
     goto mode_selected
 )
+if /I "%MODE%"=="data_referenced_function_discovery" (
+    set "BUILD_TARGET=analyzer_data_referenced_function_discovery analyzer_data_referenced_function_discovery_tests"
+    set "TEST_FILTER=^analyzer_data_referenced_function_discovery_tests$"
+    goto mode_selected
+)
 if /I "%MODE%"=="disassemble_entry_points" (
     set "BUILD_TARGET=analyzer_disassemble_entry_points analyzer_disassemble_entry_points_tests"
     set "TEST_FILTER=^analyzer_disassemble_entry_points_tests$"
