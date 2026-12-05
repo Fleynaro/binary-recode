@@ -16,14 +16,21 @@ import recode.core.contracts.project_query;
 
 export namespace recode::source_materialization::masm {
 
-/// One captured instruction boundary. Assembly text is the source for MASM instruction emission; bytes validate
-/// the captured boundary and remain available for diagnostics, but are never emitted as instruction DB data.
+/// One captured instruction boundary. Assembly text is the source for MASM instruction emission; encoded bytes also
+/// preserve the exact length of instructions, such as multi-byte NOPs, that MASM may otherwise canonicalize.
 struct Instruction final {
     core::Address address;
     std::vector<std::uint8_t> bytes;
     std::string assembly;
     std::optional<core::Address> branch_target;
     std::vector<ResolvedReference> references;
+};
+
+/// A byte interval inside one selected function body that has no captured instruction ownership.
+struct InstructionGap final {
+    std::size_t function_index{};
+    core::Address start;
+    core::Address end_exclusive;
 };
 
 /// Definition member owned by one generated implementation file.
@@ -749,6 +756,81 @@ using InstructionLocationIndex =
 using InstructionRangeIndex = std::map<core::Address, std::uint64_t>;
 using ReferenceAddressIndex = std::map<core::Address, std::vector<core::Reference>>;
 
+/// Returns the control-flow reference kind proven by a decoded direct branch instruction.
+/// Ghidra may omit the corresponding reference record while retaining the instruction's decoded target.
+[[nodiscard]] inline std::optional<core::ReferenceKind> direct_branch_reference_kind(
+    std::string_view assembly) noexcept {
+    assembly = assembly.substr(0U, assembly.find_first_of(";#"));
+    const auto mnemonic_end = assembly.find_first_of(" \t\r\n");
+    auto mnemonic = assembly.substr(0U, mnemonic_end);
+    const auto equals_ascii_case_insensitive = [](std::string_view left, std::string_view right) {
+        return left.size() == right.size() && std::ranges::equal(left, right, [](unsigned char a, unsigned char b) {
+                   return std::toupper(a) == std::toupper(b);
+               });
+    };
+    if (equals_ascii_case_insensitive(mnemonic, "JMP") ||
+        equals_ascii_case_insensitive(mnemonic, "JMPQ"))
+        return core::ReferenceKind::unconditional_jump;
+    if (equals_ascii_case_insensitive(mnemonic, "LOOP") ||
+        equals_ascii_case_insensitive(mnemonic, "LOOPE") ||
+        equals_ascii_case_insensitive(mnemonic, "LOOPNE") ||
+        equals_ascii_case_insensitive(mnemonic, "LOOPNZ") ||
+        equals_ascii_case_insensitive(mnemonic, "LOOPZ") ||
+        (mnemonic.size() > 1U && std::toupper(static_cast<unsigned char>(mnemonic.front())) == 'J' &&
+         !equals_ascii_case_insensitive(mnemonic, "JMPF")))
+        return core::ReferenceKind::conditional_jump;
+    return std::nullopt;
+}
+
+/// Synthesizes direct control-flow references from decoder-proven branch targets, including edges without xrefs.
+[[nodiscard]] inline std::vector<core::Reference> direct_branch_references(const Function& function) {
+    std::vector<core::Reference> references;
+    for (const auto& instruction : function.instructions) {
+        if (!instruction.branch_target)
+            continue;
+        const auto kind = direct_branch_reference_kind(instruction.assembly);
+        if (!kind)
+            continue;
+        core::Reference reference;
+        reference.source = instruction.address;
+        reference.target = instruction.branch_target;
+        reference.kind = *kind;
+        references.push_back(std::move(reference));
+    }
+    return references;
+}
+
+/// Synthesizes direct control-flow references for the currently captured function set.
+[[nodiscard]] inline std::vector<core::Reference> direct_branch_references(const Input& input) {
+    std::vector<core::Reference> references;
+    for (const auto& function : input.functions) {
+        auto function_references = direct_branch_references(function);
+        references.insert(references.end(), std::make_move_iterator(function_references.begin()),
+                          std::make_move_iterator(function_references.end()));
+    }
+    return references;
+}
+
+/// Finds decoded direct branch destinations whose instruction bodies are not yet in this bounded MASM input.
+/// Runtime applies executable-region and owner checks before adding these addresses to its code-target closure.
+[[nodiscard]] inline std::vector<core::Address> unmaterialized_direct_branch_targets(const Input& input) {
+    std::set<core::Address> captured_instruction_addresses;
+    for (const auto& function : input.functions)
+        for (const auto& instruction : function.instructions)
+            captured_instruction_addresses.emplace(instruction.address);
+
+    std::set<core::Address> targets;
+    for (const auto& function : input.functions) {
+        for (const auto& instruction : function.instructions) {
+            if (!instruction.branch_target || captured_instruction_addresses.contains(*instruction.branch_target))
+                continue;
+            if (direct_branch_reference_kind(instruction.assembly))
+                targets.emplace(*instruction.branch_target);
+        }
+    }
+    return {targets.begin(), targets.end()};
+}
+
 /// A case target is already materialized when an instruction at that exact address is captured or staged.
 /// This lets several jump tables share one recovered case body without decoding and publishing it repeatedly.
 [[nodiscard]] inline bool switch_case_target_already_materialized(
@@ -930,8 +1012,8 @@ struct CaptureLimits final {
     std::size_t instructions{25'000U};
     std::size_t instruction_bytes{2U * 1024U * 1024U};
     std::size_t references{8'192U};
-    std::size_t address_taken_code_target_instructions{64U};
-    std::size_t address_taken_code_target_bytes{64U * 15U};
+    std::size_t address_taken_code_target_instructions{512U};
+    std::size_t address_taken_code_target_bytes{4U * 1024U};
     std::size_t code_gap_instructions{512U};
     std::size_t code_gap_bytes{4U * 1024U};
     std::size_t types{16'384U};
@@ -966,6 +1048,45 @@ public:
             for (std::size_t index{}; index < instructions.size(); ++index)
                 locations[instructions[index].address].emplace_back(function_index, index);
         }
+    }
+
+    /// Finds uncovered byte intervals between captured instructions that belong to one selected body range.
+    /// The runtime decodes these bounded gaps from the original executable image before rendering.
+    [[nodiscard]] static std::vector<InstructionGap> find_instruction_gaps(
+        const Input& input, std::span<const core::FunctionSnapshot> selected_functions) {
+        std::vector<InstructionGap> gaps;
+        const auto function_count = std::min(input.functions.size(), selected_functions.size());
+        for (std::size_t function_index{}; function_index < function_count; ++function_index) {
+            const auto& instructions = input.functions[function_index].instructions;
+            if (instructions.size() < 2U)
+                continue;
+            std::vector<const Instruction*> ordered;
+            ordered.reserve(instructions.size());
+            for (const auto& instruction : instructions)
+                ordered.push_back(std::addressof(instruction));
+            std::ranges::sort(ordered, [](const Instruction* left, const Instruction* right) {
+                return left->address < right->address;
+            });
+            for (std::size_t index{1U}; index < ordered.size(); ++index) {
+                const auto& previous = *ordered[index - 1U];
+                const auto& next = *ordered[index];
+                if (previous.address.space != next.address.space || previous.bytes.empty() ||
+                    previous.address.offset > std::numeric_limits<std::uint64_t>::max() - previous.bytes.size())
+                    continue;
+                const auto gap_start = previous.address.offset + previous.bytes.size();
+                if (gap_start >= next.address.offset)
+                    continue;
+                const auto gap_last = next.address.offset - 1U;
+                const bool belongs_to_body_range = std::ranges::any_of(
+                    selected_functions[function_index].body.ranges(), [&](const core::AddressRange& range) {
+                        return range.start.space == previous.address.space &&
+                               range.start.offset <= gap_start && range.end.offset >= gap_last;
+                    });
+                if (belongs_to_body_range)
+                    gaps.push_back({function_index, {previous.address.space, gap_start}, next.address});
+            }
+        }
+        return gaps;
     }
 
     /// Selects switch dispatch candidates from captured instructions and runtime-provided address indexes.
@@ -1615,6 +1736,23 @@ public:
                     exported_instruction_labels.emplace(relocation.target.target);
             }
         }
+        // A decoded direct branch may target an instruction captured in another private PROC. MASM scopes
+        // ordinary instruction labels to their PROC, so such edges need a file-scope label even though both
+        // instruction bodies are present in this object.
+        std::set<core::Address> captured_instruction_addresses;
+        for (const auto& function : input.functions)
+            for (const auto& instruction : function.instructions)
+                captured_instruction_addresses.emplace(instruction.address);
+        for (const auto& function : input.functions) {
+            std::set<core::Address> function_instruction_addresses;
+            for (const auto& instruction : function.instructions)
+                function_instruction_addresses.emplace(instruction.address);
+            for (const auto& instruction : function.instructions)
+                if (instruction.branch_target && direct_branch_reference_kind(instruction.assembly) &&
+                    captured_instruction_addresses.contains(*instruction.branch_target) &&
+                    !function_instruction_addresses.contains(*instruction.branch_target))
+                    exported_instruction_labels.emplace(*instruction.branch_target);
+        }
         for (const auto& function : input.functions)
             for (const auto& instruction : function.instructions)
                 for (const auto& reference : instruction.references)
@@ -1648,6 +1786,12 @@ public:
         };
         std::ostringstream code;
         code << ".code\n";
+        code << "RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH MACRO instruction_label, expected_length\n"
+             << "    IF ($ - instruction_label) LT expected_length\n"
+             << "        DB (expected_length - ($ - instruction_label)) DUP (90h)\n"
+             << "    ENDIF\n"
+             << "    .ERRNZ ($ - instruction_label) - expected_length\n"
+             << "ENDM\n\n";
         // Render source-owned bodies first. Private captures are emitted only when a rendered operand uses them.
         std::vector<const Function*> ordered_functions;
         ordered_functions.reserve(input.functions.size());
@@ -1658,6 +1802,45 @@ public:
             if (!function.public_definition)
                 ordered_functions.push_back(std::addressof(function));
         std::set<std::string, std::less<>> used_operand_symbols;
+        std::set<core::Address> public_instruction_addresses;
+        std::map<core::Address, const Function*> private_instruction_owners;
+        std::map<std::string, const Function*, std::less<>> private_functions_by_symbol;
+        for (const auto& function : input.functions) {
+            if (function.public_definition) {
+                for (const auto& instruction : function.instructions)
+                    public_instruction_addresses.emplace(instruction.address);
+                continue;
+            }
+            private_functions_by_symbol.try_emplace(function.msvc_link_name, std::addressof(function));
+            for (const auto& instruction : function.instructions)
+                private_instruction_owners.try_emplace(instruction.address, std::addressof(function));
+        }
+        std::vector<const Function*> pending_private_functions;
+        const auto retain_private_function = [&](const Function& function) {
+            if (!function.public_definition && used_operand_symbols.emplace(function.msvc_link_name).second)
+                pending_private_functions.push_back(std::addressof(function));
+        };
+        const auto retain_instruction_targets = [&](const Function& function) {
+            for (const auto& instruction : function.instructions) {
+                for (const auto& reference : instruction.references) {
+                    if (reference.kind == ReferenceKind::local_label &&
+                        !public_instruction_addresses.contains(reference.target)) {
+                        if (const auto owner = private_instruction_owners.find(reference.target);
+                            owner != private_instruction_owners.end())
+                            retain_private_function(*owner->second);
+                    } else if (const auto owner = private_functions_by_symbol.find(reference.link_name);
+                               reference.kind != ReferenceKind::external &&
+                               owner != private_functions_by_symbol.end()) {
+                        retain_private_function(*owner->second);
+                    }
+                }
+            }
+        };
+        for (const auto& function : input.functions)
+            if (function.public_definition)
+                retain_instruction_targets(function);
+        for (std::size_t next{}; next < pending_private_functions.size(); ++next)
+            retain_instruction_targets(*pending_private_functions[next]);
         std::size_t switch_table_reference_count{};
         auto remaining_instruction_labels = exported_instruction_labels;
         for (const auto* function_pointer : ordered_functions) {
@@ -1829,6 +2012,13 @@ public:
                                                  "; emitted an assembler error.");
                 } else {
                     code << *rendered << '\n';
+                    const bool fixed_width_relative_branch =
+                        is_relative_branch_mnemonic(rendered_mnemonic) &&
+                        has_direct_relative_branch_operand(*rendered) &&
+                        (local_branch_target || has_resolved_branch_reference(instruction));
+                    if (rendered_mnemonic != "NOP" && !fixed_width_relative_branch)
+                        code << "RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH " << label_for(instruction.address) << ", "
+                             << instruction.bytes.size() << "\n";
                 }
                 for (const auto& reference : rendered_instruction.references) {
                     if (reference.kind == ReferenceKind::local_data)
@@ -2027,6 +2217,17 @@ private:
         return std::ranges::find(branches, value) != branches.end();
     }
 
+    [[nodiscard]] static bool is_relative_branch_mnemonic(std::string_view value) noexcept {
+        return value == "JMP" || value == "JMPQ" || is_conditional_branch(value);
+    }
+
+    [[nodiscard]] static bool has_resolved_branch_reference(const Instruction& instruction) noexcept {
+        return std::ranges::any_of(instruction.references, [](const ResolvedReference& reference) {
+            return reference.kind == ReferenceKind::local_label ||
+                   (reference.kind == ReferenceKind::function && valid_symbol(reference.link_name));
+        });
+    }
+
     [[nodiscard]] static bool is_general_purpose_register(std::string_view value) {
         const auto canonical = canonical_gpr_register(value);
         static constexpr std::array registers{
@@ -2114,7 +2315,8 @@ private:
     }
 
     [[nodiscard]] static bool has_relocatable_instruction_reference(const ResolvedReference& reference) noexcept {
-        return reference.kind != ReferenceKind::external && valid_symbol(reference.link_name);
+        return reference.kind == ReferenceKind::local_label ||
+               (reference.kind != ReferenceKind::external && valid_symbol(reference.link_name));
     }
 
     /// Reuses a proven image-base displacement when a repeated operand has no usable projected reference.
@@ -2279,6 +2481,112 @@ private:
             assembly.replace(0U, operation.size(), equivalent->second);
     }
 
+    /// Returns the MASM qualifier that preserves an encoded direct relative-branch width.
+    [[nodiscard]] static std::string_view relative_branch_width_qualifier(
+        std::string_view normalized_mnemonic, std::size_t instruction_length) noexcept {
+        if (normalized_mnemonic == "JMP" || normalized_mnemonic == "JMPQ") {
+            if (instruction_length == 2U)
+                return " SHORT ";
+            if (instruction_length == 5U)
+                return " NEAR PTR ";
+        } else if (is_conditional_branch(normalized_mnemonic)) {
+            if (instruction_length == 2U)
+                return " SHORT ";
+            if (instruction_length == 6U)
+                return " NEAR PTR ";
+        }
+        return {};
+    }
+
+    /// Distinguishes direct branch operands from register- and memory-indirect branches.
+    [[nodiscard]] static bool has_direct_relative_branch_operand(std::string_view assembly) {
+        const auto operation_end = assembly.find_first_of(" \t");
+        if (operation_end == std::string_view::npos)
+            return false;
+        auto operand = assembly.substr(operation_end);
+        const auto first = operand.find_first_not_of(" \t");
+        if (first == std::string_view::npos)
+            return false;
+        operand.remove_prefix(first);
+        if (operand.find_first_of("[]") != std::string_view::npos)
+            return false;
+        if (operand.starts_with("SHORT "))
+            operand.remove_prefix(6U);
+        else if (operand.starts_with("NEAR PTR "))
+            operand.remove_prefix(9U);
+        return !is_general_purpose_register(operand);
+    }
+
+    [[nodiscard]] static std::optional<std::uint64_t> numeric_relative_branch_value(
+        std::string_view assembly) noexcept {
+        const auto operation_end = assembly.find_first_of(" \t");
+        if (operation_end == std::string_view::npos)
+            return std::nullopt;
+        auto operand = assembly.substr(operation_end);
+        const auto first = operand.find_first_not_of(" \t");
+        if (first == std::string_view::npos)
+            return std::nullopt;
+        operand.remove_prefix(first);
+        if (operand.starts_with("SHORT "))
+            operand.remove_prefix(6U);
+        else if (operand.starts_with("NEAR PTR "))
+            operand.remove_prefix(9U);
+        if (operand.starts_with("0x") || operand.starts_with("0X"))
+            return parse_masm_unsigned_immediate(operand);
+        if (!operand.empty() && (operand.back() == 'h' || operand.back() == 'H'))
+            return parse_masm_unsigned_immediate(operand);
+        if (operand.empty() || !std::ranges::all_of(operand, [](unsigned char character) {
+            return std::isxdigit(character) != 0;
+        }))
+            return std::nullopt;
+        std::uint64_t value{};
+        const auto [end, error] = std::from_chars(operand.data(), operand.data() + operand.size(), value, 16);
+        return error == std::errc{} && end == operand.data() + operand.size()
+                   ? std::optional<std::uint64_t>{value}
+                   : std::nullopt;
+    }
+
+    /// Forces the encoded width even when a direct branch target is a different PROC in the same object.
+    [[nodiscard]] static bool qualify_relative_branch_width(const Instruction& instruction,
+                                                            std::string_view normalized_mnemonic,
+                                                            std::string& assembly) {
+        if (!is_relative_branch_mnemonic(normalized_mnemonic))
+            return false;
+        const auto numeric_target = numeric_relative_branch_value(assembly);
+        const bool has_resolved_link_target = std::ranges::any_of(
+            instruction.references, [&](const ResolvedReference& reference) {
+                if (!valid_symbol(reference.link_name))
+                    return false;
+                if (numeric_target)
+                    return reference.target.offset == *numeric_target;
+                return !instruction.branch_target || reference.target == *instruction.branch_target;
+            });
+        const bool has_local_label_target = std::ranges::any_of(
+            instruction.references, [&](const ResolvedReference& reference) {
+                return reference.kind == ReferenceKind::local_label &&
+                       (!numeric_target || reference.target.offset == *numeric_target);
+            });
+        if (numeric_target && !has_resolved_link_target && !has_local_label_target)
+            return false;
+        // A two-byte branch to a separately linked symbol cannot use a COFF REL8 relocation. The only
+        // relocatable form is the near branch, so let it grow instead of asking MASM to encode SHORT external.
+        const bool short_external_branch = instruction.bytes.size() == 2U && !has_local_label_target &&
+                                           (has_resolved_link_target || (!numeric_target && !instruction.branch_target));
+        const auto qualifier = (has_local_label_target || short_external_branch)
+                                   ? std::string_view{" NEAR PTR "}
+                                   : relative_branch_width_qualifier(normalized_mnemonic, instruction.bytes.size());
+        if (qualifier.empty() || !has_direct_relative_branch_operand(assembly))
+            return false;
+        const auto operation_end = assembly.find_first_of(" \t");
+        const auto operand_start = assembly.find_first_not_of(" \t", operation_end);
+        if (operand_start != std::string::npos &&
+            (assembly.compare(operand_start, 6U, "SHORT ") == 0 ||
+             assembly.compare(operand_start, 9U, "NEAR PTR ") == 0))
+            return true;
+        assembly.replace(operation_end, operand_start - operation_end, qualifier);
+        return true;
+    }
+
     /// Renders a decoded instruction and reports only the identities inserted into its actual operands.
     /// @param instruction Listing instruction and semantic reference candidates.
     /// @param local_branch_target Whether the exact flow target is an instruction in this procedure.
@@ -2332,6 +2640,23 @@ private:
         // Keeping the alias conversion here preserves the real instruction instead of emitting raw bytes.
         if (normalized_mnemonic == "INT3")
             return "INT 3";
+        // MASM may encode an operand-form NOP using a shorter valid form than the original instruction. That shifts
+        // every following label and invalidates metadata whose offsets come from the original function layout.
+        // NOP has no relocation-bearing operands, so emit its captured encoding verbatim to retain its exact extent.
+        if (normalized_mnemonic == "NOP") {
+            if (instruction.bytes.empty())
+                return std::nullopt;
+            std::string encoded{"DB "};
+            for (std::size_t index{}; index < instruction.bytes.size(); ++index) {
+                if (index != 0U)
+                    encoded.push_back(',');
+                auto byte = std::format("{:02X}", instruction.bytes[index]);
+                if (byte.front() >= 'A' && byte.front() <= 'F')
+                    byte.insert(byte.begin(), '0');
+                encoded += byte + 'h';
+            }
+            return encoded;
+        }
         if (local_branch_target && instruction.branch_target) {
             // A direct local call (including recursion) needs a label even if Listing has no named edge.
             // Replace only a concrete direct address token; an indirect call must keep its operand intact.
@@ -2343,9 +2668,18 @@ private:
                     return "CALL" + result.substr(operand_offset);
             } else if (normalized_mnemonic == "JMP" || normalized_mnemonic == "JMPQ" ||
                        is_conditional_branch(normalized_mnemonic)) {
-                return normalized_mnemonic + " " + label_for(*instruction.branch_target);
+                // One recovered function can be emitted as multiple PROC bodies when an address-taken
+                // instruction is captured separately. A same-function edge may therefore cross more than
+                // the 8-bit displacement range even though its original encoding was short. Force a rel32
+                // symbolic branch; the address is still resolved within this object and retains its target.
+                return normalized_mnemonic + " NEAR PTR " + label_for(*instruction.branch_target);
             }
         }
+
+        // A branch to a separately emitted PROC is not a same-function local edge, but MASM can still encode
+        // a symbolic JMP/Jcc as a short branch. Keep a linkable width before references replace the numeric
+        // target with its symbol; local-label references use rel32 because captured blocks can be far apart.
+        static_cast<void>(qualify_relative_branch_width(instruction, normalized_mnemonic, result));
 
         if (normalized_mnemonic == "LEA" && preferred_image_base != 0U &&
             std::ranges::any_of(instruction.references, [preferred_image_base](const ResolvedReference& reference) {

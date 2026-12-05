@@ -90,6 +90,36 @@ TEST(MasmMaterialization, ConvertsCapturedListingRowsAndIndexesInstructions) {
     EXPECT_EQ(reference_addresses, (std::vector<core::Address>{entry, local_target}));
 }
 
+TEST(MasmMaterializationService, FindsMissingInstructionBytesOnlyInsideOneFunctionBodyRange) {
+    const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+    core::FunctionSnapshot selected;
+    selected.key = core::FunctionKey{core::EntityId{"fn.layout"}, entry};
+    selected.body.add({entry, core::Address{entry.space, entry.offset + 5U}});
+
+    masm::Input input;
+    input.implementation_relative_path = "functions/layout/layout.cpp";
+    masm::Function function;
+    function.entity_id = "fn.layout";
+    function.instructions = {
+        {entry, {0x55U, 0x48U}, "PUSH RBP", std::nullopt, {}},
+        {{entry.space, entry.offset + 5U}, {0xC3U}, "RET", std::nullopt, {}},
+    };
+    input.functions.push_back(std::move(function));
+
+    const auto gaps = masm::MaterializationService::find_instruction_gaps(input, std::array{selected});
+
+    ASSERT_EQ(gaps.size(), 1U);
+    EXPECT_EQ(gaps.front().function_index, 0U);
+    EXPECT_EQ(gaps.front().start, (core::Address{entry.space, entry.offset + 2U}));
+    EXPECT_EQ(gaps.front().end_exclusive, (core::Address{entry.space, entry.offset + 5U}));
+
+    selected.body = {};
+    selected.body.add({entry, core::Address{entry.space, entry.offset + 1U}});
+    selected.body.add({core::Address{entry.space, entry.offset + 5U},
+                       core::Address{entry.space, entry.offset + 5U}});
+    EXPECT_TRUE(masm::MaterializationService::find_instruction_gaps(input, std::array{selected}).empty());
+}
+
 TEST(MasmMaterializationService, UsesUnalignedVectorMovesForStackMemoryOperands) {
     auto input = mixed_input();
     auto& instructions = input.functions.front().instructions;
@@ -109,6 +139,137 @@ TEST(MasmMaterializationService, UsesUnalignedVectorMovesForStackMemoryOperands)
     EXPECT_NE(output->content.find("MOVUPS XMM0, XMMWORD PTR [RBP-20h]"), std::string::npos);
     EXPECT_NE(output->content.find("MOVAPS XMM2, XMMWORD PTR [RDI+20h]"), std::string::npos);
     EXPECT_NE(output->content.find("MOVAPS XMM1, XMM0"), std::string::npos);
+}
+
+TEST(MasmMaterializationService, PreservesDecodedByteLengthForNopPadding) {
+    struct NopEncoding final {
+        std::vector<std::uint8_t> bytes;
+        std::string_view assembly;
+        std::string_view expected_db;
+    };
+    const std::array encodings{
+        NopEncoding{{0x90U}, "NOP", "DB 90h"},
+        NopEncoding{{0x0FU, 0x1FU, 0x00U}, "NOP DWORD PTR [RAX]", "DB 0Fh,1Fh,00h"},
+        NopEncoding{{0x0FU, 0x1FU, 0x80U, 0x00U, 0x00U, 0x00U, 0x00U},
+                    "NOP DWORD PTR [RAX]", "DB 0Fh,1Fh,80h,00h,00h,00h,00h"},
+        NopEncoding{{0x66U, 0x0FU, 0x1FU, 0x84U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U},
+                    "NOP WORD PTR [RAX+RAX]", "DB 66h,0Fh,1Fh,84h,00h,00h,00h,00h,00h"},
+    };
+    const core::AddressSpaceId ram{"ram"};
+    const masm::MaterializationService service;
+
+    for (const auto& encoding : encodings) {
+        masm::Input input;
+        input.implementation_relative_path = "functions/nop_padding/nop_padding.cpp";
+        masm::Function function;
+        function.entity_id = "fn.nop_padding";
+        function.display_name = "nop_padding";
+        function.msvc_link_name = "?nop_padding@@YAXXZ";
+        const core::Address entry{ram, 0x140001000U};
+        function.instructions = {
+            {entry, encoding.bytes, std::string{encoding.assembly}, std::nullopt, {}},
+            {{ram, entry.offset + encoding.bytes.size()}, {0xC3U}, "RET", std::nullopt, {}},
+        };
+        input.functions.push_back(std::move(function));
+
+        const auto output = service.materialize(input);
+
+        ASSERT_TRUE(output) << output.error().message;
+        EXPECT_NE(output->content.find("RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH MACRO"), std::string::npos);
+        const auto emitted_nop = output->content.find(encoding.expected_db);
+        ASSERT_NE(emitted_nop, std::string::npos) << output->content;
+        const auto following_instruction = output->content.find(
+            "L_ram_" + std::format("{:x}", entry.offset + encoding.bytes.size()) + ":\nRET", emitted_nop);
+        EXPECT_NE(following_instruction, std::string::npos);
+        EXPECT_EQ(output->content.find("NOP DWORD PTR"), std::string::npos);
+    }
+}
+
+TEST(MasmMaterializationService, GuardsAssemblerRelaxationAndRedundantPrefixLengths) {
+    auto input = mixed_input();
+    auto& function = input.functions.front();
+    const auto space = function.instructions.front().address.space;
+    function.instructions = {
+        {{space, 0x140001000U}, {0x40U, 0x55U}, "PUSH RBP", std::nullopt, {}},
+        {{space, 0x140001002U}, {0x0FU, 0x87U, 0x02U, 0x00U, 0x00U, 0x00U}, "JA 140001008h",
+         core::Address{space, 0x140001008U}, {}},
+        {{space, 0x140001008U}, {0xC3U}, "RET", std::nullopt, {}},
+    };
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("PUSH RBP\nRECODE_MASM_PRESERVE_INSTRUCTION_LENGTH L_ram_140001000, 2"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("JA NEAR PTR L_ram_140001008\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH L_ram_140001002, 6"),
+              std::string::npos);
+}
+
+TEST(MasmMaterializationService, PreservesNearBranchWidthForCrossFunctionTargets) {
+    const core::AddressSpaceId ram{"ram"};
+    const core::Address source{ram, 0x140001000U};
+    const core::Address conditional_target{ram, 0x140002000U};
+    const core::Address jump_target{ram, 0x140003000U};
+    masm::Input input;
+    input.implementation_relative_path = "functions/branch_widths.cpp";
+
+    masm::Function function;
+    function.entity_id = "fn.branch_widths";
+    function.display_name = "branch_widths";
+    function.msvc_link_name = "?branch_widths@@YAXXZ";
+    function.instructions = {
+        {source, {0x0FU, 0x85U, 0xFAU, 0x0FU, 0x00U, 0x00U}, "JNZ 140002000h", conditional_target,
+         {{conditional_target, masm::ReferenceKind::function, "fn.conditional_target",
+           "?conditional_target@@YAXXZ"}}},
+        {{ram, source.offset + 6U}, {0xE9U, 0xFAU, 0x1FU, 0x00U, 0x00U}, "JMP 140003000h", jump_target,
+         {{jump_target, masm::ReferenceKind::function, "fn.jump_target", "?jump_target@@YAXXZ"}}},
+        {{ram, source.offset + 11U}, {0xC3U}, "RET", std::nullopt, {}},
+    };
+    input.functions.push_back(std::move(function));
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("JNZ NEAR PTR ?conditional_target@@YAXXZ\n"), std::string::npos);
+    EXPECT_NE(output->content.find("JMP NEAR PTR ?jump_target@@YAXXZ\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH L_ram_140001000, 6"),
+              std::string::npos);
+    EXPECT_EQ(output->content.find("RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH L_ram_140001006, 5"),
+              std::string::npos);
+}
+
+TEST(MasmMaterializationService, WidensShortBranchesToSeparatelyLinkedSymbols) {
+    const core::AddressSpaceId ram{"ram"};
+    const core::Address source{ram, 0x140001000U};
+    const core::Address jump_target{ram, 0x140002000U};
+    const core::Address conditional_target{ram, 0x140003000U};
+    masm::Input input;
+    input.implementation_relative_path = "functions/short_external_branches.cpp";
+
+    masm::Function function;
+    function.entity_id = "fn.short_external_branches";
+    function.display_name = "short_external_branches";
+    function.msvc_link_name = "?short_external_branches@@YAXXZ";
+    function.instructions = {
+        {source, {0xEBU, 0xFEU}, "JMP 140002000h", std::nullopt,
+         {{jump_target, masm::ReferenceKind::function, "fn.jump_target", "?jump_target@@YAXXZ"}}},
+        {{ram, source.offset + 2U}, {0x75U, 0xFEU}, "JNZ 140003000h", std::nullopt,
+         {{conditional_target, masm::ReferenceKind::function, "fn.conditional_target",
+           "?conditional_target@@YAXXZ"}}},
+        {{ram, source.offset + 4U}, {0xC3U}, "RET", std::nullopt, {}},
+    };
+    input.functions.push_back(std::move(function));
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("JMP NEAR PTR ?jump_target@@YAXXZ\n"), std::string::npos);
+    EXPECT_NE(output->content.find("JNZ NEAR PTR ?conditional_target@@YAXXZ\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH L_ram_140001000, 2"),
+              std::string::npos);
+    EXPECT_EQ(output->content.find("RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH L_ram_140001002, 2"),
+              std::string::npos);
 }
 
 TEST(MasmMaterialization, RejectsUnknownInstructionTextInsteadOfEmittingInvalidMasm) {
@@ -288,6 +449,52 @@ TEST(MasmMaterializationService, TreatsDirectBranchAsLocalOnlyWhenTargetIsInTheS
     EXPECT_TRUE(masm::MaterializationService::is_local_branch_target(input, locations, source, target));
 }
 
+TEST(MasmMaterializationService, ExportsCapturedCrossProcedureBranchTargets) {
+    const core::AddressSpaceId ram{"ram"};
+    const core::Address source{ram, 0x140001000U};
+    const core::Address target{ram, source.offset + 0x81U};
+    masm::Input input;
+    input.implementation_relative_path = "functions/cross-proc-branch.cpp";
+    masm::Function source_function;
+    source_function.entity_id = "fn.source";
+    source_function.msvc_link_name = "?source@@YAXXZ";
+    source_function.instructions.push_back({source, {0xebU, 0x7fU}, "JMP 140001081h", target, {}});
+    source_function.instructions.front().references.push_back(
+        {target, masm::ReferenceKind::local_label, {}, {}});
+    input.functions.push_back(std::move(source_function));
+
+    masm::Function filler_function;
+    filler_function.entity_id = "fn.filler";
+    filler_function.msvc_link_name = "?filler@@YAXXZ";
+    for (std::uint64_t index{}; index < 200U; ++index)
+        filler_function.instructions.push_back(
+            {{ram, 0x140002000U + index}, {0x90U}, "NOP", std::nullopt, {}});
+    filler_function.instructions.push_back({{ram, 0x1400020C8U}, {0xC3U}, "RET", std::nullopt, {}});
+    input.functions.push_back(std::move(filler_function));
+
+    masm::Function target_function;
+    target_function.entity_id = "fn.target";
+    target_function.msvc_link_name = "__recode_target";
+    target_function.public_definition = false;
+    target_function.instructions.push_back({target, {0xc3U}, "RET", {}, {}});
+    input.functions.push_back(std::move(target_function));
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    const std::string target_label{"L_ram_140001081"};
+    EXPECT_NE(output->content.find(target_label + "::"), std::string::npos);
+    EXPECT_NE(output->content.find("JMP NEAR PTR " + target_label), std::string::npos);
+    EXPECT_EQ(output->content.find("JMP SHORT " + target_label), std::string::npos);
+    EXPECT_EQ(output->content.find("RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH L_ram_140001000, 2"),
+              std::string::npos);
+    EXPECT_EQ(output->content.find("JMP 140002000h"), std::string::npos);
+    EXPECT_NE(output->content.find("__recode_target PROC PRIVATE"), std::string::npos);
+    EXPECT_EQ(output->content.find(".ERR <Unresolved MASM reference at 0x140001000 to 0x140002000>"),
+              std::string::npos);
+    EXPECT_TRUE(output->compile_ready);
+}
+
 TEST(MasmMaterializationService, RejectsStaleInstructionReferenceLocations) {
     const core::Address source{core::AddressSpaceId{"ram"}, 0x140001000U};
     masm::Input input;
@@ -336,7 +543,7 @@ TEST(MasmMaterialization, EmitsFunctionAndReferencesCppGlobalWithoutDefiningIt) 
     EXPECT_NE(output->content.find("L_ram_140001000:"), std::string::npos);
     EXPECT_EQ(output->content.find("branch target"), std::string::npos);
     EXPECT_EQ(output->content.find("unresolved reference"), std::string::npos);
-    EXPECT_NE(output->content.find("JZ L_ram_140001000"), std::string::npos);
+    EXPECT_NE(output->content.find("JZ NEAR PTR L_ram_140001000"), std::string::npos);
     EXPECT_NE(output->content.find("CALL ?beta@@YAXXZ"), std::string::npos);
     EXPECT_NE(output->content.find("MOV ECX, DWORD PTR [?g_health@@3HA]"), std::string::npos);
     EXPECT_NE(output->content.find("EXTERN ?g_health@@3HA:BYTE"), std::string::npos);
@@ -344,8 +551,13 @@ TEST(MasmMaterialization, EmitsFunctionAndReferencesCppGlobalWithoutDefiningIt) 
     EXPECT_EQ(output->content.find("?g_health@@3HA LABEL BYTE"), std::string::npos);
     EXPECT_NE(output->content.find("MOV EAX, 2Ah"), std::string::npos);
     EXPECT_NE(output->content.find("RET\n"), std::string::npos);
-    EXPECT_NE(output->content.find("; ns::beta\nCALL ?beta@@YAXXZ\n\n"), std::string::npos);
-    EXPECT_NE(output->content.find("; ns::g_health\nMOV ECX, DWORD PTR [?g_health@@3HA]\n\n"), std::string::npos);
+    EXPECT_NE(output->content.find(
+                  "; ns::beta\nCALL ?beta@@YAXXZ\nRECODE_MASM_PRESERVE_INSTRUCTION_LENGTH L_ram_140001007, 5\n\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find(
+                  "; ns::g_health\nMOV ECX, DWORD PTR [?g_health@@3HA]\n"
+                  "RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH L_ram_14000100c, 6\n\n"),
+              std::string::npos);
     EXPECT_EQ(output->content.find("=> ?beta@@YAXXZ"), std::string::npos);
     EXPECT_EQ(output->content.find("=> ?g_health@@3HA"), std::string::npos);
     EXPECT_NE(output->content.find("EXTERN ?beta@@YAXXZ:PROC\nEXTERN ?g_health@@3HA:BYTE\n\n\n\n; Generated MASM companion"),
@@ -390,7 +602,7 @@ TEST(MasmMaterialization, RelocatesDirectTailJumpToResolvedFunctionSymbol) {
     const auto output = masm::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_NE(output->content.find("JMP ?beta@@YAXXZ"), std::string::npos);
+    EXPECT_NE(output->content.find("JMP NEAR PTR ?beta@@YAXXZ"), std::string::npos);
     EXPECT_EQ(output->content.find("JMP 140001100h"), std::string::npos);
     EXPECT_NE(output->content.find("EXTERN ?beta@@YAXXZ:PROC"), std::string::npos);
 }
@@ -1030,7 +1242,10 @@ TEST(MasmMaterialization, WritesEachReferenceAnnotationOnItsOwnBoundedLine) {
         begin = end + 1U;
     }
     EXPECT_LE(maximum_line_length, 512U);
-    EXPECT_NE(output->content.find("; external_target\n; ns::beta\nCALL ?beta@@YAXXZ\n\n"), std::string::npos);
+    EXPECT_NE(output->content.find(
+                  "; external_target\n; ns::beta\nCALL ?beta@@YAXXZ\n"
+                  "RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH L_ram_140001007, 5\n\n"),
+              std::string::npos);
 }
 
 /// A computed call may have both a static analysis flow edge and a real memory operand. Only the pointer
@@ -1047,7 +1262,10 @@ TEST(MasmMaterialization, DeclaresOnlyReferencesUsedByActualOperands) {
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_NE(output->content.find("CALL QWORD PTR [?callback@@3P6AXXZEA]"), std::string::npos);
     EXPECT_NE(output->content.find("EXTERN ?callback@@3P6AXXZEA:BYTE"), std::string::npos);
-    EXPECT_NE(output->content.find("; ns::beta\nCALL QWORD PTR [?callback@@3P6AXXZEA]\n\n"), std::string::npos);
+    EXPECT_NE(output->content.find(
+                  "; ns::beta\nCALL QWORD PTR [?callback@@3P6AXXZEA]\n"
+                  "RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH L_ram_140001007, 5\n\n"),
+              std::string::npos);
     EXPECT_EQ(output->content.find("EXTERN ?beta@@YAXXZ"), std::string::npos);
 }
 
@@ -1092,7 +1310,7 @@ TEST(MasmMaterialization, EmitsListingMnemonicsAndConvertsListingNumericSyntax) 
 
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_NE(output->content.find("MOV qword ptr [RSP + 0F8h], RBX"), std::string::npos);
-    EXPECT_NE(output->content.find("JZ L_ram_140001000"), std::string::npos);
+    EXPECT_NE(output->content.find("JZ NEAR PTR L_ram_140001000"), std::string::npos);
     EXPECT_NE(output->content.find("CALL ?beta@@YAXXZ"), std::string::npos);
     EXPECT_NE(output->content.find("MOV ECX, DWORD PTR [?g_health@@3HA]"), std::string::npos);
     EXPECT_EQ(output->content.find("; MOV qword ptr"), std::string::npos);
@@ -2751,6 +2969,50 @@ TEST(MasmMaterializationService, CapturesAddressTakenBodiesWithInternalCondition
     EXPECT_TRUE(service.address_taken_code_target_transfer_targets(*captured).empty());
 }
 
+TEST(MasmMaterializationService, FindsOnlyUnmaterializedDirectBranchTargets) {
+    const core::AddressSpaceId space{"ram"};
+    const core::Address branch_source{space, 0x140001000U};
+    const core::Address missing_target{space, 0x140001008U};
+    const core::Address captured_target{space, 0x140001100U};
+    const core::Address call_target{space, 0x140001300U};
+
+    masm::Input input;
+    masm::Function source_function;
+    source_function.entity_id = "function.source";
+    source_function.instructions.push_back(
+        {branch_source, {0x73U, 0x06U}, "JNC 140001008h", missing_target, {}});
+    source_function.instructions.push_back(
+        {{space, branch_source.offset + 2U}, {0xEBU, 0x0CU}, "JMP 140001100h", captured_target, {}});
+    source_function.instructions.push_back(
+        {{space, branch_source.offset + 4U}, {0xFFU, 0xE0U}, "JMP RAX", std::nullopt, {}});
+    source_function.instructions.push_back(
+        {{space, branch_source.offset + 6U}, {0xE8U, 0U, 0U, 0U, 0U}, "CALL 140001300h", call_target, {}});
+    source_function.instructions.push_back(
+        {{space, branch_source.offset + 11U}, {0xEBU, 0xF3U}, "JMP 140001000h", branch_source, {}});
+    input.functions.push_back(std::move(source_function));
+
+    masm::Function captured_function;
+    captured_function.entity_id = "function.captured";
+    captured_function.instructions.push_back(
+        {captured_target, {0xC3U}, "RET", std::nullopt, {}});
+    input.functions.push_back(std::move(captured_function));
+
+    EXPECT_EQ(masm::unmaterialized_direct_branch_targets(input),
+              (std::vector<core::Address>{missing_target}));
+    const auto synthesized_references = masm::direct_branch_references(input.functions.front());
+    ASSERT_EQ(synthesized_references.size(), 3U);
+    EXPECT_EQ(synthesized_references[0].source, branch_source);
+    EXPECT_EQ(synthesized_references[0].target, missing_target);
+    EXPECT_EQ(synthesized_references[0].kind, core::ReferenceKind::conditional_jump);
+    EXPECT_EQ(synthesized_references[1].target, captured_target);
+    EXPECT_EQ(synthesized_references[1].kind, core::ReferenceKind::unconditional_jump);
+    EXPECT_EQ(synthesized_references[2].target, branch_source);
+    EXPECT_EQ(synthesized_references[2].kind, core::ReferenceKind::unconditional_jump);
+    EXPECT_EQ(masm::direct_branch_reference_kind("loop 140001008h"),
+              core::ReferenceKind::conditional_jump);
+    EXPECT_EQ(masm::direct_branch_reference_kind("CALL 140001300h"), std::nullopt);
+}
+
 TEST(MasmMaterializationService, CapturesAddressTakenCaseBlocksThroughTheirTerminalJump) {
     const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
     core::contracts::ListingQueryRecord load;
@@ -2965,8 +3227,8 @@ TEST(MasmMaterializationService, RejectsIncompleteSwitchBodyPrefixWithoutTermina
 TEST(MasmMaterializationService, CapturesAddressTakenBodiesWithinTheBoundedInstructionLimit) {
     const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
     std::vector<core::contracts::ListingQueryRecord> records;
-    records.reserve(41U);
-    for (std::size_t index{}; index < 40U; ++index) {
+    records.reserve(81U);
+    for (std::size_t index{}; index < 80U; ++index) {
         core::contracts::ListingQueryRecord instruction;
         instruction.instruction.key.address = {first.space, first.offset + index};
         instruction.instruction.length = 1U;
@@ -2976,7 +3238,7 @@ TEST(MasmMaterializationService, CapturesAddressTakenBodiesWithinTheBoundedInstr
         records.push_back(std::move(instruction));
     }
     core::contracts::ListingQueryRecord return_instruction;
-    return_instruction.instruction.key.address = {first.space, first.offset + 40U};
+    return_instruction.instruction.key.address = {first.space, first.offset + 80U};
     return_instruction.instruction.length = 1U;
     return_instruction.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xC3U}};
     return_instruction.instruction.mnemonic = "RET";
@@ -2992,7 +3254,7 @@ TEST(MasmMaterializationService, CapturesAddressTakenBodiesWithinTheBoundedInstr
 
     ASSERT_TRUE(captured);
     ASSERT_EQ(captured->function.instructions.size(), records.size());
-    EXPECT_EQ(captured->function.instructions.back().address.offset, first.offset + 40U);
+    EXPECT_EQ(captured->function.instructions.back().address.offset, first.offset + 80U);
 }
 
 TEST(MasmReferenceResolver, ResolvesExactlyOnePastFunctionBodyAsAnEntryRelativeAddend) {
@@ -3081,8 +3343,8 @@ TEST(MasmCapturePolicy, PublishesExplicitBoundedCaptureBudgets) {
     EXPECT_EQ(masm::capture_limits.instructions, 25'000U);
     EXPECT_EQ(masm::capture_limits.instruction_bytes, 2U * 1024U * 1024U);
     EXPECT_EQ(masm::capture_limits.references, 8'192U);
-    EXPECT_EQ(masm::capture_limits.address_taken_code_target_instructions, 64U);
-    EXPECT_EQ(masm::capture_limits.address_taken_code_target_bytes, 64U * 15U);
+    EXPECT_EQ(masm::capture_limits.address_taken_code_target_instructions, 512U);
+    EXPECT_EQ(masm::capture_limits.address_taken_code_target_bytes, 4U * 1024U);
     EXPECT_EQ(masm::capture_limits.types, 16'384U);
     EXPECT_EQ(masm::capture_limits.read_only_data_bytes, 16U * 1024U * 1024U);
     EXPECT_EQ(masm::capture_limits.read_only_data_range_bytes, 64U * 1024U);

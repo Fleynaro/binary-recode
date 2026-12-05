@@ -328,6 +328,12 @@ core::Result<detail::AddressTakenCodeTargetListingCapture> detail::capture_addre
     capture.decoded = masm::address_taken_code_target_listing_has_terminal(capture.records, address);
     capture.rejected_decode = !capture.decoded;
     capture.matched_existing_listing_prefix = matched_existing_listing_prefix;
+    if (capture.rejected_decode && capture.decode_failure_reason.empty()) {
+        capture.decode_failure_address = capture.records.empty()
+            ? std::optional<core::Address>{address}
+            : std::optional<core::Address>{capture.records.back().instruction.key.address};
+        capture.decode_failure_reason = "address_taken_target_instruction_limit_reached_without_terminal_flow";
+    }
     return capture;
 }
 
@@ -738,6 +744,134 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                    listing_capture.error().message};
     instruction_count = listing_capture->instruction_count;
     instruction_bytes = listing_capture->instruction_byte_count;
+    std::vector<core::Reference> recovered_layout_references;
+    std::size_t layout_gap_byte_count{};
+    std::size_t layout_gap_instruction_count{};
+    std::size_t layout_gap_event_count{};
+    std::optional<telemetry::Span> layout_span{std::in_place,
+        "source.file.masm.instruction_layout_recovery", telemetry::current_operation_id(),
+        telemetry::SpanKind::internal, "source"};
+    layout_span->attribute("recode.source.masm.path", source_file.relative_path);
+    const auto instruction_gaps = materialization_service.find_instruction_gaps(input, functions);
+    layout_span->attribute("recode.source.masm.gap_candidate_count",
+                           static_cast<std::int64_t>(instruction_gaps.size()));
+    std::vector<core::MemoryRegion> cached_executable_regions;
+    const auto fail_layout_recovery = [&](std::string message) -> void {
+        layout_span->attribute("recode.source.masm.gap_recovered_count",
+                               static_cast<std::int64_t>(layout_gap_event_count));
+        layout_span->attribute("recode.source.masm.gap_recovered_bytes",
+                               static_cast<std::int64_t>(layout_gap_byte_count));
+        layout_span->attribute("recode.source.masm.gap_recovered_instruction_count",
+                               static_cast<std::int64_t>(layout_gap_instruction_count));
+        layout_span->fail(core::Error::make(core::DiagnosticCode::unsupported, message),
+                          "instruction_layout_gap_recovery_failed");
+        throw RpcError{-32001, std::move(message)};
+    };
+    for (const auto& gap : instruction_gaps) {
+        if (gap.function_index >= input.functions.size() || gap.function_index >= functions.size() ||
+            gap.start.space != gap.end_exclusive.space || gap.start.offset >= gap.end_exclusive.offset)
+            fail_layout_recovery("A captured MASM instruction gap has invalid function or address bounds.");
+        const auto gap_bytes = static_cast<std::size_t>(gap.end_exclusive.offset - gap.start.offset);
+        if (gap_bytes > masm::capture_limits.code_gap_bytes)
+            fail_layout_recovery(std::format(
+                "Cannot preserve MASM instruction layout for {}: uncovered executable interval {}:0x{:x}-0x{:x} "
+                "exceeds the {}-byte bounded decoder budget.",
+                input.functions[gap.function_index].entity_id, gap.start.space.name(), gap.start.offset,
+                gap.end_exclusive.offset, masm::capture_limits.code_gap_bytes));
+
+        auto region = std::ranges::find_if(cached_executable_regions, [&](const core::MemoryRegion& candidate) {
+            return candidate.range.start.space == gap.start.space && candidate.range.contains(gap.start) &&
+                   candidate.range.contains(core::Address{gap.end_exclusive.space, gap.end_exclusive.offset - 1U});
+        });
+        if (region == cached_executable_regions.end()) {
+            const auto mapped = project_provider.memory_region_at(gap.start);
+            if (!mapped)
+                fail_layout_recovery("Unable to resolve the mapped region for MASM instruction gap at " +
+                                     gap.start.space.name() + ":0x" + std::format("{:x}", gap.start.offset) +
+                                     ": " + mapped.error().message);
+            if (!*mapped || !(**mapped).initialized || !(**mapped).permissions.executable ||
+                !(**mapped).range.contains(
+                    core::Address{gap.end_exclusive.space, gap.end_exclusive.offset - 1U}))
+                fail_layout_recovery("Cannot preserve MASM instruction layout across an unmapped or non-executable "
+                                     "gap at " + gap.start.space.name() + ":0x" +
+                                     std::format("{:x}", gap.start.offset));
+            cached_executable_regions.push_back(**mapped);
+            region = std::prev(cached_executable_regions.end());
+        }
+
+        const auto decoded_gap = detail::capture_address_taken_code_target_listing(
+            project_provider, gap.start, *region, {}, gap.end_exclusive, input.preferred_image_base);
+        if (!decoded_gap)
+            fail_layout_recovery("Unable to decode the original executable bytes in MASM instruction gap at " +
+                                 gap.start.space.name() + ":0x" + std::format("{:x}", gap.start.offset) +
+                                 ": " + decoded_gap.error().message);
+        if (!decoded_gap->decoded || decoded_gap->rejected_decode)
+            fail_layout_recovery("Cannot preserve MASM instruction layout because executable bytes at " +
+                                 gap.start.space.name() + ":0x" + std::format("{:x}", gap.start.offset) +
+                                 " do not decode completely to the next captured instruction.");
+        const auto validated_gap = materialization_service.capture_function_instruction_gap(
+            decoded_gap->records, gap.start, gap.end_exclusive,
+            "masm.instruction_layout_gap." + gap.start.space.name() + ":" +
+                std::format("{:x}", gap.start.offset),
+            masm::local_function_link_name(gap.start, "instruction-layout-gap"));
+        if (!validated_gap)
+            fail_layout_recovery("Decoded MASM instruction gap at " + gap.start.space.name() + ":0x" +
+                                 std::format("{:x}", gap.start.offset) +
+                                 " is not a complete, supported instruction sequence.");
+        if (decoded_gap->records.size() > masm::capture_limits.instructions -
+                                               std::min(instruction_count, masm::capture_limits.instructions))
+            fail_layout_recovery("Recovered MASM instruction gaps exceed the per-file instruction budget.");
+        if (gap_bytes > masm::capture_limits.instruction_bytes -
+                            std::min(instruction_bytes, masm::capture_limits.instruction_bytes))
+            fail_layout_recovery("Recovered MASM instruction gaps exceed the per-file byte budget.");
+
+        for (const auto& row : decoded_gap->records) {
+            if (has_unknown_masm_instruction_text(row.instruction))
+                fail_layout_recovery("The decoder returned UNKNOWN MASM text inside instruction gap at " +
+                                     row.instruction.key.address.space.name() + ":0x" +
+                                     std::format("{:x}", row.instruction.key.address.offset));
+            const auto appended = materialization_service.append_listing_instruction(
+                input, functions, gap.function_index, row, instruction_locations, reference_addresses);
+            if (!appended)
+                fail_layout_recovery("Unable to add a decoded MASM instruction gap to its function: " +
+                                     appended.error().message);
+        }
+        for (const auto& reference : decoded_gap->decoded_operand_references)
+            recovered_layout_references.push_back(reference);
+        recovered_layout_references.insert(recovered_layout_references.end(),
+                                           validated_gap->control_references.begin(),
+                                           validated_gap->control_references.end());
+        instruction_count += decoded_gap->records.size();
+        instruction_bytes += gap_bytes;
+        layout_gap_byte_count += gap_bytes;
+        layout_gap_instruction_count += decoded_gap->records.size();
+        ++layout_gap_event_count;
+        if (layout_span && layout_gap_event_count <= masm::capture_limits.diagnostic_events) {
+            const std::array fields{
+                telemetry::Field{"recode.source.masm.gap_start", std::format("{}:0x{:x}", gap.start.space.name(),
+                                                                               gap.start.offset)},
+                telemetry::Field{"recode.source.masm.gap_end_exclusive",
+                                 std::format("{}:0x{:x}", gap.end_exclusive.space.name(),
+                                             gap.end_exclusive.offset)},
+                telemetry::Field{"recode.source.masm.gap_bytes", static_cast<std::int64_t>(gap_bytes)},
+                telemetry::Field{"recode.source.masm.gap_instruction_count",
+                                 static_cast<std::int64_t>(decoded_gap->records.size())}};
+            layout_span->event("instruction_gap_decoded", fields);
+        }
+    }
+    if (!instruction_gaps.empty())
+        materialization_service.order_captured_instructions(input, instruction_locations);
+    std::ranges::sort(reference_addresses);
+    reference_addresses.erase(std::unique(reference_addresses.begin(), reference_addresses.end()),
+                              reference_addresses.end());
+    layout_span->attribute("recode.source.masm.gap_recovered_count",
+                           static_cast<std::int64_t>(layout_gap_event_count));
+    layout_span->attribute("recode.source.masm.gap_recovered_bytes",
+                           static_cast<std::int64_t>(layout_gap_byte_count));
+    layout_span->attribute("recode.source.masm.gap_recovered_instruction_count",
+                           static_cast<std::int64_t>(layout_gap_instruction_count));
+    layout_span->result(instruction_gaps.empty() ? "no_instruction_gaps" : "instruction_gaps_decoded");
+    layout_span.reset();
     instruction_capture_span->attribute("recode.source.masm.function_count", static_cast<std::int64_t>(functions.size()));
     instruction_capture_span->attribute("recode.source.masm.body_range_count",
                                         static_cast<std::int64_t>(listing_capture->body_range_count));
@@ -792,7 +926,37 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         throw RpcError{-32001, "Unable to capture bounded MASM references: " + reference_capture.error().message};
     references_by_address = std::move(reference_capture->references_by_address);
     auto reference_target_ids = std::move(reference_capture->target_entity_ids);
-    const auto captured_references = reference_capture->reference_count;
+    for (auto& reference : recovered_layout_references) {
+        auto& destination = references_by_address[reference.source];
+        if (std::ranges::none_of(destination, [&](const core::Reference& existing) {
+                return existing.target == reference.target && existing.kind == reference.kind &&
+                       existing.operand_index == reference.operand_index;
+            }))
+            destination.push_back(std::move(reference));
+    }
+    std::size_t synthesized_direct_branch_reference_count{};
+    const auto append_direct_branch_references = [&](std::span<const masm::Function> functions) {
+        std::vector<core::Address> targets;
+        for (const auto& function : functions) {
+            for (auto& reference : masm::direct_branch_references(function)) {
+                auto& destination = references_by_address[reference.source];
+                if (std::ranges::any_of(destination, [&](const core::Reference& existing) {
+                        return !existing.external && existing.target == reference.target &&
+                               existing.kind == reference.kind;
+                    }))
+                    continue;
+                targets.push_back(*reference.target);
+                destination.push_back(std::move(reference));
+                ++synthesized_direct_branch_reference_count;
+            }
+        }
+        std::ranges::sort(targets);
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+        return targets;
+    };
+    static_cast<void>(append_direct_branch_references(input.functions));
+    std::size_t captured_references = reference_capture->reference_count + recovered_layout_references.size() +
+                                      synthesized_direct_branch_reference_count;
 
     // Imported and analyzed references often store only a target address. Resolve those addresses through the
     // indexed symbol projection so absolute listing operands such as [140017AB4h] become linker symbols instead of
@@ -1325,7 +1489,20 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                  static_cast<std::int64_t>(recursive_switch_table_candidate_count));
     switch_table_span->result("switch_tables_resolved");
     switch_table_span.reset();
+    const auto previous_synthesized_branch_reference_count = synthesized_direct_branch_reference_count;
+    auto newly_referenced_branch_targets = append_direct_branch_references(input.functions);
+    captured_references += synthesized_direct_branch_reference_count - previous_synthesized_branch_reference_count;
+    if (!newly_referenced_branch_targets.empty()) {
+        reference_target_addresses.insert(reference_target_addresses.end(), newly_referenced_branch_targets.begin(),
+                                          newly_referenced_branch_targets.end());
+        auto recovered_regions = capture_regions(newly_referenced_branch_targets);
+        target_memory_regions.merge(recovered_regions);
+    }
+    // Include direct branches from every captured body in the same bounded target-closure walk. A switch-case
+    // block can branch to another unowned basic block that is neither a table entry nor an LEA-addressed target.
     std::set<core::Address> address_taken_code_candidates;
+    const auto unmaterialized_branch_targets = masm::unmaterialized_direct_branch_targets(input);
+    address_taken_code_candidates.insert(unmaterialized_branch_targets.begin(), unmaterialized_branch_targets.end());
     for (const auto& [source_address, references] : references_by_address) {
         const auto locations = instruction_locations.find(source_address);
         if (locations == instruction_locations.end())
@@ -1502,6 +1679,12 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                            existing.kind == reference.kind;
                 }))
                 code_references.push_back(reference);
+        for (auto& reference : masm::direct_branch_references(captured->function))
+            if (std::ranges::none_of(code_references, [&](const core::Reference& existing) {
+                    return existing.source == reference.source && existing.target == reference.target &&
+                           existing.kind == reference.kind;
+                }))
+                code_references.push_back(std::move(reference));
         for (const auto& reference : code_references) {
             references_by_address[reference.source].push_back(reference);
             if (reference.target) {
@@ -2294,9 +2477,12 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             if (source_materialization::is_stack_or_register_masm_reference(reference))
                 continue;
             const auto target_address = reference.target.value_or(address);
-            const bool local_branch = masm::is_function_reference(reference.kind) && reference.target &&
-                masm::MaterializationService::is_local_branch_target(
-                    input, instruction_locations, address, *reference.target);
+            const bool local_branch = reference.target && masm::is_function_reference(reference.kind) &&
+                (masm::MaterializationService::is_local_branch_target(
+                     input, instruction_locations, address, *reference.target) ||
+                 ((reference.kind == core::ReferenceKind::unconditional_jump ||
+                   reference.kind == core::ReferenceKind::conditional_jump) &&
+                  instruction_locations.contains(*reference.target)));
             const auto local_read_only = !local_branch && reference.target &&
                     copy_read_edges.contains({address, *reference.target})
                 ? local_read_only_labels.find(*reference.target)
