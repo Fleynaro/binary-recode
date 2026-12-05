@@ -1065,6 +1065,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     while (next_switch_candidate < switch_candidates.size()) {
         const auto candidate_batch_end = switch_candidates.size();
         bool captured_new_case_instructions{};
+        bool discovered_new_dispatch_edges{};
         while (next_switch_candidate < candidate_batch_end) {
         const auto candidate = switch_candidates[next_switch_candidate++];
         input.required_switch_tables.emplace(candidate.load, candidate.table);
@@ -1435,6 +1436,14 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             record_switch_candidate(candidate, "rejected_conflicting_slots", slots.size());
             continue;
         }
+        if (candidate.dispatch) {
+            auto& destinations = input.verified_dispatch_targets[*candidate.dispatch];
+            const auto before = destinations.size();
+            destinations.insert(destinations.end(), table->second.begin(), table->second.end());
+            std::ranges::sort(destinations);
+            destinations.erase(std::unique(destinations.begin(), destinations.end()), destinations.end());
+            discovered_new_dispatch_edges |= destinations.size() != before;
+        }
         auto& table_loads = switch_table_loads[candidate.table];
         if (!std::ranges::contains(table_loads, candidate.load))
             table_loads.push_back(candidate.load);
@@ -1452,10 +1461,11 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                 capture_extent, symbol_boundary_distance);
         switch_table_relocated_base_reload_count += candidate.uses_reloaded_image_base ? 1U : 0U;
         }
-        if (!captured_new_case_instructions)
+        if (!captured_new_case_instructions && !discovered_new_dispatch_edges)
             continue;
 
-        materialization_service.order_captured_instructions(input, instruction_locations);
+        if (captured_new_case_instructions)
+            materialization_service.order_captured_instructions(input, instruction_locations);
         ++switch_table_discovery_scan_count;
         auto nested_candidates = materialization_service.discover_unseen_switch_table_dispatches(
             input, instruction_locations, references_by_address, discovered_switch_dispatches);

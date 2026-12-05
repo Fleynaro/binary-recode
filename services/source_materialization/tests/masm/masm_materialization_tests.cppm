@@ -2451,11 +2451,45 @@ TEST(MasmMaterializationService, DiscoversNestedSwitchAfterAppendingCapturedCase
     // A recovered block can arrive out of address order across capture waves.
     std::ranges::reverse(instructions);
     service.order_captured_instructions(input, locations);
+    // Address order alone does not prove the image-base value at a disconnected block.
+    EXPECT_TRUE(service.discover_unseen_switch_table_dispatches(input, locations, {}, discovered).empty());
+    ASSERT_TRUE(initial.front().dispatch);
+    input.verified_dispatch_targets[*initial.front().dispatch] = {{space, 0x140001100U}};
     auto nested = service.discover_unseen_switch_table_dispatches(input, locations, {}, discovered);
     ASSERT_EQ(nested.size(), 1U);
     EXPECT_EQ(nested.front().load, (core::Address{space, 0x140001105U}));
     EXPECT_EQ(nested.front().table, (core::Address{space, 0x140003028U}));
     EXPECT_TRUE(service.discover_unseen_switch_table_dispatches(input, locations, {}, discovered).empty());
+}
+
+TEST(MasmMaterializationService, RequiresImageBaseOnEveryCapturedIncomingPath) {
+    const auto discover = [](std::string alternate) {
+        masm::Input input;
+        input.preferred_image_base = 0x140000000U;
+        masm::Function function;
+        const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+        const auto address = [&](std::uint64_t delta) { return core::Address{entry.space, entry.offset + delta}; };
+        function.instructions = {
+            {address(0U), {0x4CU, 0x8DU, 0x0DU, 0U, 0U, 0U, 0U}, "LEA R9, [140000000h]", {}, {}},
+            {address(7U), {0x4DU, 0x89U, 0xCAU}, "MOV R10, R9", {}, {}},
+            {address(10U), {0x85U, 0xD2U}, "TEST EDX, EDX", {}, {}},
+            {address(12U), {0x74U, 0x03U}, "JZ 140001011h", address(17U), {}},
+            {address(14U), {0x4DU, 0x31U, 0xD2U}, std::move(alternate), {}, {}},
+            {address(17U), {0x41U, 0x8BU, 0x84U, 0x8AU, 0U, 0x30U, 0U, 0U},
+             "MOV EAX, DWORD PTR [R10+RCX*4+3000h]", {}, {}},
+            {address(25U), {0x4CU, 0x01U, 0xD0U}, "ADD RAX, R10", {}, {}},
+            {address(28U), {0xFFU, 0xE0U}, "JMP RAX", {}, {}},
+        };
+        input.functions.push_back(std::move(function));
+        masm::InstructionLocationIndex locations;
+        for (std::size_t i{}; i < input.functions.front().instructions.size(); ++i)
+            locations[input.functions.front().instructions[i].address].emplace_back(0U, i);
+        return masm::MaterializationService{}.detect_switch_table_dispatches(input, locations, {});
+    };
+    EXPECT_TRUE(discover("XOR R10, R10").empty());
+    EXPECT_TRUE(discover("MOV R10B, AL").empty());
+    EXPECT_EQ(discover("MOV R10, R9").size(), 1U);
+    EXPECT_EQ(discover("MOV R11, R9").size(), 1U);
 }
 
 TEST(MasmMaterializationService, InfersSwitchSlotLimitFromGuardedSourceIndexRegister) {

@@ -262,9 +262,12 @@ struct SwitchTableBase final {
 
 /// Normalizes x86 register-width aliases so range checks can be matched to the register used by a table index.
 /// A GPR alias describes the architectural parent and the width of the explicit operand.
+using GprMask = std::uint16_t;
+
 struct GprAlias final {
     std::string_view parent;
     std::uint8_t width;
+    GprMask mask;
 };
 
 [[nodiscard]] inline std::string normalized_register_token(std::string_view token) {
@@ -299,10 +302,10 @@ struct GprAlias final {
     }};
     static constexpr std::array<std::uint8_t, 5> widths{8U, 4U, 2U, 1U, 1U};
     if (!name.empty())
-        for (const auto& row : aliases)
-            for (std::size_t i{}; i < row.size(); ++i)
-                if (row[i] == name)
-                    return GprAlias{row.front(), widths[i]};
+        for (std::size_t reg{}; reg < aliases.size(); ++reg)
+            for (std::size_t i{}; i < aliases[reg].size(); ++i)
+                if (aliases[reg][i] == name)
+                    return GprAlias{aliases[reg].front(), widths[i], static_cast<GprMask>(1U << reg)};
     return std::nullopt;
 }
 
@@ -750,6 +753,8 @@ struct Input final {
     /// Structurally identified dispatches that must bind to emitted switch storage.
     std::map<core::Address, core::Address> required_switch_tables;
     std::size_t maximum_output_bytes{96U * 1024U * 1024U};
+    /// Validated dispatch edges discovered from original table bytes, including cases omitted by Listing.
+    std::map<core::Address, std::vector<core::Address>> verified_dispatch_targets;
 };
 
 /// Captured address indexes passed from runtime so switch-table policy does not rebuild project-wide lookup state.
@@ -863,6 +868,7 @@ struct SwitchTableDispatchCandidate final {
     std::set<core::Address> allowed;
     std::optional<std::size_t> slot_count; ///< Evidence-backed exclusive index limit, when decoded flow proves one.
     bool uses_reloaded_image_base{}; ///< The RVA load and ADD use independently established image-base registers.
+    std::optional<core::Address> dispatch; ///< Indirect transfer whose validated slots become CFG edges.
 };
 
 using SwitchTableDispatchIdentity = std::tuple<std::size_t, core::Address, core::Address>;
@@ -1105,6 +1111,8 @@ public:
         std::vector<SwitchTableDispatchCandidate> candidates;
         for (std::size_t function_index{}; function_index < input.functions.size(); ++function_index) {
             const auto& function = input.functions[function_index];
+            const auto analysis = analyze_image_bases(function, input.preferred_image_base,
+                input.verified_dispatch_targets, &references_by_address, true);
             const auto next_instruction = [&](const Instruction& current) -> const Instruction* {
                 if (current.address.offset > std::numeric_limits<std::uint64_t>::max() - current.bytes.size())
                     return nullptr;
@@ -1114,52 +1122,17 @@ public:
                     return nullptr;
                 const auto owner = std::ranges::find(location->second, function_index,
                                                      &std::pair<std::size_t, std::size_t>::first);
-                return owner == location->second.end()
+                // A multi-entry suffix is not a proven straight-line dispatch.
+                return owner == location->second.end() || owner->second >= function.instructions.size() ||
+                               analysis.predecessors[owner->second] != 1U
                            ? nullptr
                            : std::addressof(function.instructions[owner->second]);
             };
-            // The anchor can be numeric or already named in Listing; the projected reference proves symbolic LEAs.
-            const auto image_base_anchor = [&](const Instruction& instruction) -> std::string {
-                if (input.preferred_image_base == 0U || instruction.branch_target ||
-                    mnemonic(instruction.assembly) != "LEA")
-                    return {};
-                const auto destination = first_operand(instruction.assembly);
-                const auto alias = gpr_alias(destination);
-                if (!alias || alias->width != 8U)
-                    return {};
-                if (const auto anchor = memory_operand(instruction.assembly, input.preferred_image_base, 0U))
-                    return anchor->indexed ? std::string{} : canonical_gpr_register(destination);
-
-                // An analysis reference alone must not turn unrelated arithmetic into a full image-base reload.
-                const auto operands = first_two_masm_operands(instruction.assembly);
-                if (!operands || operands->second != "[__ImageBase]")
-                    return {};
-                const auto matches_image_base = [&](const core::Address& address) {
-                    return address.space == instruction.address.space && address.offset == input.preferred_image_base;
-                };
-                const auto projected = references_by_address.find(instruction.address);
-                if (std::ranges::any_of(instruction.references, [&](const ResolvedReference& reference) {
-                        return reference.kind != ReferenceKind::external && matches_image_base(reference.target);
-                    }) || (projected != references_by_address.end() &&
-                           std::ranges::any_of(projected->second, [&](const core::Reference& reference) {
-                               return reference.target && !reference.external && matches_image_base(*reference.target);
-                           })))
-                    return canonical_gpr_register(destination);
-                return {};
+            const auto image_base_anchor = [&](const Instruction& instruction) {
+                return proven_image_base_anchor(instruction, input.preferred_image_base, &references_by_address, true);
             };
-            std::set<std::string, std::less<>> image_base_registers;
             for (std::size_t load_index{}; load_index < function.instructions.size(); ++load_index) {
                 const auto& load = function.instructions[load_index];
-                // Advance the state from the preceding instruction. The current load sees its incoming
-                // state before writing its destination; no per-instruction copy of the register set is needed.
-                if (load_index != 0U) {
-                    const auto& previous = function.instructions[load_index - 1U];
-                    std::erase_if(image_base_registers, [&](const auto& name) {
-                        return writes_general_purpose_register(previous, name);
-                    });
-                    if (auto anchor = image_base_anchor(previous); !anchor.empty())
-                        image_base_registers.emplace(std::move(anchor));
-                }
                 if (!load.assembly.starts_with("MOV ") || !load.assembly.contains('['))
                     continue;
                 // Scheduled dispatches can re-establish the image base after a load that overwrites its address
@@ -1187,11 +1160,11 @@ public:
                     continue;
                 const auto base = resolve_switch_table_base(load, *add, *jump, input.preferred_image_base,
                     std::span<const std::string>{reloaded_registers}.first(reload_count));
-                if (!base || !image_base_registers.contains(base->image_base_register))
+                if (!base || !(analysis.before[load_index] & register_mask(base->image_base_register)))
                     continue;
                 SwitchTableDispatchCandidate candidate{function_index, load.address, base->address, {},
                     infer_guarded_index_count(function.instructions, load_index, base->index_register),
-                    base->uses_reloaded_image_base};
+                    base->uses_reloaded_image_base, jump->address};
                 if (const auto dispatch = references_by_address.find(jump->address);
                     dispatch != references_by_address.end())
                     for (const auto& edge : dispatch->second)
@@ -1923,7 +1896,7 @@ public:
                                         instruction_addresses.end());
             std::size_t propagated_reference_count{};
             const auto propagated_references = infer_repeated_image_base_references(
-                function, input.preferred_image_base, propagated_reference_count);
+                function, input.preferred_image_base, input.verified_dispatch_targets, propagated_reference_count);
             output.propagated_image_base_reference_count += propagated_reference_count;
             for (std::size_t instruction_index{}; instruction_index < function.instructions.size();
                  ++instruction_index) {
@@ -2289,61 +2262,60 @@ private:
         return operand.substr(0U, trimmed + 1U);
     }
 
-    [[nodiscard]] static bool is_image_base_anchor(const Instruction& instruction,
-                                                   std::uint64_t preferred_image_base,
-                                                   std::string& destination) {
-        std::string operation{mnemonic(instruction.assembly)};
-        std::ranges::transform(operation, operation.begin(), [](unsigned char character) {
-            return static_cast<char>(std::toupper(character));
-        });
-        if (operation != "LEA" || preferred_image_base == 0U ||
-            std::ranges::none_of(instruction.references, [&](const ResolvedReference& reference) {
-                return reference.target.space == instruction.address.space &&
-                       reference.target.offset == preferred_image_base;
-            }))
-            return false;
-        const auto operand = first_operand(instruction.assembly);
+    [[nodiscard]] static GprMask register_mask(std::string_view operand) {
         const auto alias = gpr_alias(operand);
-        if (!alias || alias->width != 8U)
-            return false;
-        const auto operands = first_two_masm_operands(instruction.assembly);
+        return alias ? alias->mask : GprMask{};
+    }
+
+    [[nodiscard]] static std::string proven_image_base_anchor(
+        const Instruction& instruction, std::uint64_t preferred_image_base,
+        const ReferenceAddressIndex* projected, bool allow_numeric_without_reference) {
+        if (preferred_image_base == 0U || instruction.branch_target ||
+            normalized_register_token(mnemonic(instruction.assembly)) != "LEA")
+            return {};
+        const auto destination = gpr_alias(first_operand(instruction.assembly));
+        if (!destination || destination->width != 8U)
+            return {};
         const auto numeric = memory_operand(instruction.assembly, preferred_image_base, 0U);
-        if ((!numeric || numeric->indexed) && (!operands || operands->second != "[__ImageBase]"))
-            return false;
-        destination = std::string{alias->parent};
-        return true;
+        const auto operands = first_two_masm_operands(instruction.assembly);
+        const bool numeric_anchor = numeric && !numeric->indexed;
+        if (!numeric_anchor && (!operands || operands->second != "[__ImageBase]"))
+            return {};
+        if (numeric_anchor && allow_numeric_without_reference)
+            return std::string{destination->parent};
+        const auto matches = [&](const core::Address& address) {
+            return address.space == instruction.address.space && address.offset == preferred_image_base;
+        };
+        if (std::ranges::any_of(instruction.references, [&](const ResolvedReference& reference) {
+                return reference.kind != ReferenceKind::external && matches(reference.target);
+            }))
+            return std::string{destination->parent};
+        if (projected) {
+            const auto found = projected->find(instruction.address);
+            if (found != projected->end() && std::ranges::any_of(found->second, [&](const core::Reference& edge) {
+                    return edge.target && !edge.external && matches(*edge.target);
+                }))
+                return std::string{destination->parent};
+        }
+        return {};
     }
 
-    [[nodiscard]] static bool is_control_flow_instruction(const Instruction& instruction) {
-        if (instruction.branch_target)
-            return true;
-        std::string operation{mnemonic(instruction.assembly)};
-        std::ranges::transform(operation, operation.begin(), [](unsigned char character) {
-            return static_cast<char>(std::toupper(character));
-        });
-        return operation.starts_with('J') || operation.starts_with("CALL") || operation.starts_with("RET") ||
-               operation.starts_with("LOOP") || operation == "XBEGIN";
-    }
-
-    /// Shared conservative register-effect policy for the two bounded image-base consumers.
-    /// Until decoded register effects are available, unknown operations invalidate all tracked values.
-    [[nodiscard]] static bool writes_general_purpose_register(const Instruction& instruction,
-                                                               std::string_view register_name) {
+    /// Conservative architectural effects, evaluated once per instruction instead of once per tracked register.
+    [[nodiscard]] static GprMask gpr_write_mask(const Instruction& instruction) {
         const auto operation = normalized_register_token(mnemonic(instruction.assembly));
+        constexpr auto all = std::numeric_limits<GprMask>::max();
         if (operation.starts_with("LOOP"))
-            return register_name == "RCX";
+            return register_mask("RCX");
         if (operation == "PUSH" || operation == "PUSHF" || operation == "PUSHFD" || operation == "PUSHFQ")
-            return register_name == "RSP";
+            return register_mask("RSP");
         if (operation.starts_with('J') || operation.starts_with("RET") || operation == "CMP" ||
             operation == "TEST" || operation == "BT" || operation == "NOP" || operation == "PAUSE")
-            return false;
+            return 0U;
         if (operation == "XCHG" || operation == "XADD") {
             const auto operands = first_two_masm_operands(instruction.assembly);
-            return !operands ||
-                   canonical_gpr_register(operands->first) == register_name ||
-                   canonical_gpr_register(operands->second) == register_name;
+            return operands ? static_cast<GprMask>(register_mask(operands->first) | register_mask(operands->second))
+                            : all;
         }
-        // These forms have no implicit GPR destinations besides the explicit first operand.
         static constexpr std::array destination_only{
             std::string_view{"MOV"}, std::string_view{"MOVZX"}, std::string_view{"MOVSX"},
             std::string_view{"MOVSXD"}, std::string_view{"LEA"}, std::string_view{"ADD"},
@@ -2355,9 +2327,118 @@ private:
             std::string_view{"ROR"}, std::string_view{"BSWAP"}};
         if (std::ranges::contains(destination_only, operation) ||
             operation.starts_with("CMOV") || operation.starts_with("SET"))
-            return canonical_gpr_register(first_operand(instruction.assembly)) == register_name;
-        // Includes calls, implicit-register instructions, unknown prefixes, and unsupported opcodes.
-        return true;
+            return register_mask(first_operand(instruction.assembly));
+        return all; // Unknown effects and calls cannot preserve a proof.
+    }
+
+    struct ImageBaseAnalysis {
+        std::vector<GprMask> before;
+        std::vector<std::size_t> predecessors;
+    };
+
+    /// A finite must-analysis over the captured CFG. A bit means every reached predecessor supplies ImageBase.
+    /// Unknown effects kill bits; a full-width MOV copies a bit; a proven LEA establishes one.
+    /// Only captured direct/verified indirect edges and contiguous fallthrough are admitted.
+    [[nodiscard]] static ImageBaseAnalysis analyze_image_bases(
+        const Function& function, std::uint64_t preferred_image_base,
+        const std::map<core::Address, std::vector<core::Address>>& verified_dispatch_targets,
+        const ReferenceAddressIndex* projected, bool allow_numeric_without_reference) {
+        const auto count = function.instructions.size();
+        ImageBaseAnalysis result{std::vector<GprMask>(count), std::vector<std::size_t>(count)};
+        if (count == 0U || count > capture_limits.instructions || preferred_image_base == 0U)
+            return result;
+        std::map<core::Address, std::size_t> locations;
+        for (std::size_t i{}; i < count; ++i)
+            if (!locations.emplace(function.instructions[i].address, i).second)
+                return result;
+
+        struct Transfer {
+            GprMask kill{};
+            GprMask establish{};
+            GprMask copy_from{};
+            GprMask copy_to{};
+        };
+        std::vector<Transfer> transfers(count);
+        std::vector<std::vector<std::size_t>> successors(count);
+        for (std::size_t i{}; i < count; ++i) {
+            const auto& instruction = function.instructions[i];
+            const auto operation = normalized_register_token(mnemonic(instruction.assembly));
+            auto& transfer = transfers[i];
+            transfer.kill = gpr_write_mask(instruction);
+            transfer.establish = register_mask(proven_image_base_anchor(
+                instruction, preferred_image_base, projected, allow_numeric_without_reference));
+            if (operation == "MOV")
+                if (const auto operands = first_two_masm_operands(instruction.assembly)) {
+                    const auto destination = gpr_alias(operands->first);
+                    const auto source = gpr_alias(operands->second);
+                    if (destination && source && destination->width == 8U && source->width == 8U) {
+                        transfer.copy_from = source->mask;
+                        transfer.copy_to = destination->mask;
+                    }
+                }
+            auto& edges = successors[i];
+            const auto add_edge = [&](const core::Address& target) {
+                if (const auto found = locations.find(target); found != locations.end())
+                    edges.push_back(found->second);
+            };
+            if (instruction.branch_target)
+                add_edge(*instruction.branch_target);
+            if (operation.starts_with('J') || operation.starts_with("LOOP")) {
+                if (projected)
+                    if (const auto found = projected->find(instruction.address); found != projected->end())
+                        for (const auto& edge : found->second)
+                            if (edge.target && (edge.kind == core::ReferenceKind::computed_jump ||
+                                                edge.kind == core::ReferenceKind::conditional_computed_jump))
+                                add_edge(*edge.target);
+                if (const auto found = verified_dispatch_targets.find(instruction.address);
+                    found != verified_dispatch_targets.end())
+                    for (const auto& target : found->second)
+                        add_edge(target);
+            }
+            const bool terminal = operation.starts_with("JMP") || operation.starts_with("RET") ||
+                                  operation == "UD2" || operation == "HLT" || operation.starts_with("IRET");
+            if (!terminal && !instruction.bytes.empty() &&
+                instruction.bytes.size() <= std::numeric_limits<std::uint64_t>::max() - instruction.address.offset)
+                add_edge({instruction.address.space, instruction.address.offset + instruction.bytes.size()});
+            std::ranges::sort(edges);
+            edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+            for (const auto target : edges)
+                ++result.predecessors[target];
+        }
+
+        std::vector<std::optional<GprMask>> states(count);
+        std::vector<std::uint8_t> queued(count);
+        std::vector<std::size_t> pending;
+        pending.reserve(count);
+        const auto merge = [&](std::size_t i, GprMask incoming) {
+            const auto merged = states[i] ? static_cast<GprMask>(*states[i] & incoming) : incoming;
+            if (states[i] && *states[i] == merged)
+                return;
+            states[i] = merged;
+            if (!queued[i]) {
+                queued[i] = 1U;
+                pending.push_back(i);
+            }
+        };
+        // Disconnected captured ranges must not inherit state from an unrelated preceding address.
+        for (std::size_t i{}; i < count; ++i)
+            if (i == 0U || result.predecessors[i] == 0U)
+                merge(i, 0U);
+        while (!pending.empty()) {
+            const auto i = pending.back();
+            pending.pop_back();
+            queued[i] = 0U;
+            const auto incoming = *states[i];
+            const auto& transfer = transfers[i];
+            auto outgoing = static_cast<GprMask>((incoming & ~transfer.kill) | transfer.establish);
+            if (incoming & transfer.copy_from)
+                outgoing = static_cast<GprMask>(outgoing | transfer.copy_to);
+            for (const auto target : successors[i])
+                merge(target, outgoing);
+        }
+        for (std::size_t i{}; i < count; ++i)
+            result.before[i] = states[i].value_or(0U);
+        return result;
     }
 
     [[nodiscard]] static bool has_relocatable_instruction_reference(const ResolvedReference& reference) noexcept {
@@ -2365,103 +2446,77 @@ private:
                (reference.kind != ReferenceKind::external && valid_symbol(reference.link_name));
     }
 
-    /// Reuses a proven image-base displacement when a repeated operand has no usable projected reference.
-    /// Propagation is limited to one function, one unchanged base register, and targets with an existing resolved
-    /// global/section owner. Any call or register write invalidates the proof; an anchor after prior control flow is
-    /// not assumed to dominate later instructions.
+    /// Static target witnesses are independent of register allocation. The CFG must prove the
+    /// image-base value at each use; conflicting symbol identities for a target are never inferred.
     [[nodiscard]] static std::map<std::size_t, std::vector<ResolvedReference>>
-    infer_repeated_image_base_references(const Function& function, std::uint64_t preferred_image_base,
-                                         std::size_t& inferred_count) {
+    infer_repeated_image_base_references(
+        const Function& function, std::uint64_t preferred_image_base,
+        const std::map<core::Address, std::vector<core::Address>>& verified_dispatch_targets,
+        std::size_t& inferred_count) {
         std::map<std::size_t, std::vector<ResolvedReference>> inferred;
         if (preferred_image_base == 0U || function.instructions.size() < 2U)
             return inferred;
-
-        std::vector<std::pair<std::size_t, std::string>> anchors;
-        bool prior_control_flow{};
-        for (std::size_t index{}; index < function.instructions.size(); ++index) {
-            std::string destination;
-            const auto& instruction = function.instructions[index];
-            if (!prior_control_flow &&
-                is_image_base_anchor(instruction, preferred_image_base, destination))
-                anchors.emplace_back(index, std::move(destination));
-            prior_control_flow |= is_control_flow_instruction(instruction);
-        }
-        if (anchors.empty())
-            return inferred;
-
-        struct Witnesses final {
-            std::map<std::uint64_t, ResolvedReference> by_target;
-            std::set<std::uint64_t> ambiguous_targets;
+        const auto analysis = analyze_image_bases(function, preferred_image_base,
+                                                   verified_dispatch_targets, nullptr, false);
+        const auto proven_target = [&](std::size_t i, const MemoryOperand& operand)
+            -> std::optional<core::Address> {
+            const auto base = gpr_alias(operand.base_register);
+            if (!operand.indexed || !operand.has_unscaled_register || !base || base->width != 8U ||
+                !(analysis.before[i] & base->mask) ||
+                operand.literal_value > std::numeric_limits<std::uint64_t>::max() - preferred_image_base)
+                return std::nullopt;
+            return core::Address{function.instructions[i].address.space, preferred_image_base + operand.literal_value};
         };
-        std::map<std::string, Witnesses, std::less<>> active_bases;
-        std::size_t next_anchor{};
-        for (std::size_t index{}; index < function.instructions.size(); ++index) {
-            const auto& instruction = function.instructions[index];
-            std::vector<MemoryOperand> operands;
-            for_each_memory_operand(instruction.assembly, [&](MemoryOperand operand) {
-                operands.push_back(std::move(operand));
+        std::map<core::Address, ResolvedReference> witnesses;
+        std::set<core::Address> ambiguous;
+        for (std::size_t i{}; i < function.instructions.size(); ++i) {
+            const auto& instruction = function.instructions[i];
+            if (!analysis.before[i] || instruction.references.empty())
+                continue;
+            for_each_memory_operand(instruction.assembly, [&](const MemoryOperand& operand) {
+                const auto target = proven_target(i, operand);
+                if (!target || ambiguous.contains(*target))
+                    return true;
+                for (const auto& reference : instruction.references) {
+                    if (reference.target != *target ||
+                        (reference.kind != ReferenceKind::global && reference.kind != ReferenceKind::section_offset) ||
+                        !has_relocatable_instruction_reference(reference))
+                        continue;
+                    const auto [existing, inserted] = witnesses.try_emplace(*target, reference);
+                    if (!inserted && (existing->second.kind != reference.kind ||
+                                      existing->second.link_name != reference.link_name ||
+                                      existing->second.addend != reference.addend)) {
+                        witnesses.erase(existing);
+                        ambiguous.emplace(*target);
+                        break;
+                    }
+                }
                 return true;
             });
-
-            // A reference attached to one instruction is evidence for other instructions in the same function
-            // only if both use the same proven image-base register and exact RVA displacement.
-            for (const auto& reference : instruction.references) {
-                if ((reference.kind != ReferenceKind::global && reference.kind != ReferenceKind::section_offset) ||
-                    reference.target.space != instruction.address.space ||
-                    reference.target.offset < preferred_image_base ||
-                    !has_relocatable_instruction_reference(reference))
-                    continue;
-                const auto operand = std::ranges::find_if(operands, [&](const MemoryOperand& candidate) {
-                    return candidate.indexed && candidate.has_unscaled_register &&
-                           candidate.literal_value == reference.target.offset - preferred_image_base &&
-                           is_general_purpose_register(candidate.base_register) &&
-                           active_bases.contains(canonical_gpr_register(candidate.base_register));
-                });
-                if (operand == operands.end())
-                    continue;
-                auto& witnesses = active_bases.at(canonical_gpr_register(operand->base_register));
-                if (witnesses.ambiguous_targets.contains(reference.target.offset))
-                    continue;
-                const auto [existing, inserted] = witnesses.by_target.emplace(reference.target.offset, reference);
-                if (!inserted && (existing->second.kind != reference.kind ||
-                                  existing->second.link_name != reference.link_name ||
-                                  existing->second.addend != reference.addend)) {
-                    witnesses.by_target.erase(existing);
-                    witnesses.ambiguous_targets.emplace(reference.target.offset);
-                }
-            }
-
-            for (const auto& operand : operands) {
-                if (!operand.indexed || !operand.has_unscaled_register ||
-                    !is_general_purpose_register(operand.base_register) ||
-                    operand.literal_value > std::numeric_limits<std::uint64_t>::max() - preferred_image_base)
-                    continue;
-                const auto base = canonical_gpr_register(operand.base_register);
-                const auto active = active_bases.find(base);
-                if (active == active_bases.end())
-                    continue;
-                const auto target = preferred_image_base + operand.literal_value;
-                const auto witness = active->second.by_target.find(target);
-                if (witness == active->second.by_target.end() ||
-                    active->second.ambiguous_targets.contains(target) ||
+        }
+        if (witnesses.empty())
+            return inferred;
+        for (std::size_t i{}; i < function.instructions.size(); ++i) {
+            if (!analysis.before[i])
+                continue;
+            const auto& instruction = function.instructions[i];
+            for_each_memory_operand(instruction.assembly, [&](const MemoryOperand& operand) {
+                const auto target = proven_target(i, operand);
+                if (!target)
+                    return true;
+                const auto witness = witnesses.find(*target);
+                if (witness == witnesses.end() ||
                     std::ranges::any_of(instruction.references, [&](const ResolvedReference& reference) {
-                        return reference.target.space == instruction.address.space &&
-                               reference.target.offset == target &&
-                               has_relocatable_instruction_reference(reference);
+                        return reference.target == *target && has_relocatable_instruction_reference(reference);
                     }))
-                    continue;
-                inferred[index].push_back(witness->second);
-                ++inferred_count;
-            }
-
-            std::erase_if(active_bases, [&](const auto& base) {
-                return writes_general_purpose_register(instruction, base.first);
+                    return true;
+                auto& entries = inferred[i];
+                if (std::ranges::none_of(entries, [&](const ResolvedReference& item) { return item.target == *target; })) {
+                    entries.push_back(witness->second);
+                    ++inferred_count;
+                }
+                return true;
             });
-
-            while (next_anchor < anchors.size() && anchors[next_anchor].first == index) {
-                active_bases.insert_or_assign(anchors[next_anchor].second, Witnesses{});
-                ++next_anchor;
-            }
         }
         return inferred;
     }
