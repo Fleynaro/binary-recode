@@ -41,6 +41,8 @@ Project opening performs one abandoned-session lease recovery after event/projec
 
 History pages are keyset-paged by durable task ID. The queue-first `(queue_name,task_id DESC)` index serves unfiltered newest-first pages without sorting the full retained history; the task-kind index serves pages constrained to one handler. State, identity-prefix, and literal substring filters run in SQLite before page limits are applied. The newest logical run is joined through `current_run_id` to the run ID primary key, adding one indexed lookup per returned task. The durable FTS5 index covers bounded task metadata and excludes opaque handler payloads. Queue schema/application identity checks preserve the sidecar containing pending or retryable work rather than treating it as a disposable projection.
 
+The `all_source_artifacts` `source_refresh` scope is started by `taskQueue/regenerateAllSources`. It regenerates shared `types/` and `globals/` headers, function-owned source files and their MASM companions, and eligible PE-section outputs from persisted artifacts; it never schedules `decompile_function`. The source-only coordinator is bounded by the same page limits and tracks header and PE-section child tasks through completion.
+
 ## Storage and operation
 
 The queue is stored in the project-local `runtime.sqlite` sidecar, separate from the rebuildable `projection.sqlite`. The sidecar is shared with the independently owned decompilation index; each subsystem maintains its own tables and schema. A consistent project backup must preserve `runtime.sqlite` alongside `events.log` and retained event objects. Use SQLite online backup or stop the backend and checkpoint WAL before a filesystem copy.

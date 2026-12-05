@@ -2091,6 +2091,18 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
               std::min<std::uint32_t>(lane->concurrency_limit,
                                       expected_parts));
 
+    const auto forced_regeneration = session->enqueue_masm_data_section_generation(
+        expected_revision, 0U, 42U);
+    ASSERT_TRUE(forced_regeneration.has_value())
+        << (forced_regeneration ? "" : forced_regeneration.error().message);
+    EXPECT_EQ(*forced_regeneration, expected_sections);
+    const auto forced_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (completed_publishers.load(std::memory_order_acquire) < expected_parts * 2U &&
+           std::chrono::steady_clock::now() < forced_deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    EXPECT_EQ(completed_publishers.load(std::memory_order_acquire), expected_parts * 2U)
+        << "A full-regeneration watermark must rerun all PE section `.asm` and `.inc` publishers";
+
     const auto selected_region = std::ranges::find_if(regions, is_data_like);
     ASSERT_NE(selected_region, regions.end());
     const auto targeted_refresh = session->enqueue_masm_data_sections_for_symbol_address(
@@ -2098,8 +2110,8 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
     ASSERT_TRUE(targeted_refresh.has_value())
         << (targeted_refresh ? "" : targeted_refresh.error().message);
     EXPECT_GE(*targeted_refresh, 1U);
-    EXPECT_EQ(completed_publishers.load(std::memory_order_acquire), expected_parts)
-        << "An identical section revision should coalesce with its already completed task";
+    EXPECT_EQ(completed_publishers.load(std::memory_order_acquire), expected_parts * 2U)
+        << "An identical targeted section refresh should coalesce with its completed full-regeneration output";
 
     snapshot.reset();
     session->close();
@@ -2110,7 +2122,7 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
 }
 
 /// Verifies backfill waits for composition and explicit bulk work uses the persistent queue coordinator.
-TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart) {
+TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitFullSourceRegeneration) {
     const auto fixture = std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "analyzers" / "tests" /
                          "data" / "test_analyzers_integration_core.exe";
     const auto specification =
@@ -2160,6 +2172,7 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
     std::atomic_uint32_t source_file_publication_count{};
     std::atomic_uint32_t cpp_source_publication_count{};
     std::atomic_uint32_t masm_companion_publication_count{};
+    std::atomic_uint32_t masm_section_part_publication_count{};
     std::atomic_bool masm_started_before_all_cpp_sources{};
     std::atomic_bool all_function_companions_deferred_dependency_refresh{};
     std::atomic_bool unexpected_masm_source_identity{};
@@ -2169,6 +2182,9 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
         project_headers_published.store(true, std::memory_order_release);
         return core::Result<void>{};
     });
+    session->set_generated_project_header_queue_callbacks(
+        [](std::stop_token) { return core::Result<void>{}; },
+        [](std::uint64_t) { return core::Result<void>{}; });
     session->set_generated_source_file_task_publisher(
         [&](const auto& identity, std::uint64_t, std::string_view, std::uint64_t, bool, std::stop_token) {
         if (identity.id == preexisting_header_id || identity.id == preexisting_implementation_id)
@@ -2208,6 +2224,29 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
                 masm_started_before_all_cpp_sources.store(true, std::memory_order_release);
             masm_companion_publication_count.fetch_add(1U, std::memory_order_release);
             return core::Result<bool>{true};
+        });
+    session->set_generated_masm_data_section_task_publisher(
+        [&](const core::MemoryRegion& region, std::string_view, std::uint64_t, std::string_view,
+            std::uint32_t part_index, std::uint32_t part_count,
+            std::optional<std::pair<std::uint64_t, std::uint64_t>> part_range,
+            const std::function<core::Result<bool>()>& publication_gate, std::stop_token)
+            -> core::Result<std::vector<std::pair<std::uint64_t, std::uint64_t>>> {
+            const auto section_size = region.range.end.offset - region.range.start.offset + 1U;
+            if (part_index == 0U && part_count == 0U && !part_range)
+                return std::vector<std::pair<std::uint64_t, std::uint64_t>>{{0U, section_size}};
+            if (part_index == 0U && part_count != 0U && !part_range)
+                return std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
+            if (!part_range || !publication_gate)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Full-regeneration section part lacks its publication plan"));
+            const auto current_plan = publication_gate();
+            if (!current_plan)
+                return std::unexpected(current_plan.error());
+            if (!*current_plan)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "Full-regeneration section plan changed during publication"));
+            masm_section_part_publication_count.fetch_add(1U, std::memory_order_release);
+            return std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
         });
     session->set_generated_source_function_layout_preparer(
         [&](std::span<const core::FunctionSnapshot> page, core::Revision revision) {
@@ -2266,15 +2305,20 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
     EXPECT_EQ(task_total(*before_explicit_start), 0U)
         << "Project activation must not enqueue automatic function decompilation";
 
-    const auto started = session->start_decompile_all_functions();
+    const auto started = session->start_full_source_regeneration();
     ASSERT_TRUE(started) << (started ? "" : started.error().message);
     EXPECT_TRUE(started->new_run);
-    const auto parent = session->runtime_decompile_all_task();
+    const auto find_source_regeneration = [&] {
+        return session->runtime_task_queue()->find_task(
+            "decompilation", "source_refresh", R"({"scope":"all_source_artifacts"})", "all_source_artifacts");
+    };
+    const auto parent = find_source_regeneration();
     ASSERT_TRUE(parent) << (parent ? "" : parent.error().message);
     ASSERT_TRUE(parent->has_value());
     EXPECT_EQ(parent->value().task_id, started->task_id);
     EXPECT_EQ(parent->value().task_kind, "source_refresh");
     EXPECT_TRUE(parent->value().persistent);
+    EXPECT_EQ(parent->value().parameters_json, R"({"scope":"all_source_artifacts"})");
     EXPECT_EQ(project_header_callback_count.load(std::memory_order_acquire), 1U);
     EXPECT_FALSE(source_file_published_before_headers.load(std::memory_order_acquire));
     const auto publication_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
@@ -2296,7 +2340,7 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
                 if (function_task.status != "completed")
                     std::clog << "function task " << function_task.task_id << " " << function_task.status << " "
                               << function_task.last_error << '\n';
-        const auto current_parent = session->runtime_decompile_all_task();
+        const auto current_parent = find_source_regeneration();
         if (current_parent && current_parent->has_value())
             std::clog << "source refresh parent " << current_parent->value().status << " "
                       << current_parent->value().result_key << " " << current_parent->value().last_error << '\n';
@@ -2312,7 +2356,7 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
     const auto completion_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
     bool coordinator_completed{};
     while (!coordinator_completed && std::chrono::steady_clock::now() < completion_deadline) {
-        const auto current_parent = session->runtime_decompile_all_task();
+        const auto current_parent = find_source_regeneration();
         ASSERT_TRUE(current_parent) << (current_parent ? "" : current_parent.error().message);
         if (current_parent->has_value()) {
             const auto& record = current_parent->value();
@@ -2324,8 +2368,44 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
         if (!coordinator_completed)
             std::this_thread::sleep_for(std::chrono::milliseconds{25});
     }
+    if (!coordinator_completed) {
+        const auto current_parent = find_source_regeneration();
+        if (current_parent && current_parent->has_value())
+            std::clog << "full source regeneration parent " << current_parent->value().status << " "
+                      << current_parent->value().result_key << " " << current_parent->value().last_error << '\n';
+        if (current_parent && current_parent->has_value()) {
+            const auto children = session->runtime_task_queue()->child_counts(current_parent->value().task_id);
+            if (children)
+                std::clog << "full source regeneration children total=" << children->total()
+                          << " active=" << children->active() << " failed=" << children->failed
+                          << " completed=" << children->completed << '\n';
+        }
+        for (const auto queue_name : {"decompilation", "masm_generation", "masm_companion_generation"}) {
+            const auto rows = session->runtime_task_page(0, 100U, std::nullopt, std::nullopt, std::nullopt,
+                                                         std::nullopt, queue_name);
+            if (rows)
+                for (const auto& row : *rows)
+                    std::clog << "task queue=" << queue_name << " id=" << row.task_id << " kind=" << row.task_kind
+                              << " status=" << row.status << " parent=" << row.parent_task_id.value_or(0)
+                              << " error=" << row.last_error << '\n';
+        }
+    }
     EXPECT_TRUE(coordinator_completed)
         << "The coordinator must complete only after all deduplicated source-file tasks settle";
+    const auto shared_headers = session->runtime_task_queue()->find_task(
+        "decompilation", "source_refresh", R"({"scope":"project_headers"})", "project_headers");
+    ASSERT_TRUE(shared_headers) << (shared_headers ? "" : shared_headers.error().message);
+    ASSERT_TRUE(shared_headers->has_value());
+    EXPECT_EQ(shared_headers->value().parent_task_id, started->task_id);
+    EXPECT_EQ(shared_headers->value().status, "completed");
+    const auto unexpected_decompilation_tasks = session->runtime_task_page(
+        0, 500U, std::nullopt, std::nullopt, std::nullopt, "decompile_function");
+    ASSERT_TRUE(unexpected_decompilation_tasks)
+        << (unexpected_decompilation_tasks ? "" : unexpected_decompilation_tasks.error().message);
+    EXPECT_TRUE(unexpected_decompilation_tasks->empty())
+        << "Source-only full regeneration must consume persisted artifacts without scheduling decompilation";
+    EXPECT_GT(masm_section_part_publication_count.load(std::memory_order_acquire), 0U)
+        << "A forced full regeneration must wait for PE section `.asm`/`.inc` part publication";
     EXPECT_TRUE(masm_started_before_all_cpp_sources.load(std::memory_order_acquire))
         << "A MASM companion should start while a later C++ file publication is still blocked; cpp="
         << cpp_source_publication_count.load(std::memory_order_acquire) << "/" << local_function_count

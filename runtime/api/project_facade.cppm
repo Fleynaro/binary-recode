@@ -655,6 +655,11 @@ public:
         return session_->start_decompile_all_functions();
     }
 
+    /// Starts full source regeneration from persisted analysis artifacts without scheduling decompilation.
+    [[nodiscard]] core::Result<task_queue::EnqueueResult> regenerate_all_sources() {
+        return session_->start_full_source_regeneration();
+    }
+
     /// Applies pause/resume/stop/restart to one permanent task identity.
     [[nodiscard]] core::Result<task_queue::TaskRecord>
     control_runtime_task(std::int64_t task_id, task_queue::TaskControlAction action) {

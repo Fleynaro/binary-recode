@@ -88,7 +88,7 @@ async with await ReCodeClient.discover() as client:
     print(f"{generated_path}: {source.count(';')} semicolons")
 ```
 
-`Function.decompile()` requests one function only; use `await client.tasks.start_decompile_all()` to put project-wide decompilation on the durable background queue. `await structure.group_methods(relative_path=...)` performs the existing structure-method grouping mutation and returns a typed `StructureMethodsResult` with method, skipped-candidate, source-change, and index-coverage details. `TypeCollection.find_one(name, namespace=...)` resolves one exact structure without loading the full type catalog.
+`Function.decompile()` requests one function only; use `await client.tasks.start_decompile_all()` to queue missing or stale project artifacts. Use `await client.tasks.regenerate_all_sources()` to regenerate all materialized `.h`, `.cpp`, `.asm`, and `.inc` files from already persisted native function artifacts without scheduling decompilation. `await structure.group_methods(relative_path=...)` performs the existing structure-method grouping mutation and returns a typed `StructureMethodsResult` with method, skipped-candidate, source-change, and index-coverage details. `TypeCollection.find_one(name, namespace=...)` resolves one exact structure without loading the full type catalog.
 
 Use `await client.debug.list()` to get local session handles. A `DebugSession` exposes a cached state and explicit `pull()`, `continue_()`, `pause()`, `step()`, `breakpoints()`, `watchpoints()`, and `close()` actions. `client.bookmarks.new(...)` creates an unsaved bookmark draft; stage its comment/color and call `push()` once. `await client.sources.get(file_id=...)` returns a read-only source-file snapshot that can be refreshed with `pull()`.
 

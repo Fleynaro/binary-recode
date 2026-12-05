@@ -108,6 +108,7 @@ struct MethodMetadata final {
         MethodMetadata{"taskQueue/list", false, false, true},
         MethodMetadata{"taskQueue/runs", false, false, true},
         MethodMetadata{"taskQueue/startDecompileAll", true},
+        MethodMetadata{"taskQueue/regenerateAllSources", true},
         MethodMetadata{"taskQueue/status", false, false, true},
         MethodMetadata{"type/create", true, true},
         MethodMetadata{"type/delete", true, true},

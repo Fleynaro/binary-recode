@@ -147,7 +147,7 @@ public:
                                            {"paused", bounded_count(counts->paused)}})}});
     }
 
-    /// Starts or reuses the permanent manual project-wide internal-function decompilation task.
+    /// Starts or reuses the missing/stale project-wide function decompilation task.
     [[nodiscard]] JsonValue start_decompile_all(const JsonValue& params) const {
         static_cast<void>(params);
         const auto facade = require_facade();
@@ -156,6 +156,25 @@ public:
         const auto result = facade->start_decompile_all_functions();
         if (!result) {
             span.fail(result.error(), "start_project_decompilation");
+            throw RpcError{-32000, result.error().message};
+        }
+        span.attribute("recode.task.id", result->task_id);
+        span.attribute("recode.task_queue.coalesced", result->coalesced);
+        span.attribute("recode.task_queue.new_run", result->new_run);
+        span.result("started");
+        return object({{"queue", "decompilation"}, {"taskId", result->task_id},
+                       {"coalesced", result->coalesced}, {"newRun", result->new_run}});
+    }
+
+    /// Starts full `.h`/`.cpp`/`.asm`/`.inc` regeneration from persisted results without decompiling functions.
+    [[nodiscard]] JsonValue regenerate_all_sources(const JsonValue& params) const {
+        static_cast<void>(params);
+        const auto facade = require_facade();
+        telemetry::Span span{"rpc.task_queue.regenerate_all_sources", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        const auto result = facade->regenerate_all_sources();
+        if (!result) {
+            span.fail(result.error(), "start_full_source_regeneration");
             throw RpcError{-32000, result.error().message};
         }
         span.attribute("recode.task.id", result->task_id);

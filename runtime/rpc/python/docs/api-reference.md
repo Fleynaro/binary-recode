@@ -1140,7 +1140,17 @@ Python call: `client.rpc.task_queue.start_decompile_all(...)`.
 
 **Parameters.** `{}`
 
-**Result and behavior.** Starts or reuses the stable project-wide internal-function coordinator and returns `{ queue, taskId, coalesced, newRun }`. The coordinator selects indexed, body-backed internal functions with missing or stale artifacts, admits at most 2,000 children per page, and waits for the page before advancing. It is a durable task that can be paused, resumed, stopped, or restarted through `taskQueue/control`. It does not load the complete function set into RAM.
+**Result and behavior.** Starts or reuses the stable project-wide function decompilation coordinator and returns `{ queue, taskId, coalesced, newRun }`. It selects indexed internal functions with missing or stale native artifacts, decompiles them in bounded pages, and regenerates their physical source owners and MASM companions. It does not force regeneration of current functions or unrelated project headers/PE sections.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `taskQueue/regenerateAllSources`
+
+Python call: `client.rpc.task_queue.regenerate_all_sources(...)`.
+
+**Parameters.** `{}`
+
+**Result and behavior.** Starts or reuses a durable source-only regeneration coordinator and returns `{ queue, taskId, coalesced, newRun }`. It consumes persisted native function results without scheduling `decompile_function` work, regenerates shared `types/` and `globals/` headers, all function-owned `.h`/`.cpp` files and MASM companions, and all eligible PE-section `.asm`/`.inc` parts. Bounded pages keep project-sized file/function catalogs out of the RPC path and RAM. The task waits for all child publishers before completion and supports `taskQueue/control`. Cost is proportional to the generated artifacts and indexed function/source pages in this explicit background operation.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -1150,7 +1160,7 @@ Python call: `client.rpc.task_queue.control(...)`.
 
 **Parameters.** `{ taskId, action }`; `action` is `pause`, `resume`, `stop`, or `restart`.
 
-**Result and behavior.** Updated stable-task lifecycle and progress. Restart creates a new execution run beneath the same task row. The `source_refresh` coordinator runs the required `decompile_function` phase first, then regenerates deduplicated physical files. A retry preserves failed file identities and reuses completed same-generation file tasks. Function failures produce a partial result and prevent stale dependent source from being published.
+**Result and behavior.** Updated stable-task lifecycle and progress. Restart creates a new execution run beneath the same task row. The all-functions `source_refresh` coordinator runs the required `decompile_function` phase first; `taskQueue/regenerateAllSources` consumes existing native artifacts and skips that phase. Both regenerate deduplicated physical files in bounded pages. A retry preserves failed file identities and reuses completed same-generation file tasks. Function or file failures remain visible in task status and may produce a partial result.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
