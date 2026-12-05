@@ -2344,6 +2344,48 @@ TEST(MasmMaterializationService, SelectsSwitchDispatchesFromCapturedInstructionA
 
 // A byte selector can index a smaller RVA table through a different register. Recover the second table even when
 // its load overwrites the addressing base, but only when the following straight-line path reloads the full VA.
+TEST(MasmMaterializationService, RecognizesEquivalentRvaDispatchDataFlow) {
+    const auto discover = [](const std::vector<std::string>& suffix) {
+        masm::Input input;
+        input.preferred_image_base = 0x140000000U;
+        masm::Function function;
+        const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+        function.instructions = {
+            {entry, {0x4CU, 0x8DU, 0x0DU, 0U, 0U, 0U, 0U}, "LEA R9, [140000000h]", {}, {}},
+            {{entry.space, entry.offset + 7U}, {0x41U, 0x8BU, 0x84U, 0x89U, 0U, 0x30U, 0U, 0U},
+             "MOV EAX, DWORD PTR [R9+RCX*4+3000h]", {}, {}},
+        };
+        auto offset = entry.offset + 15U;
+        for (const auto& instruction : suffix) {
+            // These tests isolate normalized Listing semantics, not decoder byte equivalence.
+            function.instructions.push_back({{entry.space, offset}, {0x90U}, instruction, {}, {}});
+            ++offset;
+        }
+        input.functions.push_back(std::move(function));
+        masm::InstructionLocationIndex locations;
+        for (std::size_t i{}; i < input.functions.front().instructions.size(); ++i)
+            locations[input.functions.front().instructions[i].address].emplace_back(0U, i);
+        return masm::MaterializationService{}.detect_switch_table_dispatches(input, locations, {});
+    };
+    for (const auto& sequence : std::vector<std::vector<std::string>>{
+             {"MOV EDX, EAX", "ADD RDX, R9", "JMP RDX"},
+             {"MOV R11, RAX", "XOR EDX, EDX", "LEA R10, [R11+R9]", "MOV R8, R10", "JMP R8"},
+             {"ADD R9, RAX", "JMP R9"},
+             {"LEA RAX, [R9+RAX]", "NOP", "JMP RAX"},
+             {"MOV R10, R9", "ADD RAX, R10", "JMP RAX"}}) {
+        const auto candidates = discover(sequence);
+        ASSERT_EQ(candidates.size(), 1U);
+        EXPECT_EQ(candidates.front().table.offset, 0x140003000U);
+    }
+    for (const auto& sequence : std::vector<std::vector<std::string>>{
+             {"MOV EDX, EAX", "XOR EDX, EDX", "ADD RDX, R9", "JMP RDX"},
+             {"ADD RAX, R9", "MOV AL, 0", "JMP RAX"},
+             {"ADD RAX, R9", "MOV EAX, EAX", "JMP RAX"},
+             {"LEA RAX, [R9+RAX+1]", "JMP RAX"},
+             {"ADD RAX, R9", "CALL RDX", "JMP RAX"}})
+        EXPECT_TRUE(discover(sequence).empty());
+}
+
 TEST(MasmMaterializationService, DetectsSwitchDispatchWithIndependentImageBaseReload) {
     masm::Input input;
     input.preferred_image_base = 0x140000000U;
