@@ -252,10 +252,12 @@ inline void for_each_memory_operand(std::string_view assembly, Visitor&& visitor
     }
 }
 
-/// Describes the table base and preferred-image-base register proven by one x64 jump-table dispatch sequence.
+/// Carries the location and addressing registers of an x64 jump-table load for capture and bounds checking.
 struct SwitchTableBase final {
-    core::Address address;
-    std::string image_base_register;
+    core::Address address; ///< Original VA of the first DWORD slot.
+    std::string image_base_register; ///< Register holding the image base when the indexed load executes.
+    std::string index_register; ///< Register selecting the DWORD slot, not any upstream selector index.
+    bool uses_reloaded_image_base{}; ///< The ADD consumes a separate image-base reload after the load.
 };
 
 /// Normalizes x86 register-width aliases so range checks can be matched to the register used by a table index.
@@ -587,10 +589,16 @@ first_two_masm_operands(std::string_view assembly) {
     return std::nullopt;
 }
 
-/// Recognizes the bounded x64 load/add/indirect-jump sequence used for image-relative DWORD switch tables.
-/// The caller remains responsible for cross-checking this candidate against projected references/destinations.
+/// Matches a DWORD RVA load, image-base addition, and indirect transfer without trusting an arbitrary ADD source.
+/// @param load Decoded indexed DWORD load whose encoded displacement is the original table RVA.
+/// @param add Contiguous-path ADD of the loaded RVA and an image-base register.
+/// @param jump Decoded indirect transfer consuming the ADD result.
+/// @param image_base Preferred PE image base; zero means no RVA interpretation is available.
+/// @param reloaded_registers Registers proven to receive the full image base between the load and the ADD.
+/// @return Table and load addressing evidence, or no candidate if the data flow does not agree.
 [[nodiscard]] inline std::optional<SwitchTableBase> resolve_switch_table_base(
-    const Instruction& load, const Instruction& add, const Instruction& jump, std::uint64_t image_base) {
+    const Instruction& load, const Instruction& add, const Instruction& jump, std::uint64_t image_base,
+    std::span<const std::string> reloaded_registers = {}) {
     if (image_base == 0U || load.bytes.size() < 6U)
         return std::nullopt;
     const auto canonical = [](std::string_view text) {
@@ -614,8 +622,9 @@ first_two_masm_operands(std::string_view assembly) {
         ? "E" + result.substr(1U) : result + 'D';
     if (!assembly.starts_with("MOV" + destination + ",DWORDPTR[") || !assembly.contains('*'))
         return std::nullopt;
-    if (base_register == result)
-        return std::nullopt; // The DWORD load would overwrite the register before it is added.
+    // A reload may establish the ADD source, but must never replace the DWORD loaded into the jump result.
+    if (base_register == result || std::ranges::contains(reloaded_registers, result))
+        return std::nullopt;
     const auto rva = read_little_endian_dword(
         std::span<const std::uint8_t>{load.bytes}.last(4U));
     if (rva > std::numeric_limits<std::uint64_t>::max() - image_base)
@@ -623,10 +632,15 @@ first_two_masm_operands(std::string_view assembly) {
     const core::Address address{load.address.space, image_base + rva};
     const auto operand = memory_operand(load.assembly, address.offset, image_base);
     if (!operand || !operand->image_relative || operand->width != sizeof(std::uint32_t) ||
-        operand->index_scale != sizeof(std::uint32_t) || operand->index_register.empty() ||
-        canonical_gpr_register(operand->base_register) != base_register)
+        operand->index_scale != sizeof(std::uint32_t) || operand->index_register.empty())
         return std::nullopt;
-    return SwitchTableBase{address, base_register};
+    auto load_base = canonical_gpr_register(operand->base_register);
+    // The load may overwrite its own base after the address is computed. That register can no longer supply
+    // the ADD; a different register is valid only if the intervening decoded instructions reload the image base.
+    const bool uses_reloaded_image_base = load_base != base_register;
+    if ((uses_reloaded_image_base && !std::ranges::contains(reloaded_registers, base_register)) || load_base.empty())
+        return std::nullopt;
+    return SwitchTableBase{address, std::move(load_base), operand->index_register, uses_reloaded_image_base};
 }
 
 /// Returns whether text is a bounded, lexically safe MSVC decorated linker identity.
@@ -860,6 +874,7 @@ struct SwitchTableDispatchCandidate final {
     core::Address table;
     std::set<core::Address> allowed;
     std::optional<std::size_t> slot_count; ///< Evidence-backed exclusive index limit, when decoded flow proves one.
+    bool uses_reloaded_image_base{}; ///< The RVA load and ADD use independently established image-base registers.
 };
 
 using SwitchTableDispatchIdentity = std::tuple<std::size_t, core::Address, core::Address>;
@@ -1089,10 +1104,11 @@ public:
         return gaps;
     }
 
-    /// Selects switch dispatch candidates from captured instructions and runtime-provided address indexes.
-    /// A structurally proven image-relative load/add/jump is a candidate even when computed-jump xrefs are missing;
-    /// the caller validates captured table bytes and destination ownership before materializing it.
-    /// The scan is proportional to the bounded file input and does not read project state.
+    /// Finds image-relative dispatches even when computed-jump references are absent.
+    /// @param input Bounded companion instructions and original image identity.
+    /// @param instruction_locations Exact address-to-row index used to stay on the same contiguous decoded path.
+    /// @param references_by_address Projected anchors and computed destinations used as independent evidence.
+    /// @return Structural candidates; the caller still validates table bytes and destination ownership.
     [[nodiscard]] std::vector<SwitchTableDispatchCandidate>
     detect_switch_table_dispatches(const Input& input, const InstructionLocationIndex& instruction_locations,
                                    const ReferenceAddressIndex& references_by_address) const {
@@ -1112,44 +1128,71 @@ public:
                            ? nullptr
                            : std::addressof(function.instructions[owner->second]);
             };
+            // The anchor can be numeric or already named in Listing; the projected reference proves symbolic LEAs.
+            const auto image_base_anchor = [&](const Instruction& instruction) -> std::string {
+                if (input.preferred_image_base == 0U || instruction.branch_target ||
+                    mnemonic(instruction.assembly) != "LEA")
+                    return {};
+                const auto destination = first_operand(instruction.assembly);
+                if (!destination.starts_with('R') || !is_general_purpose_register(destination))
+                    return {};
+                if (const auto anchor = memory_operand(instruction.assembly, input.preferred_image_base, 0U))
+                    return anchor->indexed ? std::string{} : canonical_gpr_register(destination);
+
+                // An analysis reference alone must not turn unrelated arithmetic into a full image-base reload.
+                const auto operands = first_two_masm_operands(instruction.assembly);
+                if (!operands || operands->second != "[__ImageBase]")
+                    return {};
+                const auto matches_image_base = [&](const core::Address& address) {
+                    return address.space == instruction.address.space && address.offset == input.preferred_image_base;
+                };
+                const auto projected = references_by_address.find(instruction.address);
+                if (std::ranges::any_of(instruction.references, [&](const ResolvedReference& reference) {
+                        return reference.kind != ReferenceKind::external && matches_image_base(reference.target);
+                    }) || (projected != references_by_address.end() &&
+                           std::ranges::any_of(projected->second, [&](const core::Reference& reference) {
+                               return reference.target && !reference.external && matches_image_base(*reference.target);
+                           })))
+                    return canonical_gpr_register(destination);
+                return {};
+            };
             std::set<std::string, std::less<>> image_base_registers;
             for (std::size_t load_index{}; load_index < function.instructions.size(); ++load_index) {
                 const auto& load = function.instructions[load_index];
-                // Listing may spell the anchor as a symbol (for example, __ImageBase) instead of a numeric VA;
-                // the instruction's resolved reference is equivalent evidence that LEA establishes the preferred
-                // image base. The broader address index may omit this synthetic linker anchor.
-                if (input.preferred_image_base != 0U && load.assembly.starts_with("LEA ")) {
-                    const bool referenced_image_base =
-                        std::ranges::any_of(load.references, [&](const ResolvedReference& reference) {
-                            return reference.kind != ReferenceKind::external &&
-                                   reference.target.space == load.address.space &&
-                                   reference.target.offset == input.preferred_image_base;
-                        }) || (references_by_address.contains(load.address) &&
-                               std::ranges::any_of(references_by_address.at(load.address), [&](const auto& reference) {
-                                   return reference.target && !reference.external &&
-                                          reference.target->space == load.address.space &&
-                                          reference.target->offset == input.preferred_image_base;
-                               }));
-                    if (const auto anchor = memory_operand(load.assembly, input.preferred_image_base, 0U);
-                        (anchor && !anchor->indexed) || referenced_image_base) {
-                        const auto destination = first_operand(load.assembly);
-                        if (is_general_purpose_register(destination))
-                            image_base_registers.emplace(canonical_gpr_register(destination));
-                    }
-                }
+                if (auto anchor = image_base_anchor(load); !anchor.empty())
+                    image_base_registers.emplace(std::move(anchor));
                 if (!load.assembly.starts_with("MOV ") || !load.assembly.contains('['))
                     continue;
-                const auto* add = next_instruction(load);
-                const auto* jump = add ? next_instruction(*add) : nullptr;
+                // Scheduled dispatches can re-establish the image base after a load that overwrites its address
+                // register. Step across only proven base reloads and NOPs; unrelated instructions or gaps end proof.
+                constexpr std::size_t maximum_intervening_instructions{8U};
+                std::array<std::string, maximum_intervening_instructions> reloaded_registers;
+                std::size_t reload_count{};
+                std::size_t remaining{maximum_intervening_instructions};
+                auto* add = next_instruction(load);
+                while (add && remaining != 0U && !add->branch_target) {
+                    auto anchor = image_base_anchor(*add);
+                    if (!anchor.empty())
+                        reloaded_registers[reload_count++] = std::move(anchor);
+                    else if (mnemonic(add->assembly) != "NOP")
+                        break;
+                    --remaining;
+                    add = next_instruction(*add);
+                }
+                auto* jump = add ? next_instruction(*add) : nullptr;
+                while (jump && remaining != 0U && !jump->branch_target && mnemonic(jump->assembly) == "NOP") {
+                    --remaining;
+                    jump = next_instruction(*jump);
+                }
                 if (!jump)
                     continue;
-                const auto base = resolve_switch_table_base(load, *add, *jump, input.preferred_image_base);
+                const auto base = resolve_switch_table_base(load, *add, *jump, input.preferred_image_base,
+                    std::span<const std::string>{reloaded_registers}.first(reload_count));
                 if (!base || !image_base_registers.contains(base->image_base_register))
                     continue;
-                SwitchTableDispatchCandidate candidate{function_index, load.address, base->address, {}, std::nullopt};
-                if (const auto operand = memory_operand(load.assembly, base->address.offset, input.preferred_image_base))
-                    candidate.slot_count = infer_guarded_index_count(
-                        function.instructions, load_index, operand->index_register);
+                SwitchTableDispatchCandidate candidate{function_index, load.address, base->address, {},
+                    infer_guarded_index_count(function.instructions, load_index, base->index_register),
+                    base->uses_reloaded_image_base};
                 if (const auto dispatch = references_by_address.find(jump->address);
                     dispatch != references_by_address.end())
                     for (const auto& edge : dispatch->second)

@@ -1009,6 +1009,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             telemetry::Field{"recode.source.masm.outcome", std::string{outcome}},
             telemetry::Field{"recode.source.masm.allowed_target_count",
                              static_cast<std::int64_t>(candidate.allowed.size())},
+            telemetry::Field{"recode.source.masm.uses_reloaded_image_base", candidate.uses_reloaded_image_base},
             telemetry::Field{"recode.source.masm.slot_count", static_cast<std::int64_t>(slot_count)},
             telemetry::Field{"recode.source.masm.missing_instruction_count",
                              static_cast<std::int64_t>(missing_count)},
@@ -1056,6 +1057,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     std::size_t switch_table_read_count{};
     std::size_t switch_table_capture_bytes{};
     std::size_t switch_table_resolved_count{};
+    std::size_t switch_table_relocated_base_reload_count{}; // Counts accepted reload candidates, not raw tables.
     std::size_t switch_table_slot_count{};
     std::size_t switch_table_discovery_scan_count{};
     std::size_t recursive_switch_table_candidate_count{};
@@ -1448,6 +1450,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         }
         record_switch_candidate(candidate, "accepted", table->second.size(), 0U,
                                 capture_extent, symbol_boundary_distance);
+        switch_table_relocated_base_reload_count += candidate.uses_reloaded_image_base ? 1U : 0U;
         }
         if (!captured_new_case_instructions)
             continue;
@@ -1487,6 +1490,12 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                  static_cast<std::int64_t>(switch_table_discovery_scan_count));
     switch_table_span->attribute("recode.source.masm.recursive_candidate_count",
                                  static_cast<std::int64_t>(recursive_switch_table_candidate_count));
+    switch_table_span->attribute("recode.source.masm.relocated_base_reload_count",
+                                 static_cast<std::int64_t>(switch_table_relocated_base_reload_count));
+    if (switch_table_relocated_base_reload_count != 0U)
+        telemetry::log(telemetry::Severity::debug, "source", "Resolved MASM switch dispatches with image-base reloads",
+                       std::array{telemetry::Field{"recode.source.masm.relocated_base_reload_count",
+                           static_cast<std::int64_t>(switch_table_relocated_base_reload_count)}});
     switch_table_span->result("switch_tables_resolved");
     switch_table_span.reset();
     const auto previous_synthesized_branch_reference_count = synthesized_direct_branch_reference_count;

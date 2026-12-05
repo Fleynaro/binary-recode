@@ -6,7 +6,7 @@
       "command": [
         "bridge-mcp-ghidra"
       ],
-      "enabled": false
+      "enabled": true
     },
     "vscode": {
       "type": "remote",

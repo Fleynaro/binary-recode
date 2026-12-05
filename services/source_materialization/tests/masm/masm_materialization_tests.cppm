@@ -2305,6 +2305,68 @@ TEST(MasmMaterializationService, SelectsSwitchDispatchesFromCapturedInstructionA
                     input, locations, references).empty());
 }
 
+// A byte selector can index a smaller RVA table through a different register. Recover the second table even when
+// its load overwrites the addressing base, but only when the following straight-line path reloads the full VA.
+TEST(MasmMaterializationService, DetectsSwitchDispatchWithIndependentImageBaseReload) {
+    masm::Input input;
+    input.preferred_image_base = 0x140000000U;
+    const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+    masm::Function function;
+    function.entity_id = "fn.remapped_switch";
+    function.instructions = {
+        {entry, {0x83U, 0xFAU, 0x20U}, "CMP EDX, 20h", {}, {}},
+        {{entry.space, entry.offset + 3U}, {0x77U, 0x3BU}, "JA 140001040h",
+         core::Address{entry.space, entry.offset + 0x40U}, {}},
+        {{entry.space, entry.offset + 5U}, {0x48U, 0x8DU, 0x0DU, 0xF4U, 0xEFU, 0xFFU, 0xFFU},
+         "LEA RCX, [140000000h]", {}, {}},
+        {{entry.space, entry.offset + 12U}, {0x0FU, 0xB6U, 0x84U, 0x11U, 0x20U, 0x30U, 0U, 0U},
+         "MOVZX EAX, BYTE PTR [RCX+RDX*1+3020h]", {}, {}},
+        {{entry.space, entry.offset + 20U}, {0x8BU, 0x8CU, 0x81U, 0U, 0x30U, 0U, 0U},
+         "MOV ECX, DWORD PTR [RCX+RAX*4+3000h]", {}, {}},
+        {{entry.space, entry.offset + 27U}, {0x90U}, "NOP", {}, {}},
+        {{entry.space, entry.offset + 28U}, {0x48U, 0x8DU, 0x05U, 0xDDU, 0xEFU, 0xFFU, 0xFFU},
+         "LEA RAX, [140000000h]", {}, {}},
+        {{entry.space, entry.offset + 35U}, {0x48U, 0x03U, 0xC8U}, "ADD RCX, RAX", {}, {}},
+        {{entry.space, entry.offset + 38U}, {0x90U}, "NOP", {}, {}},
+        {{entry.space, entry.offset + 39U}, {0xFFU, 0xE1U}, "JMP RCX", {}, {}},
+    };
+    input.functions.push_back(function);
+    const auto discover = [&] {
+        masm::InstructionLocationIndex locations;
+        for (std::size_t index{}; index < input.functions.front().instructions.size(); ++index)
+            locations[input.functions.front().instructions[index].address].emplace_back(0U, index);
+        return masm::MaterializationService{}.detect_switch_table_dispatches(input, locations, {});
+    };
+
+    const auto candidates = discover();
+    ASSERT_EQ(candidates.size(), 1U);
+    EXPECT_EQ(candidates.front().load, function.instructions[4U].address);
+    EXPECT_EQ(candidates.front().table, (core::Address{entry.space, 0x140003000U}));
+    EXPECT_TRUE(candidates.front().uses_reloaded_image_base);
+    EXPECT_FALSE(candidates.front().slot_count); // The outer byte-map guard does not bound the DWORD index.
+
+    auto& instructions = input.functions.front().instructions;
+    instructions[6U].assembly = "LEA RAX, [__ImageBase]";
+    instructions[6U].references.push_back({{entry.space, input.preferred_image_base}, masm::ReferenceKind::global,
+                                           "__ImageBase", "__ImageBase", 0U});
+    EXPECT_EQ(discover().size(), 1U);
+
+    // Even with an xref to the image base, these instructions do not establish the surviving 64-bit ADD input.
+    for (const auto reload : {"LEA EAX, [__ImageBase]", "LEA RAX, [RDX+140000000h]",
+                               "LEA RDX, [__ImageBase]", "MOV RAX, RDX"}) {
+        SCOPED_TRACE(reload);
+        instructions[6U].assembly = reload;
+        EXPECT_TRUE(discover().empty());
+    }
+
+    instructions = function.instructions;
+    instructions[5U].assembly = "LEA RCX, [140000000h]";
+    EXPECT_TRUE(discover().empty()) << "A reload into RCX loses the table entry.";
+    instructions = function.instructions;
+    ++instructions[6U].address.offset;
+    EXPECT_TRUE(discover().empty()) << "The matcher must not step over an uncovered byte.";
+}
+
 TEST(MasmMaterializationService, DiscoversNestedSwitchAfterAppendingCapturedCaseInstructions) {
     masm::Input input;
     input.implementation_relative_path = "functions/nested_switches.cpp";
