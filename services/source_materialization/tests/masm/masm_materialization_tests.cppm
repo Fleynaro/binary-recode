@@ -120,7 +120,7 @@ TEST(MasmMaterializationService, FindsMissingInstructionBytesOnlyInsideOneFuncti
     EXPECT_TRUE(masm::MaterializationService::find_instruction_gaps(input, std::array{selected}).empty());
 }
 
-TEST(MasmMaterializationService, UsesUnalignedVectorMovesForStackMemoryOperands) {
+TEST(MasmMaterializationService, UsesUnalignedVectorMovesForStackMemoryOperandsOnlyWhenRequested) {
     auto input = mixed_input();
     auto& instructions = input.functions.front().instructions;
     const auto space = instructions.front().address.space;
@@ -136,9 +136,14 @@ TEST(MasmMaterializationService, UsesUnalignedVectorMovesForStackMemoryOperands)
     const auto output = masm::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_NE(output->content.find("MOVUPS XMM0, XMMWORD PTR [RBP-20h]"), std::string::npos);
-    EXPECT_NE(output->content.find("MOVAPS XMM2, XMMWORD PTR [RDI+20h]"), std::string::npos);
-    EXPECT_NE(output->content.find("MOVAPS XMM1, XMM0"), std::string::npos);
+    EXPECT_NE(output->content.find("MOVAPS XMM0, XMMWORD PTR [RBP-20h]"), std::string::npos);
+    EXPECT_EQ(output->content.find("MOVUPS XMM0"), std::string::npos);
+    input.relax_stack_alignment = true;
+    const auto relaxed = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(relaxed);
+    EXPECT_NE(relaxed->content.find("MOVUPS XMM0, XMMWORD PTR [RBP-20h]"), std::string::npos);
+    EXPECT_NE(relaxed->content.find("MOVAPS XMM2, XMMWORD PTR [RDI+20h]"), std::string::npos);
+    EXPECT_NE(relaxed->content.find("MOVAPS XMM1, XMM0"), std::string::npos);
 }
 
 TEST(MasmMaterializationService, PreservesDecodedByteLengthForNopPadding) {
@@ -266,6 +271,15 @@ TEST(MasmMaterializationService, WidensShortBranchesToSeparatelyLinkedSymbols) {
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_NE(output->content.find("JMP NEAR PTR ?jump_target@@YAXXZ\n"), std::string::npos);
     EXPECT_NE(output->content.find("JNZ NEAR PTR ?conditional_target@@YAXXZ\n"), std::string::npos);
+    EXPECT_EQ(output->widened_branch_count, 2U);
+    EXPECT_TRUE(output->has_materialization_errors);
+    EXPECT_TRUE(output->compile_ready);
+    input.non_strict_errors = false;
+    const auto strict = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(strict);
+    EXPECT_FALSE(strict->compile_ready);
+    EXPECT_EQ(strict->widened_branch_count, 2U);
+    EXPECT_NE(strict->content.find(".ERR <Original short branch widened"), std::string::npos);
     EXPECT_EQ(output->content.find("RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH L_ram_140001000, 2"),
               std::string::npos);
     EXPECT_EQ(output->content.find("RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH L_ram_140001002, 2"),
@@ -543,7 +557,8 @@ TEST(MasmMaterialization, EmitsFunctionAndReferencesCppGlobalWithoutDefiningIt) 
     EXPECT_NE(output->content.find("L_ram_140001000:"), std::string::npos);
     EXPECT_EQ(output->content.find("branch target"), std::string::npos);
     EXPECT_EQ(output->content.find("unresolved reference"), std::string::npos);
-    EXPECT_NE(output->content.find("JZ NEAR PTR L_ram_140001000"), std::string::npos);
+    EXPECT_NE(output->content.find("JZ SHORT L_ram_140001000"), std::string::npos);
+    EXPECT_EQ(output->widened_branch_count, 0U);
     EXPECT_NE(output->content.find("CALL ?beta@@YAXXZ"), std::string::npos);
     EXPECT_NE(output->content.find("MOV ECX, DWORD PTR [?g_health@@3HA]"), std::string::npos);
     EXPECT_NE(output->content.find("EXTERN ?g_health@@3HA:BYTE"), std::string::npos);
@@ -1310,7 +1325,8 @@ TEST(MasmMaterialization, EmitsListingMnemonicsAndConvertsListingNumericSyntax) 
 
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_NE(output->content.find("MOV qword ptr [RSP + 0F8h], RBX"), std::string::npos);
-    EXPECT_NE(output->content.find("JZ NEAR PTR L_ram_140001000"), std::string::npos);
+    EXPECT_NE(output->content.find("JZ SHORT L_ram_140001000"), std::string::npos);
+    EXPECT_EQ(output->widened_branch_count, 0U);
     EXPECT_NE(output->content.find("CALL ?beta@@YAXXZ"), std::string::npos);
     EXPECT_NE(output->content.find("MOV ECX, DWORD PTR [?g_health@@3HA]"), std::string::npos);
     EXPECT_EQ(output->content.find("; MOV qword ptr"), std::string::npos);

@@ -926,6 +926,8 @@ struct Input final {
     std::size_t maximum_output_bytes{96U * 1024U * 1024U};
     /// Validated dispatch edges discovered from original table bytes, including cases omitted by Listing.
     std::map<core::Address, std::vector<core::Address>> verified_dispatch_targets;
+    /// Opt in to alignment-semantic changes for legacy mixed C++/ASM bodies.
+    bool relax_stack_alignment{};
 };
 
 /// Captured address indexes passed from runtime so switch-table policy does not rebuild project-wide lookup state.
@@ -1237,6 +1239,8 @@ struct Output final {
     bool compile_ready{};
     /// Known reconstruction failures independent of assembler error presentation.
     bool has_materialization_errors{};
+    /// Known branch width changes that invalidate original entry-relative offsets.
+    std::size_t widened_branch_count{};
 };
 
 /// Database-free deterministic renderer for MSVC MASM source companions.
@@ -2014,6 +2018,20 @@ public:
             std::ranges::sort(instruction_addresses);
             instruction_addresses.erase(std::unique(instruction_addresses.begin(), instruction_addresses.end()),
                                         instruction_addresses.end());
+            // A contiguous emitted run preserves original relative distances if encodings retain their widths.
+            std::map<core::Address, std::size_t> instruction_runs;
+            std::size_t run{};
+            for (std::size_t i{}; i < function.instructions.size(); ++i) {
+                const auto& current = function.instructions[i];
+                if (i != 0U) {
+                    const auto& previous = function.instructions[i - 1U];
+                    if (previous.address.space != current.address.space ||
+                        previous.bytes.size() > std::numeric_limits<std::uint64_t>::max() - previous.address.offset ||
+                        previous.address.offset + previous.bytes.size() != current.address.offset)
+                        ++run;
+                }
+                instruction_runs.try_emplace(current.address, run);
+            }
             std::size_t propagated_reference_count{};
             const auto propagated_references = infer_repeated_image_base_references(
                 function, input.preferred_image_base, input.verified_dispatch_targets, propagated_reference_count);
@@ -2031,6 +2049,14 @@ public:
                      << (remaining_instruction_labels.erase(instruction.address) != 0U ? "::\n" : ":\n");
                 const bool local_branch_target = instruction.branch_target &&
                     std::ranges::binary_search(instruction_addresses, *instruction.branch_target);
+                bool preserve_local_short{};
+                if (local_branch_target && instruction.bytes.size() == 2U &&
+                    instruction_runs.at(instruction.address) == instruction_runs.at(*instruction.branch_target) &&
+                    instruction.address.offset <= std::numeric_limits<std::uint64_t>::max() - 2U) {
+                    const auto next = instruction.address.offset + 2U;
+                    const auto target = instruction.branch_target->offset;
+                    preserve_local_short = target >= next ? target - next <= 127U : next - target <= 128U;
+                }
                 std::optional<Instruction> inferred_adjusted_instruction;
                 if (const auto inferred = propagated_references.find(instruction_index);
                     inferred != propagated_references.end() && !inferred->second.empty()) {
@@ -2086,7 +2112,8 @@ public:
                 std::vector<std::uint64_t> relocated_reference_targets;
                 const auto rendered = render_instruction(rendered_instruction, local_branch_target,
                                                           instruction_addresses, input.preferred_image_base,
-                                                          operand_symbols, relocated_reference_targets);
+                                                          operand_symbols, relocated_reference_targets,
+                                                          preserve_local_short, input.relax_stack_alignment);
                 if (const auto required = input.required_switch_tables.find(instruction.address);
                     required != input.required_switch_tables.end() &&
                     (!switch_table_labels.contains(required->second) ||
@@ -2094,7 +2121,7 @@ public:
                     const auto message = "Unresolved switch table at " + address_text(required->second) +
                                          " for dispatch load " + address_text(instruction.address);
                     output.has_materialization_errors = true;
-                code << assembler_error_directive(message, input.non_strict_errors);
+                    code << assembler_error_directive(message, input.non_strict_errors);
                     output.diagnostics.push_back(message);
                 }
                 for (const auto symbol : operand_symbols)
@@ -2150,6 +2177,16 @@ public:
                                                  address_text(instruction.address) + " in " + function.entity_id +
                                                  "; emitted an assembler error.");
                 } else {
+                    // COFF cannot relocate REL8 to a separate object. Preserve diagnostic source, but
+                    // never report the original layout as intact after widening a branch.
+                    if (instruction.bytes.size() == 2U && is_relative_branch_mnemonic(rendered_mnemonic) &&
+                        rendered->find(" NEAR PTR ") != std::string::npos) {
+                        ++output.widened_branch_count;
+                        output.has_materialization_errors = true;
+                        const auto diagnostic = "Original short branch widened at " + address_text(instruction.address);
+                        output.diagnostics.push_back(diagnostic);
+                        code << assembler_error_directive(diagnostic, input.non_strict_errors);
+                    }
                     code << *rendered << '\n';
                     const bool fixed_width_relative_branch =
                         is_relative_branch_mnemonic(rendered_mnemonic) &&
@@ -2760,7 +2797,8 @@ private:
         const Instruction& instruction, bool local_branch_target,
         std::span<const core::Address> local_instruction_addresses, std::uint64_t preferred_image_base,
         std::vector<std::string_view>& operand_symbols,
-        std::vector<std::uint64_t>& relocated_reference_targets) {
+        std::vector<std::uint64_t>& relocated_reference_targets,
+        bool preserve_local_short, bool relax_stack_alignment) {
         const auto first = instruction.assembly.find_first_not_of(" \t\r\n");
         if (first == std::string::npos)
             return std::nullopt;
@@ -2773,7 +2811,8 @@ private:
         if (result.empty())
             return std::nullopt;
 
-        normalize_alignment_sensitive_move(result);
+        if (relax_stack_alignment)
+            normalize_alignment_sensitive_move(result);
 
         auto operation = mnemonic(result);
         std::string normalized_mnemonic{operation};
@@ -2830,11 +2869,9 @@ private:
                     return "CALL" + result.substr(operand_offset);
             } else if (normalized_mnemonic == "JMP" || normalized_mnemonic == "JMPQ" ||
                        is_conditional_branch(normalized_mnemonic)) {
-                // One recovered function can be emitted as multiple PROC bodies when an address-taken
-                // instruction is captured separately. A same-function edge may therefore cross more than
-                // the 8-bit displacement range even though its original encoding was short. Force a rel32
-                // symbolic branch; the address is still resolved within this object and retains its target.
-                return normalized_mnemonic + " NEAR PTR " + label_for(*instruction.branch_target);
+                // Retain REL8 for contiguous local runs. MASM checks the final SHORT displacement.
+                return normalized_mnemonic + (preserve_local_short ? " SHORT " : " NEAR PTR ") +
+                       label_for(*instruction.branch_target);
             }
         }
 
