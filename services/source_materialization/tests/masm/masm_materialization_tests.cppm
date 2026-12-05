@@ -2214,6 +2214,24 @@ TEST(MsvcNameMangler, UsesEmittedAggregateSpellingForGlobalsWithoutChangingCanon
     EXPECT_EQ(*name, "?internal_pst@@3U_Mbstatet_@@A");
 }
 
+TEST(MasmCapturePolicy, CanonicalizesEveryArchitecturalGeneralPurposeRegisterAlias) {
+    for (const auto name : {"RAX", "EAX", "AX", "AL", "AH", " al "})
+        EXPECT_EQ(masm::canonical_gpr_register(name), "RAX");
+    for (const auto name : {"RBP", "EBP", "BP", "BPL"})
+        EXPECT_EQ(masm::canonical_gpr_register(name), "RBP");
+    for (const auto name : {"RSP", "ESP", "SP", "SPL"})
+        EXPECT_EQ(masm::canonical_gpr_register(name), "RSP");
+    for (const auto name : {"RDI", "EDI", "DI", "DIL"})
+        EXPECT_EQ(masm::canonical_gpr_register(name), "RDI");
+    for (const auto name : {"R10", "R10D", "R10W", "R10B"})
+        EXPECT_EQ(masm::canonical_gpr_register(name), "R10");
+    EXPECT_FALSE(masm::gpr_alias("XMM0"));
+    EXPECT_FALSE(masm::gpr_alias("R16"));
+    ASSERT_TRUE(masm::gpr_alias("AH"));
+    EXPECT_EQ(masm::gpr_alias("AH")->width, 1U);
+    EXPECT_EQ(masm::gpr_alias("EAX")->width, 4U);
+}
+
 TEST(MasmCapturePolicy, RecognizesOnlyProvenX64ImageRelativeSwitchTableSequence) {
     const core::Address load_address{core::AddressSpaceId{"ram"}, 0x140001000U};
     const masm::Instruction load{load_address,
@@ -2298,6 +2316,23 @@ TEST(MasmMaterializationService, SelectsSwitchDispatchesFromCapturedInstructionA
         input, locations, references);
     ASSERT_EQ(symbol_anchored.size(), 1U);
     EXPECT_EQ(symbol_anchored.front().table, selected.front().table);
+
+    // A prior anchor is not proof that the base survives an intervening write.
+    for (const auto clobber : {"MOV R10B, AL", "XOR R10D, R10D", "CALL RAX"}) {
+        SCOPED_TRACE(clobber);
+        auto modified = function;
+        for (std::size_t i = 1U; i < modified.instructions.size(); ++i)
+            modified.instructions[i].address.offset += 3U;
+        modified.instructions.insert(modified.instructions.begin() + 1U,
+            masm::Instruction{{entry.space, entry.offset + 7U}, {0x90U, 0x90U, 0x90U}, clobber, {}, {}});
+        masm::Input clobbered = input;
+        clobbered.functions.front() = std::move(modified);
+        masm::InstructionLocationIndex clobbered_locations;
+        for (std::size_t i{}; i < clobbered.functions.front().instructions.size(); ++i)
+            clobbered_locations[clobbered.functions.front().instructions[i].address].emplace_back(0U, i);
+        EXPECT_TRUE(masm::MaterializationService{}.detect_switch_table_dispatches(
+            clobbered, clobbered_locations, {}).empty());
+    }
 
     function.instructions[2U].assembly = "ADD RAX, R11";
     input.functions.front() = std::move(function);

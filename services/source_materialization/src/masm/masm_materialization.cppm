@@ -261,35 +261,55 @@ struct SwitchTableBase final {
 };
 
 /// Normalizes x86 register-width aliases so range checks can be matched to the register used by a table index.
-[[nodiscard]] inline std::string canonical_gpr_register(std::string_view token) {
+/// A GPR alias describes the architectural parent and the width of the explicit operand.
+struct GprAlias final {
+    std::string_view parent;
+    std::uint8_t width;
+};
+
+[[nodiscard]] inline std::string normalized_register_token(std::string_view token) {
     std::string result;
     result.reserve(token.size());
-    for (const auto character : token)
-        if (!std::isspace(static_cast<unsigned char>(character)))
-            result.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(character))));
-    if (result.size() == 3U && result[0] == 'E' &&
-        (result[1] == 'A' || result[1] == 'B' || result[1] == 'C' || result[1] == 'D' ||
-         (result[1] == 'S' && (result[2] == 'I' || result[2] == 'P')) ||
-         (result[1] == 'D' && (result[2] == 'I' || result[2] == 'X')))) {
-        result.erase(result.begin());
-        result.insert(result.begin(), 'R');
-    }
-    if (result.size() == 2U &&
-        ((result[0] == 'A' || result[0] == 'B' || result[0] == 'C' || result[0] == 'D') &&
-             (result[1] == 'L' || result[1] == 'H' || result[1] == 'X') ||
-         (result[0] == 'S' || result[0] == 'D' || result[0] == 'B' || result[0] == 'S') &&
-             (result[1] == 'I' || result[1] == 'P'))) {
-        result.insert(result.begin(), 'R');
-    }
-    if (result.size() >= 3U && result[0] == 'R' && (result.back() == 'D' || result.back() == 'W' ||
-                                                    result.back() == 'B')) {
-        const auto digits = std::string_view{result}.substr(1U, result.size() - 2U);
-        if (digits.size() <= 2U && std::ranges::all_of(digits, [](char value) {
-                return value >= '0' && value <= '9';
-            }))
-            result.pop_back();
-    }
+    for (const unsigned char character : token)
+        if (!std::isspace(character))
+            result.push_back(static_cast<char>(std::toupper(character)));
     return result;
+}
+
+[[nodiscard]] inline std::optional<GprAlias> gpr_alias(std::string_view token) {
+    const auto name = normalized_register_token(token);
+    // High-byte aliases share the parent of their low-byte and wider aliases.
+    static constexpr std::array<std::array<std::string_view, 5>, 16> aliases{{
+        {{"RAX", "EAX", "AX", "AL", "AH"}},
+        {{"RBX", "EBX", "BX", "BL", "BH"}},
+        {{"RCX", "ECX", "CX", "CL", "CH"}},
+        {{"RDX", "EDX", "DX", "DL", "DH"}},
+        {{"RSI", "ESI", "SI", "SIL", ""}},
+        {{"RDI", "EDI", "DI", "DIL", ""}},
+        {{"RBP", "EBP", "BP", "BPL", ""}},
+        {{"RSP", "ESP", "SP", "SPL", ""}},
+        {{"R8", "R8D", "R8W", "R8B", ""}},
+        {{"R9", "R9D", "R9W", "R9B", ""}},
+        {{"R10", "R10D", "R10W", "R10B", ""}},
+        {{"R11", "R11D", "R11W", "R11B", ""}},
+        {{"R12", "R12D", "R12W", "R12B", ""}},
+        {{"R13", "R13D", "R13W", "R13B", ""}},
+        {{"R14", "R14D", "R14W", "R14B", ""}},
+        {{"R15", "R15D", "R15W", "R15B", ""}},
+    }};
+    static constexpr std::array<std::uint8_t, 5> widths{8U, 4U, 2U, 1U, 1U};
+    if (!name.empty())
+        for (const auto& row : aliases)
+            for (std::size_t i{}; i < row.size(); ++i)
+                if (row[i] == name)
+                    return GprAlias{row.front(), widths[i]};
+    return std::nullopt;
+}
+
+[[nodiscard]] inline std::string canonical_gpr_register(std::string_view token) {
+    if (const auto alias = gpr_alias(token))
+        return std::string{alias->parent};
+    return normalized_register_token(token);
 }
 
 /// Parses the first instruction token and its first two comma-separated operands without retaining comments.
@@ -357,40 +377,8 @@ first_two_masm_operands(std::string_view assembly) {
         return result;
     };
     const auto register_width = [](std::string_view token) -> std::size_t {
-        std::string value;
-        for (const auto character : token)
-            if (!std::isspace(static_cast<unsigned char>(character)))
-                value.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(character))));
-        if (value.empty())
-            return 0U;
-        if (value.starts_with('R')) {
-            if (value.ends_with('D'))
-                return 4U;
-            if (value.ends_with('W'))
-                return 2U;
-            if (value.ends_with('B'))
-                return 1U;
-            const auto digits = std::string_view{value}.substr(1U);
-            if (!digits.empty() && std::ranges::all_of(digits, [](char character) {
-                    return character >= '0' && character <= '9';
-                }))
-                return 8U;
-        }
-        if (value.starts_with('E') &&
-            (value == "EAX" || value == "EBX" || value == "ECX" || value == "EDX" || value == "ESI" ||
-             value == "EDI" || value == "EBP" || value == "ESP"))
-            return 4U;
-        if (value == "AX" || value == "BX" || value == "CX" || value == "DX" || value == "SI" ||
-            value == "DI" || value == "BP" || value == "SP")
-            return 2U;
-        if (value == "AL" || value == "AH" || value == "BL" || value == "BH" || value == "CL" ||
-            value == "CH" || value == "DL" || value == "DH" || value == "SIL" || value == "DIL" ||
-            value == "BPL" || value == "SPL")
-            return 1U;
-        if (value == "RAX" || value == "RBX" || value == "RCX" || value == "RDX" || value == "RSI" ||
-            value == "RDI" || value == "RBP" || value == "RSP")
-            return 8U;
-        return 0U;
+        const auto alias = gpr_alias(token);
+        return alias ? alias->width : 0U;
     };
     const auto tracked_register = [](std::string_view value) {
         auto result = canonical_gpr_register(value);
@@ -1134,7 +1122,8 @@ public:
                     mnemonic(instruction.assembly) != "LEA")
                     return {};
                 const auto destination = first_operand(instruction.assembly);
-                if (!destination.starts_with('R') || !is_general_purpose_register(destination))
+                const auto alias = gpr_alias(destination);
+                if (!alias || alias->width != 8U)
                     return {};
                 if (const auto anchor = memory_operand(instruction.assembly, input.preferred_image_base, 0U))
                     return anchor->indexed ? std::string{} : canonical_gpr_register(destination);
@@ -1159,8 +1148,14 @@ public:
             std::set<std::string, std::less<>> image_base_registers;
             for (std::size_t load_index{}; load_index < function.instructions.size(); ++load_index) {
                 const auto& load = function.instructions[load_index];
-                if (auto anchor = image_base_anchor(load); !anchor.empty())
-                    image_base_registers.emplace(std::move(anchor));
+                // The load uses the incoming state; writes take effect after the address calculation.
+                const auto anchor = image_base_anchor(load);
+                const auto incoming_bases = image_base_registers;
+                std::erase_if(image_base_registers, [&](const auto& name) {
+                    return writes_general_purpose_register(load, name);
+                });
+                if (!anchor.empty())
+                    image_base_registers.emplace(anchor);
                 if (!load.assembly.starts_with("MOV ") || !load.assembly.contains('['))
                     continue;
                 // Scheduled dispatches can re-establish the image base after a load that overwrites its address
@@ -1188,7 +1183,7 @@ public:
                     continue;
                 const auto base = resolve_switch_table_base(load, *add, *jump, input.preferred_image_base,
                     std::span<const std::string>{reloaded_registers}.first(reload_count));
-                if (!base || !image_base_registers.contains(base->image_base_register))
+                if (!base || !incoming_bases.contains(base->image_base_register))
                     continue;
                 SwitchTableDispatchCandidate candidate{function_index, load.address, base->address, {},
                     infer_guarded_index_count(function.instructions, load_index, base->index_register),
@@ -2272,13 +2267,7 @@ private:
     }
 
     [[nodiscard]] static bool is_general_purpose_register(std::string_view value) {
-        const auto canonical = canonical_gpr_register(value);
-        static constexpr std::array registers{
-            std::string_view{"RAX"}, std::string_view{"RBX"}, std::string_view{"RCX"}, std::string_view{"RDX"},
-            std::string_view{"RSI"}, std::string_view{"RDI"}, std::string_view{"RBP"}, std::string_view{"RSP"},
-            std::string_view{"R8"}, std::string_view{"R9"}, std::string_view{"R10"}, std::string_view{"R11"},
-            std::string_view{"R12"}, std::string_view{"R13"}, std::string_view{"R14"}, std::string_view{"R15"}};
-        return std::ranges::find(registers, canonical) != registers.end();
+        return gpr_alias(value).has_value();
     }
 
     [[nodiscard]] static std::string_view first_operand(std::string_view assembly) noexcept {
@@ -2313,9 +2302,14 @@ private:
             }))
             return false;
         const auto operand = first_operand(instruction.assembly);
-        if (!is_general_purpose_register(operand))
+        const auto alias = gpr_alias(operand);
+        if (!alias || alias->width != 8U)
             return false;
-        destination = canonical_gpr_register(operand);
+        const auto operands = first_two_masm_operands(instruction.assembly);
+        const auto numeric = memory_operand(instruction.assembly, preferred_image_base, 0U);
+        if ((!numeric || numeric->indexed) && (!operands || operands->second != "[__ImageBase]"))
+            return false;
+        destination = std::string{alias->parent};
         return true;
     }
 
@@ -2330,31 +2324,39 @@ private:
                operation.starts_with("LOOP") || operation == "XBEGIN";
     }
 
-    /// Returns whether an instruction may overwrite the named GPR. Unknown destination forms are treated as writes.
+    /// Shared conservative register-effect policy for the two bounded image-base consumers.
+    /// Until decoded register effects are available, unknown operations invalidate all tracked values.
     [[nodiscard]] static bool writes_general_purpose_register(const Instruction& instruction,
-                                                              std::string_view register_name) {
-        std::string operation{mnemonic(instruction.assembly)};
-        std::ranges::transform(operation, operation.begin(), [](unsigned char character) {
-            return static_cast<char>(std::toupper(character));
-        });
-        if (operation == "CALL" || operation == "CALLQ" || operation == "SYSCALL" || operation == "SYSENTER" ||
-            operation == "INT" || operation == "INT3")
-            return false; // These are handled as unknown-call/control barriers for every tracked base register.
+                                                               std::string_view register_name) {
+        const auto operation = normalized_register_token(mnemonic(instruction.assembly));
+        if (operation.starts_with("LOOP"))
+            return register_name == "RCX";
+        if (operation == "PUSH" || operation == "PUSHF" || operation == "PUSHFD" || operation == "PUSHFQ")
+            return register_name == "RSP";
         if (operation.starts_with('J') || operation.starts_with("RET") || operation == "CMP" ||
-            operation == "TEST" || operation == "PUSH" || operation == "PUSHF" || operation == "PUSHFD" ||
-            operation == "PUSHFQ" || operation == "BT" || operation == "NOP" || operation == "PAUSE" ||
-            operation == "UD2" || operation == "INT" || operation == "INT3" || operation == "SYSCALL" ||
-            operation == "SYSENTER")
+            operation == "TEST" || operation == "BT" || operation == "NOP" || operation == "PAUSE")
             return false;
         if (operation == "XCHG" || operation == "XADD") {
             const auto operands = first_two_masm_operands(instruction.assembly);
-            return operands &&
-                   (canonical_gpr_register(operands->first) == register_name ||
-                    canonical_gpr_register(operands->second) == register_name);
+            return !operands ||
+                   canonical_gpr_register(operands->first) == register_name ||
+                   canonical_gpr_register(operands->second) == register_name;
         }
-        if (operation == "LOOP" || operation == "LOOPE" || operation == "LOOPNE")
-            return register_name == "RCX";
-        return canonical_gpr_register(first_operand(instruction.assembly)) == register_name;
+        // These forms have no implicit GPR destinations besides the explicit first operand.
+        static constexpr std::array destination_only{
+            std::string_view{"MOV"}, std::string_view{"MOVZX"}, std::string_view{"MOVSX"},
+            std::string_view{"MOVSXD"}, std::string_view{"LEA"}, std::string_view{"ADD"},
+            std::string_view{"SUB"}, std::string_view{"ADC"}, std::string_view{"SBB"},
+            std::string_view{"AND"}, std::string_view{"OR"}, std::string_view{"XOR"},
+            std::string_view{"INC"}, std::string_view{"DEC"}, std::string_view{"NEG"},
+            std::string_view{"NOT"}, std::string_view{"SHL"}, std::string_view{"SAL"},
+            std::string_view{"SHR"}, std::string_view{"SAR"}, std::string_view{"ROL"},
+            std::string_view{"ROR"}, std::string_view{"BSWAP"}};
+        if (std::ranges::contains(destination_only, operation) ||
+            operation.starts_with("CMOV") || operation.starts_with("SET"))
+            return canonical_gpr_register(first_operand(instruction.assembly)) == register_name;
+        // Includes calls, implicit-register instructions, unknown prefixes, and unsupported opcodes.
+        return true;
     }
 
     [[nodiscard]] static bool has_relocatable_instruction_reference(const ResolvedReference& reference) noexcept {
@@ -2451,18 +2453,9 @@ private:
                 ++inferred_count;
             }
 
-            std::string operation{mnemonic(instruction.assembly)};
-            std::ranges::transform(operation, operation.begin(), [](unsigned char character) {
-                return static_cast<char>(std::toupper(character));
+            std::erase_if(active_bases, [&](const auto& base) {
+                return writes_general_purpose_register(instruction, base.first);
             });
-            if (operation == "CALL" || operation == "CALLQ" || operation == "SYSCALL" ||
-                operation == "SYSENTER" || operation == "INT" || operation == "INT3") {
-                active_bases.clear();
-            } else {
-                std::erase_if(active_bases, [&](const auto& base) {
-                    return writes_general_purpose_register(instruction, base.first);
-                });
-            }
 
             while (next_anchor < anchors.size() && anchors[next_anchor].first == index) {
                 active_bases.insert_or_assign(anchors[next_anchor].second, Witnesses{});
