@@ -186,70 +186,72 @@ public:
             return left.entity_id == right.entity_id;
         }), candidates_.end());
         candidate_addresses_.reserve(candidates_.size());
-        for (const auto& candidate : candidates_)
+        prefix_last_byte_.reserve(candidates_.size());
+        for (const auto& candidate : candidates_) {
+            const auto start = candidate.address.offset;
+            const auto extent = candidate.storage_size == 0U ? 0U : candidate.storage_size - 1U;
+            const auto last = start + std::min(extent, std::numeric_limits<std::uint64_t>::max() - start);
+            const bool same_space = !candidate_addresses_.empty() &&
+                                    candidate_addresses_.back().space == candidate.address.space;
+            prefix_last_byte_.push_back(same_space ? std::max(last, prefix_last_byte_.back()) : last);
             candidate_addresses_.push_back(candidate.address);
+        }
     }
 
     [[nodiscard]] GlobalOwnerMatch resolve(
         const core::Address& target,
         const std::map<core::Address, core::MemoryRegion>& address_regions,
         std::span<const core::MemoryRegion> section_regions) const {
-        const auto nearest_match = reference_resolution::resolve_nearest_address(candidate_addresses_, target);
-        if (!nearest_match)
-            return {};
-        const auto nearest = candidates_.begin() + static_cast<std::ptrdiff_t>(nearest_match->candidate_index);
-        const auto target_region = address_regions.find(target);
-        const auto owner_region = address_regions.find(nearest->address);
-        if (target_region == address_regions.end() || owner_region == address_regions.end() ||
-            !section_materializer::share_contiguous_pe_section(section_regions, nearest->address, target))
-            return {{}, GlobalOwnerMatchKind::cross_section, false};
-        const bool split_regions = target_region->second.id != owner_region->second.id;
-        if (nearest_match->addend == 0U)
-            return {{std::pair{nearest->entity_id, std::uint64_t{0U}}}, GlobalOwnerMatchKind::exact, split_regions};
-        const auto candidate_start = nearest->address;
-        auto candidate = nearest;
-        for (;;) {
-            if (candidate->storage_size != 0U && nearest_match->addend < candidate->storage_size)
-                return {{std::pair{candidate->entity_id, nearest_match->addend}},
-                        GlobalOwnerMatchKind::interior, split_regions};
-            if (candidate == candidates_.begin())
-                break;
-            const auto previous = std::prev(candidate);
-            if (previous->address.space != candidate_start.space || previous->address.offset != candidate_start.offset)
-                break;
-            candidate = previous;
-        }
-        return {{}, GlobalOwnerMatchKind::outside_storage, split_regions};
+        return resolve_containing(target, [&](const core::Address& address) -> std::optional<bool> {
+            const auto target_region = address_regions.find(target);
+            const auto owner_region = address_regions.find(address);
+            if (target_region == address_regions.end() || owner_region == address_regions.end())
+                return std::nullopt;
+            if (target_region->second.id == owner_region->second.id)
+                return false;
+            if (section_materializer::share_contiguous_pe_section(section_regions, address, target))
+                return true;
+            return std::nullopt;
+        });
     }
 
-    /// Resolves an exact or interior global target using the same address ordering as function memory ownership.
-    /// Data-section callers require an explicit containing extent; aliases at one start are tried deterministically.
+    /// Data-section callers already use a single validated section catalog.
     [[nodiscard]] GlobalOwnerMatch resolve(const core::Address& target) const {
-        const auto nearest_match = reference_resolution::resolve_nearest_address(candidate_addresses_, target);
-        if (!nearest_match)
-            return {};
-        auto candidate = candidates_.begin() + static_cast<std::ptrdiff_t>(nearest_match->candidate_index);
-        if (nearest_match->addend == 0U)
-            return {{std::pair{candidate->entity_id, 0U}}, GlobalOwnerMatchKind::exact, false};
-        const auto nearest = candidate;
-        for (;;) {
-            if (candidate->storage_size != 0U && nearest_match->addend < candidate->storage_size)
-                return {{std::pair{candidate->entity_id, nearest_match->addend}},
-                        GlobalOwnerMatchKind::interior, false};
-            if (candidate == candidates_.begin())
-                break;
-            const auto previous = std::prev(candidate);
-            if (previous->address.space != nearest->address.space ||
-                previous->address.offset != nearest->address.offset)
-                break;
-            candidate = previous;
-        }
-        return {{}, GlobalOwnerMatchKind::outside_storage, false};
+        return resolve_containing(target, [](const core::Address&) { return std::optional<bool>{false}; });
     }
 
 private:
+    /// Walks only preceding candidates that can still own the address. A small intervening global or alias
+    /// does not hide an earlier containing object. Exact aliases retain deterministic ordering.
+    template <typename RegionCheck>
+    [[nodiscard]] GlobalOwnerMatch resolve_containing(const core::Address& target, RegionCheck&& check) const {
+        const auto nearest = reference_resolution::resolve_nearest_address(candidate_addresses_, target);
+        if (!nearest)
+            return {};
+        const auto nearest_region = check(candidates_[nearest->candidate_index].address);
+        auto match_kind = nearest_region ? GlobalOwnerMatchKind::outside_storage : GlobalOwnerMatchKind::cross_section;
+        for (auto index = nearest->candidate_index + 1U; index != 0U;) {
+            --index;
+            const auto& candidate = candidates_[index];
+            if (candidate.address.space != target.space || prefix_last_byte_[index] < target.offset)
+                break;
+            const auto addend = target.offset - candidate.address.offset;
+            if (addend != 0U && addend >= candidate.storage_size)
+                continue;
+            const auto split = index == nearest->candidate_index ? nearest_region : check(candidate.address);
+            if (!split) {
+                match_kind = GlobalOwnerMatchKind::cross_section;
+                continue;
+            }
+            return {{std::pair{candidate.entity_id, addend}},
+                    addend == 0U ? GlobalOwnerMatchKind::exact : GlobalOwnerMatchKind::interior, *split};
+        }
+        return {{}, match_kind, nearest_region.value_or(false)};
+    }
+
     std::vector<GlobalOwnerCandidate> candidates_;
     std::vector<core::Address> candidate_addresses_;
+    std::vector<std::uint64_t> prefix_last_byte_;
 };
 
 /// Bounded global linker facts captured for a section relocation; resolution is delegated to GlobalOwnerResolver.

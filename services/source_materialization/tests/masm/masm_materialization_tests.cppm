@@ -205,7 +205,7 @@ TEST(MasmMaterializationService, RendersErrorDirectivesConsistentlyForStrictness
               ".ERR <unresolved target at 0x14001234>\n");
 }
 
-TEST(MasmMaterializationService, AttachesResolvedReferencesAndCreatesPrivateFunctionStubs) {
+TEST(MasmMaterializationService, AttachesUnresolvedReferencesWithoutInventingAFunction) {
     const core::AddressSpaceId ram{"ram"};
     const core::Address source{ram, 0x140001000U};
     const core::Address local_target{ram, 0x140001008U};
@@ -213,7 +213,9 @@ TEST(MasmMaterializationService, AttachesResolvedReferencesAndCreatesPrivateFunc
     masm::Input input;
     input.implementation_relative_path = "functions/references.cpp";
     masm::Function function;
+    input.non_strict_errors = false;
     function.entity_id = "fn.references";
+    function.msvc_link_name = "?references@@YAXXZ";
     function.instructions = {
         {source, {0xE8U}, "CALL 140002000h", {}, {}},
         {{ram, 0x140001010U}, {0xEBU}, "JMP 140001008h", local_target, {}},
@@ -229,36 +231,36 @@ TEST(MasmMaterializationService, AttachesResolvedReferencesAndCreatesPrivateFunc
         masm::InstructionReferenceBinding{
             .source_address = source,
             .reference = {missing_target, masm::ReferenceKind::function, "missing::function", {}},
-            .unresolved_function_name = "missing::function",
-            .function_reference = true,
         },
         masm::InstructionReferenceBinding{
             .source_address = {ram, 0x140001010U},
             .reference = {local_target, masm::ReferenceKind::function, "fn.references", {}},
-            .function_reference = true,
             .local_branch = true,
         },
     };
 
-    const auto result = masm::MaterializationService{}.attach_instruction_references(input, locations, bindings, true);
+    masm::MaterializationService::order_captured_instructions(input, locations);
+    const auto result = masm::MaterializationService{}.attach_instruction_references(input, locations, bindings);
 
     ASSERT_TRUE(result) << result.error().message;
     EXPECT_EQ(result->attached_reference_count, 2U);
-    EXPECT_EQ(result->local_function_stub_count, 1U);
     EXPECT_EQ(result->local_branch_count, 1U);
-    ASSERT_EQ(input.functions.size(), 2U);
+    ASSERT_EQ(input.functions.size(), 1U);
     const auto& captured = input.functions.front();
     ASSERT_EQ(captured.instructions.size(), 3U);
     EXPECT_EQ(captured.instructions[0].address, source);
     EXPECT_EQ(captured.instructions[1].address, local_target);
     EXPECT_EQ(captured.instructions[2].address.offset, 0x140001010U);
     ASSERT_EQ(captured.instructions[0].references.size(), 1U);
-    EXPECT_EQ(captured.instructions[0].references.front().link_name,
-              masm::local_function_link_name(missing_target, "missing::function"));
+    EXPECT_TRUE(captured.instructions[0].references.front().link_name.empty());
     ASSERT_EQ(captured.instructions[2].references.size(), 1U);
     EXPECT_EQ(captured.instructions[2].references.front().kind, masm::ReferenceKind::local_label);
-    EXPECT_FALSE(input.functions.back().public_definition);
-    EXPECT_EQ(input.functions.back().instructions.front().assembly, "RET");
+    const auto rendered = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(rendered) << rendered.error().message;
+    EXPECT_FALSE(rendered->compile_ready);
+    EXPECT_NE(rendered->content.find(".ERR <Unresolved MASM reference at 0x140001000 to 0x140002000>"),
+              std::string::npos);
+    EXPECT_EQ(rendered->content.find("PROC PRIVATE"), std::string::npos);
 }
 
 TEST(MasmMaterializationService, TreatsDirectBranchAsLocalOnlyWhenTargetIsInTheSameFunction) {
@@ -301,10 +303,25 @@ TEST(MasmMaterializationService, RejectsStaleInstructionReferenceLocations) {
         .reference = {source, masm::ReferenceKind::global, "global", "?global@@3HA"},
     }};
 
-    const auto result = masm::MaterializationService{}.attach_instruction_references(input, locations, bindings, false);
+    const auto result = masm::MaterializationService{}.attach_instruction_references(input, locations, bindings);
 
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().code, core::DiagnosticCode::conflict);
+}
+
+TEST(MasmMaterialization, PreservesProcedureLinkageWhenAnExternalFunctionAddressIsAlsoTaken) {
+    auto input = mixed_input();
+    auto& instructions = input.functions.front().instructions;
+    const auto target = instructions[2U].references.front().target;
+    instructions[3U].assembly = "LEA RAX, [140001100h]";
+    instructions[3U].references = {{target, masm::ReferenceKind::global, "beta", "?beta@@YAXXZ"}};
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("EXTERN ?beta@@YAXXZ:PROC"), std::string::npos);
+    EXPECT_EQ(output->content.find("EXTERN ?beta@@YAXXZ:BYTE"), std::string::npos);
+    EXPECT_NE(output->content.find("LEA RAX, [?beta@@YAXXZ]"), std::string::npos);
 }
 
 TEST(MasmMaterialization, EmitsFunctionAndReferencesCppGlobalWithoutDefiningIt) {
@@ -460,21 +477,19 @@ TEST(MasmMaterialization, CopiesFixedReadBytesFromExecutableSectionIntoPrivateDa
     EXPECT_EQ(output->content.find("__ImageBase +"), std::string::npos);
 }
 
-TEST(MasmMaterialization, RedirectsExactGlobalFallbackFromCopiedDataToTheGlobalSymbol) {
+TEST(MasmMaterialization, UsesOneGlobalSymbolInInstructionsAndRelocatedData) {
     auto input = mixed_input();
     auto& instruction = input.functions.front().instructions[3U];
     const core::Address vtable{instruction.address.space, 0x140003400U};
     instruction.assembly = "LEA RAX, [140003400h]";
-    instruction.references = {{vtable, masm::ReferenceKind::local_data, "vtable fallback",
-                               "L_rdata_ram_140003400"}};
-    masm::ReadOnlyData fallback{vtable, "L_rdata_ram_140003400", {0U}, 1U};
-    fallback.global_alias_link_name = "?vftable@@3PEAXEA";
-    input.read_only_data.push_back(std::move(fallback));
+    const masm::ResolvedReference global{vtable, masm::ReferenceKind::global, "vtable",
+                                         "?vftable@@3PEAXEA", 0x0U};
+    instruction.references = {global};
     masm::ReadOnlyData holder{core::Address{instruction.address.space, 0x140003500U}, "L_rdata_ram_140003500",
                               std::vector<std::uint8_t>(8U), 8U};
     holder.relocations.push_back(
         {0U, 8U, masm::MemoryRelocationEncoding::pointer,
-         {vtable, masm::ReferenceKind::local_data, "vtable fallback", "L_rdata_ram_140003400"}});
+         global});
     input.read_only_data.push_back(std::move(holder));
 
     const auto output = masm::MaterializationService{}.materialize(input);
@@ -552,22 +567,19 @@ TEST(MasmMaterialization, RetainsAndDiagnosesUnresolvedCopiedAddressFieldBytes) 
     EXPECT_NE(output->content.find("DB 0DEh,0ADh,0BEh,0EFh,11h,22h,33h,44h"), std::string::npos);
 }
 
-TEST(MasmMaterialization, RedirectsInteriorCopiedRangeToNearestGeneratedGlobalWithWarning) {
+TEST(MasmMaterialization, UsesOneInteriorGlobalAddressInInstructionsAndRelocatedData) {
     auto input = mixed_input();
     auto& instruction = input.functions.front().instructions[3U];
     const core::Address address{instruction.address.space, 0x140003438U};
     instruction.assembly = "LEA RAX, [140003438h]";
-    instruction.references = {{address, masm::ReferenceKind::local_data, "interior vtable address",
-                               "L_rdata_ram_140003438"}};
-    masm::ReadOnlyData fallback{address, "L_rdata_ram_140003438", {0U}, 1U};
-    fallback.global_alias_link_name = "?vftable@@3PEAXEA";
-    fallback.global_alias_addend = 0x38U;
-    input.read_only_data.push_back(std::move(fallback));
+    const masm::ResolvedReference global{address, masm::ReferenceKind::global, "vtable",
+                                         "?vftable@@3PEAXEA", 0x38U};
+    instruction.references = {global};
     masm::ReadOnlyData holder{core::Address{instruction.address.space, 0x140003500U}, "L_rdata_ram_140003500",
                               std::vector<std::uint8_t>(8U), 8U};
     holder.relocations.push_back(
         {0U, 8U, masm::MemoryRelocationEncoding::pointer,
-         {address, masm::ReferenceKind::local_data, "interior vtable address", "L_rdata_ram_140003438"}});
+         global});
     input.read_only_data.push_back(std::move(holder));
 
     const auto output = masm::MaterializationService{}.materialize(input);
@@ -685,6 +697,49 @@ TEST(MasmMaterialization, ReusesResolvedImageBaseReferenceForRepeatedIndexedAcce
               std::string::npos);
     EXPECT_NE(output->content.find("MOV QWORD PTR [R10 + RCX*8h + IMAGEREL recode_data_virtual_start + 166e0h], R11"),
               std::string::npos);
+}
+
+TEST(MasmMaterialization, RepairsRepeatedImageBaseOperandsWithUnresolvedProjectedReferences) {
+    auto input = mixed_input();
+    input.non_strict_errors = false;
+    input.preferred_image_base = 0x140000000U;
+    auto& instructions = input.functions.front().instructions;
+    const auto space = instructions.front().address.space;
+    const core::Address image_base{space, input.preferred_image_base};
+    const core::Address first_table{space, input.preferred_image_base + 0x3300U};
+    const core::Address second_table{space, input.preferred_image_base + 0x3500U};
+    const masm::ResolvedReference first_owner{
+        first_table, masm::ReferenceKind::section_offset, "first table", "recode_data_start", 0x300U};
+    const masm::ResolvedReference second_owner{
+        second_table, masm::ReferenceKind::section_offset, "second table", "recode_data_start", 0x500U};
+
+    instructions = {
+        {{space, 0x140001000U}, {0x4CU, 0x8DU, 0x15U, 0U, 0U, 0U, 0U},
+         "LEA R10, [140000000h]", {}, {{image_base, masm::ReferenceKind::global, "image base", "__ImageBase"}}},
+        {{space, 0x140001007U}, {0x4AU, 0x83U, 0xBCU, 0xCAU, 0U, 0x33U, 0U, 0U, 0U},
+         "CMP QWORD PTR [R10 + RCX*8h + 3300h], 0", {}, {first_owner}},
+        {{space, 0x140001010U}, {0x4AU, 0x83U, 0xBCU, 0xCAU, 0U, 0x35U, 0U, 0U, 0U},
+         "CMP QWORD PTR [R10 + RCX*8h + 3500h], 0", {}, {second_owner}},
+        {{space, 0x140001019U}, {0x4DU, 0x89U, 0x9CU, 0xC2U, 0U, 0x33U, 0U, 0U},
+         "MOV QWORD PTR [R10 + RAX*8h + 3300h], R11", {},
+         {{first_table, masm::ReferenceKind::global, "unresolved projected global", {}}}},
+        {{space, 0x140001021U}, {0x4DU, 0x89U, 0x9CU, 0xCAU, 0U, 0x35U, 0U, 0U},
+         "MOV QWORD PTR [R10 + RCX*8h + 3500h], R11", {},
+         {{second_table, masm::ReferenceKind::external, "analysis-only target", "raw_name"}}},
+        {{space, 0x140001029U}, {0xC3U}, "RET", {}, {}},
+    };
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_EQ(output->propagated_image_base_reference_count, 2U);
+    EXPECT_NE(output->content.find("MOV QWORD PTR [R10 + RAX*8h + IMAGEREL recode_data_start + 300h], R11"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("MOV QWORD PTR [R10 + RCX*8h + IMAGEREL recode_data_start + 500h], R11"),
+              std::string::npos);
+    EXPECT_EQ(output->content.find(".ERR <Unresolved MASM reference"), std::string::npos);
+    EXPECT_EQ(output->content.find("EXTERN raw_name"), std::string::npos);
 }
 
 TEST(MasmMaterialization, StopsImageBaseReferencePropagationAfterBaseRegisterClobber) {
@@ -847,6 +902,25 @@ TEST(MasmMaterialization, EmitsImageRelativeIndexedManualLabelTableAfterConditio
 }
 
 /// Keeps a verified local dispatch table usable when Listing also names its original C++ global.
+TEST(MasmMaterialization, DiagnosesDiscoveredSwitchStorageThatCannotBeEmitted) {
+    auto input = mixed_input();
+    auto& load = input.functions.front().instructions.front();
+    load.assembly = "MOV EAX, DWORD PTR [R10+RCX*4+3000h]";
+    input.preferred_image_base = 0x140000000U;
+    input.required_switch_tables.emplace(load.address, core::Address{load.address.space, 0x140003000U});
+
+    for (const bool non_strict : {false, true}) {
+        input.non_strict_errors = non_strict;
+        const auto output = masm::MaterializationService{}.materialize(input);
+        ASSERT_TRUE(output) << output.error().message;
+        EXPECT_EQ(output->compile_ready, non_strict);
+        EXPECT_NE(output->content.find(non_strict ? ";.ERR <Unresolved switch table"
+                                                  : "\n.ERR <Unresolved switch table"), std::string::npos);
+        EXPECT_NE(output->content.find("ram:0x140003000 for dispatch load ram:0x140001000"),
+                  std::string::npos);
+    }
+}
+
 TEST(MasmMaterialization, BindsSwitchTableReferenceToCapturedTableInsteadOfCppGlobal) {
     auto input = mixed_input();
     input.preferred_image_base = 0x140000000U;
@@ -1024,7 +1098,7 @@ TEST(MasmMaterialization, EmitsListingMnemonicsAndConvertsListingNumericSyntax) 
     EXPECT_EQ(output->content.find("; MOV qword ptr"), std::string::npos);
 }
 
-TEST(MasmMaterialization, KeepsSyntheticFunctionStubsLocalToTheAssemblyUnit) {
+TEST(MasmMaterialization, KeepsCapturedPrivateFunctionsLocalToTheAssemblyUnit) {
     auto input = mixed_input();
     constexpr std::string_view stub_link_name{"?__recode_local_function_ram_140002000@@YAXXZ"};
     masm::Function stub;
@@ -1101,15 +1175,17 @@ TEST(MasmMaterialization, EmitsAssemblyErrorForAnInstructionWithoutDecodedListin
               std::string::npos);
 }
 
-TEST(MasmMaterialization, EmitsCompileabilityStubForAnEmptyCapturedBody) {
+TEST(MasmMaterialization, DiagnosesAnEmptyCapturedBodyWithoutReturningToTheCaller) {
     auto input = mixed_input();
     input.functions.front().instructions.clear();
+    input.non_strict_errors = false;
 
     const auto output = masm::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_TRUE(output->compile_ready);
-    EXPECT_NE(output->content.find("?alpha@@YAHXZ PROC\nRET\n?alpha@@YAHXZ ENDP"), std::string::npos);
+    EXPECT_FALSE(output->compile_ready);
+    EXPECT_NE(output->content.find("?alpha@@YAHXZ PROC\n.ERR <Missing decoded body"), std::string::npos);
+    EXPECT_NE(output->content.find("\nUD2\n?alpha@@YAHXZ ENDP"), std::string::npos);
     EXPECT_EQ(output->instruction_count, 1U);
 }
 
@@ -1942,6 +2018,11 @@ TEST(MasmCapturePolicy, RecognizesOnlyProvenX64ImageRelativeSwitchTableSequence)
     auto absolute_table = load;
     absolute_table.assembly = "MOV EAX, DWORD PTR [R10+RCX*4+140003000h]";
     EXPECT_FALSE(masm::resolve_switch_table_base(absolute_table, add, jump, 0x140000000U));
+
+    auto wrong_stride = load;
+    wrong_stride.assembly = "MOV EAX, DWORD PTR [R10+RCX*8+3000h]";
+    EXPECT_FALSE(masm::resolve_switch_table_base(wrong_stride, add, jump, 0x140000000U));
+
 }
 
 TEST(MasmMaterializationService, SelectsSwitchDispatchesFromCapturedInstructionAndReferenceIndexes) {
@@ -2050,6 +2131,9 @@ TEST(MasmMaterializationService, DiscoversNestedSwitchAfterAppendingCapturedCase
     append({space, 0x14000110DU}, {0x49U, 0x01U, 0xC9U}, "ADD RCX, R9");
     append({space, 0x140001110U}, {0xFFU, 0xE1U}, "JMP RCX");
 
+    // A recovered block can arrive out of address order across capture waves.
+    std::ranges::reverse(instructions);
+    service.order_captured_instructions(input, locations);
     auto nested = service.discover_unseen_switch_table_dispatches(input, locations, {}, discovered);
     ASSERT_EQ(nested.size(), 1U);
     EXPECT_EQ(nested.front().load, (core::Address{space, 0x140001105U}));
@@ -3226,6 +3310,19 @@ TEST(MasmCapturePolicy, UsesAStorageCoveringAliasForInteriorGlobalRelocations) {
     EXPECT_EQ(match.owner->first, "global.alpha");
     EXPECT_EQ(match.owner->second, 0x18U);
     EXPECT_EQ(match.kind, masm::GlobalOwnerMatchKind::interior);
+}
+
+TEST(MasmCapturePolicy, ShortInterveningGlobalDoesNotHideContainingStorage) {
+    const core::Address owner{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const core::Address nearby{owner.space, owner.offset + 0x10U};
+    const core::Address target{owner.space, owner.offset + 0x20U};
+    const masm::GlobalOwnerResolver resolver{{{"global.table", owner, 0x40U},
+                                             {"global.nearby", nearby, 0x8U}}};
+
+    const auto match = resolver.resolve(target);
+    ASSERT_TRUE(match.owner);
+    EXPECT_EQ(match.owner->first, "global.table");
+    EXPECT_EQ(match.owner->second, 0x20U);
 }
 
 TEST(MasmCapturePolicy, PlansDataSectionRelocationsImportsAndUnresolvedFieldsFromBoundedFacts) {

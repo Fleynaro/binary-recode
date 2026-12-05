@@ -1716,13 +1716,12 @@ BackendSourceRpcService::regenerate_masm_data_section(
                 }
                 if (resolved.display_name.empty())
                     resolved.display_name = reference.location_name;
-                code_reference_bindings.push_back({reference.source, std::move(resolved),
-                                                   reference.location_name, false, local_branch});
+                code_reference_bindings.push_back({reference.source, std::move(resolved), local_branch});
                 ++captured_code_reference_count;
             }
         }
         const auto attached_code_references = materialization_service.attach_instruction_references(
-            code_input, code_instruction_locations, code_reference_bindings, false);
+            code_input, code_instruction_locations, code_reference_bindings);
         if (!attached_code_references)
             return fail(attached_code_references.error(), "attach_address_taken_code_target_references");
         const auto materialized_code = materialization_service.materialize(code_input);

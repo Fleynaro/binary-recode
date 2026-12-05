@@ -32,7 +32,7 @@ struct Function final {
     std::string display_name;
     std::string msvc_link_name;
     std::vector<Instruction> instructions;
-    /// Public source definitions participate in the MSVC link-name ABI; synthetic stubs remain local to this object.
+    /// Public source definitions participate in the MSVC link-name ABI; captured private code remains local to this object.
     bool public_definition{true};
 };
 
@@ -54,8 +54,6 @@ struct ReadOnlyData final {
     std::uint32_t alignment{1U}; ///< Power-of-two alignment of the private label.
     std::vector<MemoryRelocation> relocations; ///< Non-overlapping fields ordered by byte offset.
     bool switch_table{}; ///< Proven DWORD dispatch table, rather than a byte-typed storage label.
-    std::string global_alias_link_name; ///< Generated global identity when this range is only a private fallback.
-    std::uint64_t global_alias_addend{}; ///< Offset from the generated global to this range's source address.
 };
 
 /// Exact numeric token that names a referenced memory base in decoded x86 operands.
@@ -609,17 +607,17 @@ first_two_masm_operands(std::string_view assembly) {
         ? "E" + result.substr(1U) : result + 'D';
     if (!assembly.starts_with("MOV" + destination + ",DWORDPTR[") || !assembly.contains('*'))
         return std::nullopt;
-    const auto memory = std::string_view{assembly}.substr(assembly.find('[') + 1U);
-    if (!memory.starts_with(base_register + '+') && !memory.contains('+' + base_register + '+') &&
-        !memory.ends_with('+' + base_register + ']'))
-        return std::nullopt;
+    if (base_register == result)
+        return std::nullopt; // The DWORD load would overwrite the register before it is added.
     const auto rva = read_little_endian_dword(
         std::span<const std::uint8_t>{load.bytes}.last(4U));
     if (rva > std::numeric_limits<std::uint64_t>::max() - image_base)
         return std::nullopt;
     const core::Address address{load.address.space, image_base + rva};
     const auto operand = memory_operand(load.assembly, address.offset, image_base);
-    if (!operand || !operand->image_relative || operand->width != 4U)
+    if (!operand || !operand->image_relative || operand->width != sizeof(std::uint32_t) ||
+        operand->index_scale != sizeof(std::uint32_t) || operand->index_register.empty() ||
+        canonical_gpr_register(operand->base_register) != base_register)
         return std::nullopt;
     return SwitchTableBase{address, base_register};
 }
@@ -740,6 +738,8 @@ struct Input final {
     std::vector<Function> functions;
     std::vector<GlobalDefinition> global_definitions;
     std::vector<ReadOnlyData> read_only_data;
+    /// Structurally identified dispatches that must bind to emitted switch storage.
+    std::map<core::Address, core::Address> required_switch_tables;
     std::size_t maximum_output_bytes{96U * 1024U * 1024U};
 };
 
@@ -758,19 +758,16 @@ using ReferenceAddressIndex = std::map<core::Address, std::vector<core::Referenc
 }
 
 /// One already-classified instruction reference whose project lookups are complete and ready for attachment.
-/// Runtime resolves target identities and linker names; the service owns instruction fanout and local-stub policy.
+/// Runtime resolves target identities and linker names; the service owns instruction fanout and local branch labels.
 struct InstructionReferenceBinding final {
     core::Address source_address; ///< Captured instruction address that owns this reference.
     ResolvedReference reference; ///< Linker-facing target and readable identity selected from bounded project facts.
-    std::string unresolved_function_name; ///< Original Listing/reference spelling used for a local fallback link name.
-    bool function_reference{}; ///< Whether a missing nonlocal target must receive a private RET stub.
     bool local_branch{}; ///< Whether every instruction at the source address branches to this target locally.
 };
 
 /// Bounded outcome counters for attaching references to captured instruction rows.
 struct InstructionReferenceAttachment final {
     std::size_t attached_reference_count{}; ///< Number of instruction rows that received a reference.
-    std::size_t local_function_stub_count{}; ///< Number of deduplicated local RET stubs appended to the input.
     std::size_t local_branch_count{}; ///< Number of bindings resolved to local instruction labels.
 };
 
@@ -960,6 +957,17 @@ struct Output final {
 /// Database-free deterministic renderer for MSVC MASM source companions.
 class MaterializationService final {
 public:
+    /// Restores address order and rebuilds the matching per-file index after a batch of code recovery.
+    static void order_captured_instructions(Input& input, InstructionLocationIndex& locations) {
+        locations.clear();
+        for (std::size_t function_index{}; function_index < input.functions.size(); ++function_index) {
+            auto& instructions = input.functions[function_index].instructions;
+            std::ranges::sort(instructions, {}, &Instruction::address);
+            for (std::size_t index{}; index < instructions.size(); ++index)
+                locations[instructions[index].address].emplace_back(function_index, index);
+        }
+    }
+
     /// Selects switch dispatch candidates from captured instructions and runtime-provided address indexes.
     /// A structurally proven image-relative load/add/jump is a candidate even when computed-jump xrefs are missing;
     /// the caller validates captured table bytes and destination ownership before materializing it.
@@ -1003,10 +1011,9 @@ public:
                                }));
                     if (const auto anchor = memory_operand(load.assembly, input.preferred_image_base, 0U);
                         (anchor && !anchor->indexed) || referenced_image_base) {
-                        const auto first = load.assembly.find_first_not_of(" \t", 4U);
-                        const auto last = load.assembly.find_first_of(" \t,", first);
-                        if (first < last)
-                            image_base_registers.emplace(load.assembly.substr(first, last - first));
+                        const auto destination = first_operand(load.assembly);
+                        if (is_general_purpose_register(destination))
+                            image_base_registers.emplace(canonical_gpr_register(destination));
                     }
                 }
                 if (!load.assembly.starts_with("MOV ") || !load.assembly.contains('['))
@@ -1080,10 +1087,15 @@ public:
             if (rva == 0U || rva > std::numeric_limits<std::uint64_t>::max() - input.preferred_image_base)
                 break;
             const core::Address target{candidate.table.space, input.preferred_image_base + rva};
-            // Computed-jump references are advisory because imported databases can omit some case edges. Keep
-            // additional slots only when they remain plausible nearby code targets; the runtime capture then
-            // verifies executable bytes, ownership, and a terminal control-flow boundary before emitting them.
-            if (!candidate.allowed.contains(target) &&
+            // Projected flow edges can be incomplete. An exact owned instruction or function range is stronger
+            // evidence than proximity and also permits cold cases far from the dispatch. Runtime still validates
+            // the ownership and executable extent of any missing instruction before emitting a relocation.
+            const auto location = instruction_locations.find(target);
+            const bool captured = location != instruction_locations.end() &&
+                std::ranges::any_of(location->second, [&](const auto& owner) {
+                    return owner.first == candidate.function_index;
+                });
+            if (!candidate.allowed.contains(target) && !captured && !function.body.contains(target) &&
                 (target.offset < function.key.entry.offset ||
                  (target.offset > candidate.load.offset && target.offset - candidate.load.offset > 4096U)))
                 break;
@@ -1483,16 +1495,14 @@ public:
     }
 
     /// Attaches pre-resolved references to every captured instruction at its source address.
-    /// This keeps source-to-instruction fanout, local branch labels, missing-function stubs, and post-capture
-    /// instruction ordering in the materialization service while runtime retains indexed entity resolution.
+    /// Runtime resolves identities and the materializer attaches them to the indexed instructions.
     /// @param input Mutable bounded MASM input whose function and instruction indices match the runtime capture.
     /// @param instruction_locations Capture-built address index mapping each instruction to its owning function row.
     /// @param bindings Ordered project-resolved references; callers keep source order stable for deterministic output.
-    /// @param sort_instruction_addresses Whether supplemental switch-case instructions require final address sorting.
-    /// @return Attachment and local-stub counts, or a diagnostic for invalid capture indices or budget overflow.
+    /// @return Attachment counts, or a diagnostic for invalid capture indices or budget overflow.
     [[nodiscard]] core::Result<InstructionReferenceAttachment> attach_instruction_references(
         Input& input, const InstructionLocationIndex& instruction_locations,
-        std::span<const InstructionReferenceBinding> bindings, bool sort_instruction_addresses) const {
+        std::span<const InstructionReferenceBinding> bindings) const {
         constexpr auto maximum_reference_bindings = capture_limits.references + capture_limits.instructions;
         if (input.functions.size() > capture_limits.functions || bindings.size() > maximum_reference_bindings)
             return std::unexpected(core::Error::make(
@@ -1500,27 +1510,11 @@ public:
                 "MASM instruction reference attachment exceeds the per-file capture budget"));
 
         InstructionReferenceAttachment result;
-        std::map<core::Address, Function> local_function_stubs;
         for (const auto& binding : bindings) {
             auto reference = binding.reference;
             if (binding.local_branch) {
                 reference.kind = ReferenceKind::local_label;
                 ++result.local_branch_count;
-            } else if (binding.function_reference && reference.link_name.empty()) {
-                // A target outside this materialized file still needs a defined local symbol for object linking;
-                // the stub stays private and makes no claim about the target's runtime behavior.
-                const auto [stub, inserted] = local_function_stubs.try_emplace(reference.target);
-                if (inserted) {
-                    stub->second.entity_id = "masm.local.function." + reference.target.space.name() + ":" +
-                                             std::format("{:x}", reference.target.offset);
-                    stub->second.display_name = binding.unresolved_function_name;
-                    stub->second.msvc_link_name = local_function_link_name(reference.target,
-                                                                           binding.unresolved_function_name);
-                    stub->second.public_definition = false;
-                    stub->second.instructions.push_back(
-                        {reference.target, {0xC3U}, "RET", std::nullopt, {}});
-                }
-                reference.link_name = stub->second.msvc_link_name;
             }
 
             const auto locations = instruction_locations.find(binding.source_address);
@@ -1538,14 +1532,6 @@ public:
             }
         }
 
-        result.local_function_stub_count = local_function_stubs.size();
-        for (auto& [address, stub] : local_function_stubs) {
-            static_cast<void>(address);
-            input.functions.push_back(std::move(stub));
-        }
-        if (sort_instruction_addresses)
-            for (auto& function : input.functions)
-                std::ranges::sort(function.instructions, {}, &Instruction::address);
         return result;
     }
 
@@ -1600,7 +1586,6 @@ public:
             std::uint64_t size{};
         };
         std::map<core::Address, SwitchTableLabel> switch_table_labels;
-        std::map<std::string, std::pair<std::string, std::uint64_t>, std::less<>> global_aliases;
         std::set<core::Address> exported_instruction_labels;
         for (const auto& blob : input.read_only_data) {
             if (!valid_assembler_identifier(blob.label) || blob.bytes.empty() || blob.alignment == 0U ||
@@ -1619,14 +1604,6 @@ public:
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::conflict,
                     "Multiple captured MASM switch tables share one source address"));
-            if (!blob.global_alias_link_name.empty()) {
-                if (!valid_symbol(blob.global_alias_link_name) ||
-                    !global_aliases.emplace(blob.label,
-                                            std::pair{blob.global_alias_link_name, blob.global_alias_addend}).second)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::invalid_argument,
-                        "A MASM copied range has an invalid or duplicate generated-global alias identity"));
-            }
             std::size_t previous_end{};
             for (const auto& relocation : blob.relocations) {
                 if (relocation.width == 0U || relocation.offset < previous_end ||
@@ -1671,8 +1648,7 @@ public:
         };
         std::ostringstream code;
         code << ".code\n";
-        // Render source-owned bodies first. Private fallback procedures are held until the actual instruction
-        // operands have been rendered, so only a stub whose decorated name was inserted into emitted code remains.
+        // Render source-owned bodies first. Private captures are emitted only when a rendered operand uses them.
         std::vector<const Function*> ordered_functions;
         ordered_functions.reserve(input.functions.size());
         for (const auto& function : input.functions)
@@ -1706,9 +1682,10 @@ public:
                 code << " PRIVATE";
             code << '\n';
             if (function.instructions.empty()) {
-                // The initial fallback prioritizes object-file compileability. Empty capture still gets a valid,
-                // intentionally non-equivalent body so one unavailable listing range cannot suppress the file.
-                code << "RET\n";
+                const auto message = "Missing decoded body for " + function.entity_id;
+                code << assembler_error_directive(message, input.non_strict_errors);
+                output.diagnostics.push_back(message);
+                code << "UD2\n";
                 ++output.instruction_count;
             }
             std::vector<core::Address> instruction_addresses;
@@ -1744,26 +1721,10 @@ public:
                 }
                 const auto& reference_source = inferred_adjusted_instruction
                     ? *inferred_adjusted_instruction : instruction;
-                std::optional<Instruction> alias_adjusted_instruction;
+                std::optional<Instruction> table_adjusted_instruction;
                 for (std::size_t reference_index{}; reference_index < reference_source.references.size();
                      ++reference_index) {
                     const auto& reference = reference_source.references[reference_index];
-                    if (reference.kind == ReferenceKind::local_data) {
-                        const auto alias = global_aliases.find(reference.link_name);
-                        if (alias == global_aliases.end())
-                            continue;
-                        if (!alias_adjusted_instruction)
-                            alias_adjusted_instruction = reference_source;
-                        auto& adjusted = alias_adjusted_instruction->references[reference_index];
-                        adjusted.kind = ReferenceKind::global;
-                        adjusted.link_name = alias->second.first;
-                        if (alias->second.second > std::numeric_limits<std::uint64_t>::max() - adjusted.addend)
-                            return std::unexpected(core::Error::make(
-                                core::DiagnosticCode::invalid_argument,
-                                "A generated-global MASM alias addend overflows the address width"));
-                        adjusted.addend += alias->second.second;
-                        continue;
-                    }
                     // A verified switch table is emitted as local data in this companion. Keep its instruction
                     // references bound to that emitted definition even when Listing also names a C++ global
                     // that is absent from an assembly-only build.
@@ -1778,9 +1739,9 @@ public:
                             reference.target.offset >= table_address.offset) {
                             const auto table_offset = reference.target.offset - table_address.offset;
                             if (table_offset < table->second.size) {
-                                if (!alias_adjusted_instruction)
-                                    alias_adjusted_instruction = reference_source;
-                                auto& adjusted = alias_adjusted_instruction->references[reference_index];
+                                if (!table_adjusted_instruction)
+                                    table_adjusted_instruction = reference_source;
+                                auto& adjusted = table_adjusted_instruction->references[reference_index];
                                 adjusted.kind = ReferenceKind::local_data;
                                 adjusted.link_name = table->second.name;
                                 adjusted.addend = table_offset;
@@ -1789,8 +1750,8 @@ public:
                         }
                     }
                 }
-                const auto& rendered_instruction = alias_adjusted_instruction
-                    ? *alias_adjusted_instruction : reference_source;
+                const auto& rendered_instruction = table_adjusted_instruction
+                    ? *table_adjusted_instruction : reference_source;
                 auto rendered_mnemonic = std::string{mnemonic(rendered_instruction.assembly)};
                 std::ranges::transform(rendered_mnemonic, rendered_mnemonic.begin(), [](unsigned char character) {
                     return static_cast<char>(std::toupper(character));
@@ -1807,6 +1768,15 @@ public:
                 const auto rendered = render_instruction(rendered_instruction, local_branch_target,
                                                           instruction_addresses, input.preferred_image_base,
                                                           operand_symbols, relocated_reference_targets);
+                if (const auto required = input.required_switch_tables.find(instruction.address);
+                    required != input.required_switch_tables.end() &&
+                    (!switch_table_labels.contains(required->second) ||
+                     !std::ranges::contains(relocated_reference_targets, required->second.offset))) {
+                    const auto message = "Unresolved switch table at " + address_text(required->second) +
+                                         " for dispatch load " + address_text(instruction.address);
+                    code << assembler_error_directive(message, input.non_strict_errors);
+                    output.diagnostics.push_back(message);
+                }
                 for (const auto symbol : operand_symbols)
                     used_operand_symbols.emplace(symbol);
                 if (std::ranges::contains(operand_symbols, std::string_view{"__ImageBase"}))
@@ -1814,10 +1784,12 @@ public:
                 std::set<std::string, std::less<>> annotations;
                 std::set<std::string, std::less<>> fallback_warnings;
                 for (const auto& reference : rendered_instruction.references) {
-                    if (reference.kind == ReferenceKind::global && reference.addend != 0U)
+                    if (std::ranges::contains(operand_symbols, std::string_view{reference.link_name}) &&
+                        reference.kind == ReferenceKind::global && reference.addend != 0U)
                         fallback_warnings.emplace(
                             "; Warning: Exact generated global not found; using the nearest generated global plus offset.");
-                    else if (reference.kind == ReferenceKind::section_offset)
+                    else if (std::ranges::contains(operand_symbols, std::string_view{reference.link_name}) &&
+                             reference.kind == ReferenceKind::section_offset)
                         fallback_warnings.emplace(
                             "; Warning: No generated global was found; using the mapped section start plus offset.");
                     if (reference.kind == ReferenceKind::local_label || reference.display_name.empty() ||
@@ -1881,14 +1853,10 @@ public:
         }
 
         std::ostringstream read_only_data;
-        const bool has_emitted_read_only_data = std::ranges::any_of(input.read_only_data, [](const auto& blob) {
-            return blob.global_alias_link_name.empty();
-        });
+        const bool has_emitted_read_only_data = !input.read_only_data.empty();
         if (has_emitted_read_only_data) {
             read_only_data << "recode_masm_rdata SEGMENT ALIGN(16) READ ALIAS(\".rdata\") 'CONST'\n";
             for (const auto& blob : input.read_only_data) {
-                if (!blob.global_alias_link_name.empty())
-                    continue;
                 read_only_data << "ALIGN " << blob.alignment << '\n';
                 read_only_data << blob.label << (blob.switch_table ? " LABEL DWORD\n" : " LABEL BYTE\n");
                 const auto bytes = std::span<const std::uint8_t>{blob.bytes};
@@ -1897,29 +1865,15 @@ public:
                     write_bytes(read_only_data, bytes.subspan(cursor, field.offset - cursor));
                     const auto& target = field.target;
                     std::string expression;
-                    auto relocation_addend = target.addend;
-                    auto relocation_kind = target.kind;
+                    const auto relocation_addend = target.addend;
+                    const auto relocation_kind = target.kind;
                     if (target.kind == ReferenceKind::local_label &&
                         !remaining_instruction_labels.contains(target.target)) {
                         expression = label_for(target.target);
                     } else if (target.kind == ReferenceKind::local_data) {
-                        if (const auto alias = global_aliases.find(target.link_name);
-                            alias != global_aliases.end()) {
-                            expression = assembler_name(alias->second.first);
-                            relocation_kind = ReferenceKind::global;
-                            auto global_reference = target;
-                            global_reference.kind = ReferenceKind::global;
-                            global_reference.link_name = alias->second.first;
-                            if (alias->second.second > std::numeric_limits<std::uint64_t>::max() - relocation_addend)
-                                return std::unexpected(core::Error::make(
-                                    core::DiagnosticCode::invalid_argument,
-                                    "A copied MASM relocation alias addend overflows the address width"));
-                            relocation_addend += alias->second.second;
-                            global_reference.addend = relocation_addend;
-                            add_external(global_reference, external_names, output.diagnostics);
-                        } else if (read_only_data_addresses.contains(target.link_name)) {
+                        if (const auto label = read_only_data_addresses.find(target.link_name);
+                            label != read_only_data_addresses.end() && label->second == target.target)
                             expression = target.link_name;
-                        }
                     } else if (target.kind != ReferenceKind::local_data && target.kind != ReferenceKind::local_label &&
                                valid_symbol(target.link_name) &&
                                (field.width == 4U || field.width == 8U)) {
@@ -2036,7 +1990,9 @@ public:
                                std::ranges::none_of(output.diagnostics, [](const std::string& diagnostic) {
                                    return diagnostic.find("has no valid linker name") != std::string::npos ||
                                           diagnostic.starts_with("Unresolved copied address field") ||
-                                          diagnostic.starts_with("Missing decoded instruction text");
+                                          diagnostic.starts_with("Missing decoded instruction text") ||
+                                          diagnostic.starts_with("Missing decoded body") ||
+                                          diagnostic.starts_with("Unresolved switch table");
                                });
         return output;
     }
@@ -2157,7 +2113,11 @@ private:
         return canonical_gpr_register(first_operand(instruction.assembly)) == register_name;
     }
 
-    /// Reuses a proven image-base displacement for repeated indexed accesses where Ghidra omits duplicate xrefs.
+    [[nodiscard]] static bool has_relocatable_instruction_reference(const ResolvedReference& reference) noexcept {
+        return reference.kind != ReferenceKind::external && valid_symbol(reference.link_name);
+    }
+
+    /// Reuses a proven image-base displacement when a repeated operand has no usable projected reference.
     /// Propagation is limited to one function, one unchanged base register, and targets with an existing resolved
     /// global/section owner. Any call or register write invalidates the proof; an anchor after prior control flow is
     /// not assumed to dominate later instructions.
@@ -2200,7 +2160,8 @@ private:
             for (const auto& reference : instruction.references) {
                 if ((reference.kind != ReferenceKind::global && reference.kind != ReferenceKind::section_offset) ||
                     reference.target.space != instruction.address.space ||
-                    reference.target.offset < preferred_image_base || reference.link_name.empty())
+                    reference.target.offset < preferred_image_base ||
+                    !has_relocatable_instruction_reference(reference))
                     continue;
                 const auto operand = std::ranges::find_if(operands, [&](const MemoryOperand& candidate) {
                     return candidate.indexed && candidate.has_unscaled_register &&
@@ -2235,8 +2196,10 @@ private:
                 const auto witness = active->second.by_target.find(target);
                 if (witness == active->second.by_target.end() ||
                     active->second.ambiguous_targets.contains(target) ||
-                    std::ranges::any_of(instruction.references, [target](const ResolvedReference& reference) {
-                        return reference.target.offset == target;
+                    std::ranges::any_of(instruction.references, [&](const ResolvedReference& reference) {
+                        return reference.target.space == instruction.address.space &&
+                               reference.target.offset == target &&
+                               has_relocatable_instruction_reference(reference);
                     }))
                     continue;
                 inferred[index].push_back(witness->second);
@@ -2405,7 +2368,7 @@ private:
             }
 
         for (const auto& reference : instruction.references) {
-            if (!valid_symbol(reference.link_name) || reference.kind == ReferenceKind::external)
+            if (!has_relocatable_instruction_reference(reference))
                 continue;
             auto expression = reference.kind == ReferenceKind::local_label ? label_for(reference.target)
                                                                           : assembler_name(reference.link_name);
@@ -2688,20 +2651,15 @@ private:
             return;
         }
         const auto assembler_link_name = assembler_name(reference.link_name);
-        const auto existing = external_names.find(assembler_link_name);
-        if (existing != external_names.end() && existing->second != reference.kind) {
-            if (existing->second == ReferenceKind::import_pointer || reference.kind == ReferenceKind::import_pointer) {
-                diagnostics.push_back("Reference " + reference.link_name +
-                                      " is used as an import address and another symbol kind; emitted as QWORD data.");
-                existing->second = ReferenceKind::import_pointer;
-                return;
-            }
-            diagnostics.push_back("Reference " + reference.link_name +
-                                  " is used as both code and data; emitted as a generic external data symbol.");
-            existing->second = ReferenceKind::external;
+        const auto [existing, inserted] = external_names.try_emplace(assembler_link_name, reference.kind);
+        if (inserted || existing->second == reference.kind)
             return;
-        }
-        external_names.try_emplace(assembler_link_name, reference.kind);
+        // A code symbol can also be the operand of an address-taking instruction. Its call sites still need
+        // a PROC declaration. Import identities describe pointer storage and keep the QWORD declaration.
+        if (existing->second == ReferenceKind::import_pointer || reference.kind == ReferenceKind::import_pointer)
+            existing->second = ReferenceKind::import_pointer;
+        else if (existing->second == ReferenceKind::function || reference.kind == ReferenceKind::function)
+            existing->second = ReferenceKind::function;
     }
 };
 
