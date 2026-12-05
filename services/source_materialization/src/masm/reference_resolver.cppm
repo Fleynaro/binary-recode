@@ -35,35 +35,126 @@ struct NearestAddress final {
                           target.offset - nearest->offset};
 }
 
-/// Parses the single numeric address inside a bracketed static memory operand.
-/// Indexed and arithmetic expressions are rejected so they cannot be mistaken for fixed addresses.
+/// Shared numeric-token grammar for Listing and MASM address expressions.
+[[nodiscard]] inline std::optional<std::uint64_t> parse_unsigned_literal(std::string_view text) {
+    int radix{10};
+    if (text.starts_with("0x") || text.starts_with("0X")) {
+        text.remove_prefix(2U);
+        radix = 16;
+    } else if (text.ends_with('h') || text.ends_with('H')) {
+        text.remove_suffix(1U);
+        radix = 16;
+    }
+    if (text.empty())
+        return std::nullopt;
+    std::uint64_t value{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value, radix);
+    if (error != std::errc{} || end != text.data() + text.size())
+        return std::nullopt;
+    return value;
+}
+
+/// A single displacement and x86 base/index terms, with source coordinates for symbolic rewriting.
+/// Identifier terms are syntactic only; consumers must prove their architectural meaning.
+struct AddressExpression {
+    std::optional<std::uint64_t> displacement;
+    std::size_t literal_offset{};
+    std::size_t literal_length{};
+    bool negative{};
+    std::string_view base;
+    std::string_view index;
+    std::size_t scale{};
+    bool ambiguous_base{};
+};
+
+[[nodiscard]] inline std::optional<AddressExpression> parse_address_expression(std::string_view expression) {
+    AddressExpression result;
+    std::size_t cursor{};
+    const auto skip_space = [&] {
+        while (cursor < expression.size() && std::isspace(static_cast<unsigned char>(expression[cursor])))
+            ++cursor;
+    };
+    const auto token = [&]() -> std::string_view {
+        skip_space();
+        const auto start = cursor;
+        while (cursor < expression.size() &&
+               (std::isalnum(static_cast<unsigned char>(expression[cursor])) || expression[cursor] == '_'))
+            ++cursor;
+        return expression.substr(start, cursor - start);
+    };
+    const auto identifier = [](std::string_view value) {
+        return !value.empty() && (std::isalpha(static_cast<unsigned char>(value.front())) || value.front() == '_');
+    };
+    const auto set_index = [&](std::string_view value, std::uint64_t scale) {
+        if (!identifier(value) || !result.index.empty() || result.ambiguous_base ||
+            (scale != 1U && scale != 2U && scale != 4U && scale != 8U))
+            return false;
+        result.index = value;
+        result.scale = static_cast<std::size_t>(scale);
+        return true;
+    };
+    skip_space();
+    bool negative{};
+    if (cursor < expression.size() && (expression[cursor] == '+' || expression[cursor] == '-'))
+        negative = expression[cursor++] == '-';
+    while (true) {
+        skip_space();
+        const auto start = cursor;
+        const auto left = token();
+        if (left.empty())
+            return std::nullopt;
+        const auto number = parse_unsigned_literal(left);
+        skip_space();
+        if (cursor < expression.size() && expression[cursor] == '*') {
+            ++cursor;
+            const auto right = token();
+            const auto right_number = parse_unsigned_literal(right);
+            if (negative || number.has_value() == right_number.has_value() ||
+                !(number ? set_index(right, *number) : set_index(left, *right_number)))
+                return std::nullopt;
+        } else if (number) {
+            if (result.displacement) // Multiple literals cannot be replaced by one symbolic field.
+                return std::nullopt;
+            result.displacement = *number;
+            result.negative = negative;
+            result.literal_offset = start;
+            result.literal_length = left.size();
+        } else {
+            if (negative || !identifier(left) || result.ambiguous_base)
+                return std::nullopt;
+            if (result.base.empty())
+                result.base = left;
+            else if (result.index.empty())
+                result.ambiguous_base = true; // Two unscaled registers have no unique base.
+            else
+                return std::nullopt;
+        }
+        skip_space();
+        if (cursor == expression.size())
+            return result;
+        const auto separator = expression[cursor++];
+        if (separator != '+' && separator != '-')
+            return std::nullopt;
+        negative = separator == '-';
+    }
+}
+
+/// Finds a single static memory address. Register, segment-relative, and compound expressions are not VAs.
 [[nodiscard]] inline std::optional<std::uint64_t> parse_static_memory_operand_value(std::string_view operand) {
+    operand = operand.substr(0U, operand.find_first_of(";#"));
     const auto open = operand.find('[');
     if (open == std::string_view::npos)
         return std::nullopt;
     const auto close = operand.find(']', open + 1U);
-    if (close == std::string_view::npos || operand.find('[', open + 1U) < close)
+    if (close == std::string_view::npos || operand.find('[', open + 1U) != std::string_view::npos)
         return std::nullopt;
-    auto literal = operand.substr(open + 1U, close - open - 1U);
-    while (!literal.empty() && std::isspace(static_cast<unsigned char>(literal.front())) != 0)
-        literal.remove_prefix(1U);
-    while (!literal.empty() && std::isspace(static_cast<unsigned char>(literal.back())) != 0)
-        literal.remove_suffix(1U);
-    int radix{10};
-    if (literal.starts_with("0x") || literal.starts_with("0X")) {
-        literal.remove_prefix(2U);
-        radix = 16;
-    } else if (literal.ends_with('h') || literal.ends_with('H')) {
-        literal.remove_suffix(1U);
-        radix = 16;
-    }
-    if (literal.empty())
+    const auto prefix_end = operand.find_last_not_of(" \t", open - 1U);
+    if (open != 0U && prefix_end != std::string_view::npos && operand[prefix_end] == ':')
         return std::nullopt;
-    std::uint64_t value{};
-    const auto [end, error] = std::from_chars(literal.data(), literal.data() + literal.size(), value, radix);
-    if (error != std::errc{} || end != literal.data() + literal.size())
+    const auto parsed = parse_address_expression(operand.substr(open + 1U, close - open - 1U));
+    if (!parsed || parsed->negative || !parsed->base.empty() || !parsed->index.empty())
         return std::nullopt;
-    return value;
+    return parsed->displacement;
 }
 
 /// Resolves a direct numeric address in a bracketed x64 memory operand using a bounded mapped region.

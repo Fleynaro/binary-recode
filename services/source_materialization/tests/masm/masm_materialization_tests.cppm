@@ -3990,6 +3990,33 @@ TEST(MasmReferenceResolver, ResolvesStaticVaAndRvaOperandsWithinMappedRegion) {
         "LEA RAX, [0x140010000]", space, region, 0x140000000U));
 }
 
+TEST(MasmReferenceResolver, ParsesStructuredAddressExpressionsWithoutConfusingDisplacementAndScale) {
+    constexpr std::uint64_t base{0x140000000U};
+    constexpr std::uint64_t target{base + 0x3000U};
+    for (const auto assembly : {"MOV EAX, DWORD PTR [R9+RCX*4+3000h]",
+                                "MOV EAX, DWORD PTR [4h*RCX + 0x3000 + R9]",
+                                "MOV EAX, DWORD PTR [3000h+R9+RCX*4h]"}) {
+        const auto operand = masm::memory_operand(assembly, target, base);
+        ASSERT_TRUE(operand);
+        EXPECT_TRUE(operand->image_relative);
+        EXPECT_EQ(operand->base_register, "R9");
+        EXPECT_EQ(operand->index_register, "RCX");
+        EXPECT_EQ(operand->index_scale, 4U);
+        EXPECT_EQ(operand->width, 4U);
+        EXPECT_EQ(operand->operand_index, 1U);
+        EXPECT_EQ(masm::references::parse_unsigned_literal(
+            std::string_view{assembly}.substr(operand->literal_start, operand->literal_length)), 0x3000U);
+    }
+    for (const auto assembly : {"MOV EAX, DWORD PTR [R9+RCX*4+3000h+1]",
+                                "MOV EAX, DWORD PTR [R9-RCX*4+3000h]",
+                                "MOV EAX, DWORD PTR [R9+RCX*4-3000h]",
+                                "MOV EAX, DWORD PTR [R9+RCX*3+3000h]",
+                                "MOV EAX, DWORD PTR GS:[R9+RCX*4+3000h]",
+                                "MOV EAX, DWORD PTR [R9+RCX*4+RDX*2+3000h]"}) {
+        EXPECT_FALSE(masm::memory_operand(assembly, target, base)) << assembly;
+    }
+}
+
 TEST(MasmReferenceResolver, ParsesOnlyDirectStaticMemoryOperandAddresses) {
     EXPECT_EQ(masm::references::parse_static_memory_operand_value("dword ptr [14022CA00h]"), 0x14022CA00U);
     EXPECT_EQ(masm::references::parse_static_memory_operand_value("[0x14022CA00]"), 0x14022CA00U);
@@ -3997,6 +4024,8 @@ TEST(MasmReferenceResolver, ParsesOnlyDirectStaticMemoryOperandAddresses) {
     EXPECT_FALSE(masm::references::parse_static_memory_operand_value("[RIP + 10h]"));
     EXPECT_FALSE(masm::references::parse_static_memory_operand_value("[RAX + 10h]"));
     EXPECT_FALSE(masm::references::parse_static_memory_operand_value("[14022CA00h + 4]"));
+    EXPECT_FALSE(masm::references::parse_static_memory_operand_value("GS:[14022CA00h]"));
+    EXPECT_FALSE(masm::references::parse_static_memory_operand_value("[14022CA00h], [1234h]"));
 }
 
 TEST(MasmCapturePolicy, ResolvesFunctionGlobalOwnersAcrossAdjacentSectionRegions) {

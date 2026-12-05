@@ -78,8 +78,7 @@ struct MemoryOperand final {
     bool has_unscaled_register{}; ///< Whether the address expression has an unscaled symbolic/register term.
 };
 
-/// Visits numeric displacements in bracketed x64 memory operands, preserving their register/index structure.
-/// Scale factors and negative terms are not address displacements. The scan is allocation-bounded by the instruction.
+/// Visits proven positive displacement tokens in structured bracket expressions.
 template <typename Visitor>
 inline void for_each_memory_operand(std::string_view assembly, Visitor&& visitor) {
     assembly = assembly.substr(0U, assembly.find_first_of(";#"));
@@ -95,83 +94,20 @@ inline void for_each_memory_operand(std::string_view assembly, Visitor&& visitor
         const auto end = assembly.find(']', cursor + 1U);
         if (end == std::string_view::npos)
             break;
-        std::vector<MemoryOperand> displacements;
-        bool register_term{};
-        bool unscaled_register{};
-        bool ambiguous_base_register{};
-        std::string base_register;
-        std::string index_register;
-        std::size_t index_scale{};
-        for (auto token = cursor + 1U; token < end;) {
-            if (!std::isalnum(static_cast<unsigned char>(assembly[token])) && assembly[token] != '_') {
-                ++token;
-                continue;
-            }
-            auto next = token + 1U;
-            while (next < end && (std::isalnum(static_cast<unsigned char>(assembly[next])) || assembly[next] == '_'))
-                ++next;
-            auto digits = assembly.substr(token, next - token);
-            const auto left = assembly.find_last_not_of(" \t", token - 1U);
-            const auto right = assembly.find_first_not_of(" \t", next);
-            const bool scale = assembly[left] == '*' || (right < end && assembly[right] == '*');
-            int radix{10};
-            if (digits.starts_with("0x") || digits.starts_with("0X")) {
-                radix = 16;
-                digits.remove_prefix(2U);
-            } else if (digits.ends_with('h') || digits.ends_with('H')) {
-                radix = 16;
-                digits.remove_suffix(1U);
-            }
-            std::uint64_t value{};
-            const auto [tail, error] = std::from_chars(digits.data(), digits.data() + digits.size(), value, radix);
-            if (error == std::errc{} && tail == digits.data() + digits.size()) {
-                if (!scale && assembly[left] != '-') {
-                    MemoryOperand field{token, next - token, 0U, operand_index};
-                    field.literal_value = value;
-                    displacements.push_back(std::move(field));
-                }
-            } else {
-                register_term = true;
-                unscaled_register |= !scale;
-                if (scale) {
-                    index_register = assembly.substr(token, next - token);
-                    if (right < end && assembly[right] == '*') {
-                        auto scale_start = assembly.find_first_not_of(" \t", right + 1U);
-                        auto scale_end = scale_start;
-                        while (scale_end < end && (std::isalnum(static_cast<unsigned char>(assembly[scale_end])) ||
-                                                   assembly[scale_end] == '_'))
-                            ++scale_end;
-                        auto scale_text = assembly.substr(scale_start, scale_end - scale_start);
-                        int scale_radix{10};
-                        if (scale_text.starts_with("0x") || scale_text.starts_with("0X")) {
-                            scale_radix = 16;
-                            scale_text.remove_prefix(2U);
-                        } else if (scale_text.ends_with('h') || scale_text.ends_with('H')) {
-                            scale_radix = 16;
-                            scale_text.remove_suffix(1U);
-                        }
-                        std::uint64_t parsed_scale{};
-                        const auto [scale_tail, scale_error] = std::from_chars(
-                            scale_text.data(), scale_text.data() + scale_text.size(), parsed_scale, scale_radix);
-                        if (scale_error == std::errc{} && scale_tail == scale_text.data() + scale_text.size() &&
-                            (parsed_scale == 1U || parsed_scale == 2U || parsed_scale == 4U || parsed_scale == 8U))
-                            index_scale = static_cast<std::size_t>(parsed_scale);
-                    }
-                } else if (base_register.empty()) {
-                    base_register = std::string{digits};
-                } else {
-                    ambiguous_base_register = true;
-                }
-            }
-            token = next;
-        }
-        for (auto& candidate : displacements) {
-            candidate.indexed = register_term;
-            candidate.has_unscaled_register = unscaled_register;
-            candidate.index_register = index_register;
-            candidate.index_scale = index_scale;
-            if (!ambiguous_base_register)
-                candidate.base_register = base_register;
+        const auto prefix_end = cursor != 0U ? assembly.find_last_not_of(" \t", cursor - 1U)
+                                             : std::string_view::npos;
+        const auto parsed = references::parse_address_expression(
+            assembly.substr(cursor + 1U, end - cursor - 1U));
+        if (parsed && parsed->displacement && !parsed->negative &&
+            (prefix_end == std::string_view::npos || assembly[prefix_end] != ':')) {
+            MemoryOperand candidate{cursor + 1U + parsed->literal_offset, parsed->literal_length, 0U, operand_index};
+            candidate.literal_value = *parsed->displacement;
+            candidate.indexed = !parsed->base.empty() || !parsed->index.empty();
+            candidate.has_unscaled_register = !parsed->base.empty();
+            candidate.index_register = parsed->index;
+            candidate.index_scale = parsed->scale;
+            if (!parsed->ambiguous_base)
+                candidate.base_register = parsed->base;
             auto prefix = std::string{assembly.substr(operand_start, cursor - operand_start)};
             std::ranges::transform(prefix, prefix.begin(), [](unsigned char c) {
                 return static_cast<char>(std::toupper(c));
@@ -348,19 +284,7 @@ first_two_masm_operands(std::string_view assembly) {
 
 /// Parses the immediate spelling used by common MASM and decoded-listing formats.
 [[nodiscard]] inline std::optional<std::uint64_t> parse_masm_unsigned_immediate(std::string_view text) {
-    int radix{10};
-    if (text.starts_with("0x") || text.starts_with("0X")) {
-        radix = 16;
-        text.remove_prefix(2U);
-    } else if (text.ends_with('h') || text.ends_with('H')) {
-        radix = 16;
-        text.remove_suffix(1U);
-    }
-    std::uint64_t value{};
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value, radix);
-    if (error != std::errc{} || end != text.data() + text.size())
-        return std::nullopt;
-    return value;
+    return references::parse_unsigned_literal(text);
 }
 
 /// Reads a proven unsigned index upper bound guarded before one indexed memory access.
