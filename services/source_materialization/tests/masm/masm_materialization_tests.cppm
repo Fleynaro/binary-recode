@@ -1437,6 +1437,7 @@ TEST(MasmMaterialization, CommentsUnresolvedReferenceErrorsByDefault) {
 
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_TRUE(output->compile_ready);
+    EXPECT_TRUE(output->has_materialization_errors);
     EXPECT_NE(output->content.find(";.ERR <Unresolved MASM reference at 0x140001007 to 0x140001100>"),
               std::string::npos);
     EXPECT_FALSE(output->diagnostics.empty());
@@ -1454,6 +1455,7 @@ TEST(MasmMaterialization, DoesNotTreatRegisterDerivedMemoryReferencesAsRelocatio
 
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_TRUE(output->compile_ready);
+    EXPECT_FALSE(output->has_materialization_errors);
     EXPECT_NE(output->content.find("MOV RCX, QWORD PTR [RCX - 8h]"), std::string::npos);
     EXPECT_EQ(output->content.find(".ERR <Unresolved MASM reference"), std::string::npos);
 }

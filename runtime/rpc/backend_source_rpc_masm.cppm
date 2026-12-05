@@ -2681,6 +2681,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     render_span.attribute("recode.source.masm.propagated_image_base_reference_count",
                           static_cast<std::int64_t>(output->propagated_image_base_reference_count));
     render_span.attribute("recode.source.masm.compile_ready", output->compile_ready);
+    render_span.attribute("recode.source.masm.has_materialization_errors", output->has_materialization_errors);
     render_span.result("rendered");
     telemetry::Span publish_span{"source.file.masm.publish", telemetry::current_operation_id(),
                                  telemetry::SpanKind::internal, "source"};

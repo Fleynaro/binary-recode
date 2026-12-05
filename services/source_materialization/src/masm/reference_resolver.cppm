@@ -647,19 +647,19 @@ struct DataSectionReferencePlan final {
     }
 
     plan.relocations.reserve(fields.size());
-    for (auto& [offset, field] : fields) {
-        if (!plan.relocations.empty()) {
-            auto& previous = plan.relocations.back();
-            if (offset < previous.offset + previous.width) {
-                previous.width = std::max(previous.offset + previous.width, offset + field.width) - previous.offset;
-                previous.target.kind = ReferenceKind::local_data;
-                previous.target.link_name.clear();
-                ++plan.overlapping_field_count;
-                continue;
+    section_materializer::visit_overlapping_field_groups(fields.begin(), fields.end(),
+        [](const auto& entry) { return entry.first; },
+        [](const auto& entry) { return entry.first + entry.second.width; },
+        [&](auto first, auto last, std::size_t end) {
+            auto field = std::move(first->second);
+            if (std::next(first) != last) {
+                field.width = end - first->first;
+                field.target.kind = ReferenceKind::local_data;
+                field.target.link_name.clear();
+                plan.overlapping_field_count += static_cast<std::size_t>(std::distance(first, last)) - 1U;
             }
-        }
-        plan.relocations.push_back(std::move(field));
-    }
+            plan.relocations.push_back(std::move(field));
+        });
     std::ranges::sort(plan.target_addresses);
     plan.target_addresses.erase(std::unique(plan.target_addresses.begin(), plan.target_addresses.end()),
                                 plan.target_addresses.end());

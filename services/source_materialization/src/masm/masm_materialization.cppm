@@ -1037,6 +1037,8 @@ struct Output final {
     std::size_t switch_table_reference_count{}; ///< Instruction operands redirected into captured table copies.
     std::size_t propagated_image_base_reference_count{}; ///< Repeated indexed accesses using a verified target.
     bool compile_ready{};
+    /// Known reconstruction failures independent of assembler error presentation.
+    bool has_materialization_errors{};
 };
 
 /// Database-free deterministic renderer for MSVC MASM source companions.
@@ -1906,6 +1908,7 @@ public:
             code << '\n';
             if (function.instructions.empty()) {
                 const auto message = "Missing decoded body for " + function.entity_id;
+                output.has_materialization_errors = true;
                 code << assembler_error_directive(message, input.non_strict_errors);
                 output.diagnostics.push_back(message);
                 code << "UD2\n";
@@ -1997,7 +2000,8 @@ public:
                      !std::ranges::contains(relocated_reference_targets, required->second.offset))) {
                     const auto message = "Unresolved switch table at " + address_text(required->second) +
                                          " for dispatch load " + address_text(instruction.address);
-                    code << assembler_error_directive(message, input.non_strict_errors);
+                    output.has_materialization_errors = true;
+                code << assembler_error_directive(message, input.non_strict_errors);
                     output.diagnostics.push_back(message);
                 }
                 for (const auto symbol : operand_symbols)
@@ -2037,6 +2041,7 @@ public:
                                         *rendered, reference.target.offset, input.preferred_image_base))
                         continue;
                     // A numeric address is not a linkable replacement for a missing owner; retain an error marker.
+                    output.has_materialization_errors = true;
                     code << assembler_error_directive(
                         std::format("Unresolved MASM reference at 0x{} to 0x{}",
                                      hex(instruction.address.offset), hex(reference.target.offset)),
@@ -2044,6 +2049,7 @@ public:
                 }
                 if (!rendered) {
                     // Missing decoded text cannot be represented faithfully; retain an error marker at the body.
+                    output.has_materialization_errors = true;
                     code << assembler_error_directive(
                         std::format("Missing decoded instruction text at 0x{}", hex(instruction.address.offset)),
                         input.non_strict_errors);
@@ -2074,7 +2080,7 @@ public:
                         continue;
                     if (!valid_symbol(reference.link_name) ||
                         std::ranges::contains(operand_symbols, std::string_view{reference.link_name}))
-                        add_external(reference, external_names, output.diagnostics);
+                        add_external(reference, external_names, output.diagnostics, output.has_materialization_errors);
                 }
                 code << '\n';
                 ++output.instruction_count;
@@ -2108,7 +2114,7 @@ public:
                                valid_symbol(target.link_name) &&
                                (field.width == 4U || field.width == 8U)) {
                         expression = assembler_name(target.link_name);
-                        add_external(target, external_names, output.diagnostics);
+                        add_external(target, external_names, output.diagnostics, output.has_materialization_errors);
                     }
                     const bool pointer = field.encoding == MemoryRelocationEncoding::pointer;
                     if (expression.empty() || field.width != (pointer ? 8U : 4U)) {
@@ -2116,6 +2122,7 @@ public:
                         const auto diagnostic = "Unresolved copied address field at " + address_text(source) +
                                                 "; original bytes retained because no symbolic relocation was proven.";
                         output.diagnostics.push_back(diagnostic);
+                        output.has_materialization_errors = true;
                         read_only_data << assembler_error_directive(
                             std::format("Unresolved copied address field at 0x{}", hex(source.offset)),
                             input.non_strict_errors);
@@ -2215,15 +2222,7 @@ public:
         if (output.content.size() > input.maximum_output_bytes)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                       "MASM output exceeds its per-file byte budget"));
-        // Keep readiness aligned with hard assembler errors for missing identities and missing decoded bodies.
-        output.compile_ready = input.non_strict_errors ||
-                               std::ranges::none_of(output.diagnostics, [](const std::string& diagnostic) {
-                                   return diagnostic.find("has no valid linker name") != std::string::npos ||
-                                          diagnostic.starts_with("Unresolved copied address field") ||
-                                          diagnostic.starts_with("Missing decoded instruction text") ||
-                                          diagnostic.starts_with("Missing decoded body") ||
-                                          diagnostic.starts_with("Unresolved switch table");
-                               });
+        output.compile_ready = input.non_strict_errors || !output.has_materialization_errors;
         return output;
     }
 
@@ -3014,10 +3013,11 @@ private:
 
     static void add_external(const ResolvedReference& reference,
                              std::map<std::string, ReferenceKind, std::less<>>& external_names,
-                             std::vector<std::string>& diagnostics) {
+                             std::vector<std::string>& diagnostics, bool& has_materialization_errors) {
         if (reference.kind == ReferenceKind::local_label)
             return;
         if (!valid_symbol(reference.link_name)) {
+            has_materialization_errors = true;
             diagnostics.push_back("Reference at " + address_text(reference.target) +
                                   " has no valid linker name; its decoded listing operand remains numeric.");
             return;

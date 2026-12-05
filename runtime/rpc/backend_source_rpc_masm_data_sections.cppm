@@ -2127,7 +2127,10 @@ BackendSourceRpcService::regenerate_masm_data_section(
                                static_cast<std::int64_t>(summary->relocation_count));
     publication_span.attribute("recode.source.masm.section.raw_bytes",
                                static_cast<std::int64_t>(summary->raw_byte_count));
-    publication_span.result(summary->compile_ready ? "published_compile_ready" : "published_with_compile_errors");
+    publication_span.attribute("recode.source.masm.section.has_materialization_errors",
+                               summary->has_materialization_errors);
+    publication_span.result(!summary->compile_ready ? "published_with_compile_errors" :
+                            summary->has_materialization_errors ? "published_incomplete" : "published_compile_ready");
     span.attribute("recode.source.masm.section.global_labels", static_cast<std::int64_t>(input.symbols.size()));
     span.attribute("recode.source.masm.section.reference_targets", static_cast<std::int64_t>(reference_targets.size()));
     span.attribute("recode.source.masm.section.exact_global_owner_matches",
@@ -2142,7 +2145,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
         return fail(core::Error::make(core::DiagnosticCode::projection_failure,
                                       "MASM data-section renderer did not produce a compile-ready artifact"),
                     "validate_render_result");
-    span.result("compile_ready");
+    span.result(summary->has_materialization_errors ? "incomplete_materialization" : "compile_ready");
     return std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
 }
 
