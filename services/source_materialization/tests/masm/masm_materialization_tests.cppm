@@ -2800,6 +2800,31 @@ TEST(MasmMaterializationService, PlansBoundedMemoryCopyRelocationsAndConservativ
     EXPECT_EQ(pointer_plan->target_addresses, (std::vector<core::Address>{target}));
     EXPECT_EQ(pointer_plan->target_entity_ids, (std::vector<std::string>{"global.target"}));
 
+    // A missing entity hint is compatible with the same proven field; conflicting identities are not.
+    auto missing_hint = pointer_reference;
+    missing_hint.target_entity.reset();
+    auto conflicting_hint = pointer_reference;
+    conflicting_hint.target_entity = core::EntityId{"global.other"};
+    for (const auto& hints : std::array{
+             std::array{missing_hint, pointer_reference}, std::array{pointer_reference, missing_hint}}) {
+        const auto plan = service.plan_memory_copy_relocations(
+            pointer_copy, source, 0U, pointer_bytes, hints, {}, image_base, locations);
+        ASSERT_TRUE(plan);
+        ASSERT_EQ(plan->relocations.size(), 1U);
+        EXPECT_EQ(plan->relocations.front().target.link_name, "global.target");
+        EXPECT_EQ(plan->overlapping_field_count, 0U);
+    }
+    for (const auto& hints : std::array{
+             std::array{conflicting_hint, pointer_reference}, std::array{pointer_reference, conflicting_hint}}) {
+        const auto plan = service.plan_memory_copy_relocations(
+            pointer_copy, source, 0U, pointer_bytes, hints, {}, image_base, locations);
+        ASSERT_TRUE(plan);
+        ASSERT_EQ(plan->relocations.size(), 1U);
+        EXPECT_EQ(plan->relocations.front().target.kind, masm::ReferenceKind::local_data);
+        EXPECT_TRUE(plan->relocations.front().target.link_name.empty());
+        EXPECT_EQ(plan->overlapping_field_count, 1U);
+    }
+
     auto stack_reference = pointer_reference;
     stack_reference.kind = core::ReferenceKind::stack;
     const std::array stack_kind_references{stack_reference};
@@ -3818,6 +3843,7 @@ TEST(MasmReferenceResolver, SectionFallbackRequiresActualContainedDataAddress) {
     region.id = core::EntityId{"region.test"};
     region.name = ".data";
     region.range = {start, {start.space, start.offset + 0xFFU}};
+    region.file_backed = true;
     region.initialized = true;
     region.permissions.readable = true;
     std::map<core::Address, core::MemoryRegion> regions{{target, region}};
@@ -3834,6 +3860,10 @@ TEST(MasmReferenceResolver, SectionFallbackRequiresActualContainedDataAddress) {
     EXPECT_FALSE(masm::resolve_mapped_section_address(target, regions));
     const masm::GlobalOwnerResolver owner{{{"global.stale", target, 8U}}};
     EXPECT_FALSE(owner.resolve(target, regions, {}).owner);
+    // A named global can own real storage even in an executable region, unlike a generic section anchor.
+    regions.at(target).range = region.range;
+    regions.at(target).permissions.executable = true;
+    EXPECT_TRUE(owner.resolve(target, regions, {}).owner);
 }
 
 TEST(MasmCapturePolicy, UsesAStorageCoveringAliasForInteriorGlobalRelocations) {

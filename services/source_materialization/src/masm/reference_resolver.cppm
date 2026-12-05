@@ -305,7 +305,7 @@ public:
                 return left.address.offset < right.address.offset;
             return left.entity_id < right.entity_id;
         });
-         candidate_addresses_.reserve(candidates_.size());
+        candidate_addresses_.reserve(candidates_.size());
         prefix_last_byte_.reserve(candidates_.size());
         for (const auto& candidate : candidates_) {
             const auto start = candidate.address.offset;
@@ -326,9 +326,7 @@ public:
             const auto target_region = address_regions.find(target);
             const auto owner_region = address_regions.find(address);
             if (target_region == address_regions.end() || owner_region == address_regions.end() ||
-                !target_region->second.range.contains(target) || !owner_region->second.range.contains(address) ||
-                !section_materializer::can_emit_section_address_anchor(target_region->second) ||
-                !section_materializer::can_emit_section_address_anchor(owner_region->second))
+                !target_region->second.range.contains(target) || !owner_region->second.range.contains(address))
                 return std::nullopt;
             if (target_region->second.id == owner_region->second.id)
                 return false;
@@ -707,6 +705,7 @@ struct DataSectionReferencePlan final {
     }
 
     MemoryCopyRelocationPlan plan;
+    std::set<std::size_t> conflicting_starts;
     for (const auto& edge : references) {
         if (edge.source.space != capture_start.space || edge.source.offset < capture_start.offset ||
             edge.source.offset - capture_start.offset >= captured_bytes.size())
@@ -752,14 +751,31 @@ struct DataSectionReferencePlan final {
             target.kind = ReferenceKind::local_data;
         }
         const auto [selected, inserted] = fields.try_emplace(start, MemoryRelocation{
-            start, end - start, format, std::move(target)});
-        if (!inserted && (selected->second.target.target != *edge.target ||
-                          selected->second.width != end - start || selected->second.encoding != format)) {
-            selected->second.width = std::max(selected->second.width, end - start);
-            selected->second.target = {*edge.target, ReferenceKind::local_data};
+            start, end - start, format, target});
+        if (!inserted) {
+            auto& field = selected->second;
+            auto& existing = field.target;
+            const bool clipped = target.kind == ReferenceKind::local_data ||
+                                 existing.kind == ReferenceKind::local_data;
+            const bool incompatible = existing.target != target.target || field.width != end - start ||
+                                      field.encoding != format || existing.addend != target.addend ||
+                                      (!existing.link_name.empty() && !target.link_name.empty() &&
+                                       existing.link_name != target.link_name);
+            if (incompatible)
+                conflicting_starts.emplace(start);
+            if (incompatible || clipped || conflicting_starts.contains(start)) {
+                // A conflicting or clipped field must stay raw. Select its diagnostic address and
+                // shape deterministically so permuting evidence cannot change the resulting plan.
+                field.width = std::max(field.width, end - start);
+                field.encoding = std::min(field.encoding, format);
+                existing = {std::min(existing.target, target.target), ReferenceKind::local_data};
+            } else if (existing.kind == ReferenceKind::external && existing.link_name.empty()) {
+                existing.link_name = std::move(target.link_name);
+            }
         }
     }
 
+    plan.overlapping_field_count = conflicting_starts.size();
     plan.relocations.reserve(fields.size());
     section_materializer::visit_overlapping_field_groups(fields.begin(), fields.end(),
         [](const auto& entry) { return entry.first; },
