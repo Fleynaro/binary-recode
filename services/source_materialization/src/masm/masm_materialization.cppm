@@ -1124,26 +1124,46 @@ enum class AddressTakenCodeTargetFlowDisposition : std::uint8_t { continue_fallt
     return instruction.mnemonic + ' ' + instruction.assembly;
 }
 
+/// Common validation for every recovered instruction, before admitting it into an owned byte range.
+[[nodiscard]] inline bool valid_recovered_instruction(const core::Instruction& instruction,
+                                                       const core::Address& first, std::uint64_t cursor,
+                                                       std::uint64_t remaining) noexcept {
+    return instruction.key.address.space == first.space && instruction.key.address.offset == cursor &&
+           instruction.length != 0U && instruction.length <= 15U &&
+           instruction.length == instruction.bytes.size() && instruction.length <= remaining &&
+           instruction.length <= std::numeric_limits<std::uint64_t>::max() - cursor &&
+           (!instruction.mnemonic.empty() || !instruction.assembly.empty());
+}
+
+/// Only direct decoded control-flow targets are linker references. Indirect operand addresses are not.
+[[nodiscard]] inline std::optional<core::ReferenceKind> recovered_direct_flow_kind(core::FlowKind kind) noexcept {
+    switch (kind) {
+    case core::FlowKind::branch: return core::ReferenceKind::unconditional_jump;
+    case core::FlowKind::conditional_branch: return core::ReferenceKind::conditional_jump;
+    case core::FlowKind::call: return core::ReferenceKind::unconditional_call;
+    case core::FlowKind::conditional_call: return core::ReferenceKind::conditional_call;
+    default: return std::nullopt;
+    }
+}
+
 /// Returns whether a contiguous Listing prefix starting at an address already proves a bounded code body.
 /// A row beginning at the target is not sufficient by itself: incomplete analysis can omit the terminal row.
 [[nodiscard]] inline bool address_taken_code_target_listing_has_terminal(
     std::span<const core::contracts::ListingQueryRecord> records, core::Address first) noexcept {
-    constexpr std::size_t maximum_instruction_bytes{15U};
     auto cursor = first.offset;
     for (const auto& row : records) {
         const auto& instruction = row.instruction;
-        if (instruction.key.address.space != first.space || instruction.key.address.offset != cursor ||
-            instruction.length == 0U || instruction.length > maximum_instruction_bytes ||
-            instruction.length != instruction.bytes.size() ||
-            (instruction.mnemonic.empty() && instruction.assembly.empty()))
+        if (!valid_recovered_instruction(instruction, first, cursor,
+                                         std::numeric_limits<std::uint64_t>::max() - cursor))
+            return false;
+        if (recovered_direct_flow_kind(instruction.flow.kind) && !instruction.flow.target)
             return false;
         const auto disposition = classify_address_taken_code_target_flow(
             instruction.flow.kind, instruction.flow.target.has_value(), instruction.flow.has_fallthrough,
             instruction.mnemonic);
         if (disposition == AddressTakenCodeTargetFlowDisposition::terminal)
             return true;
-        if (disposition == AddressTakenCodeTargetFlowDisposition::unsupported ||
-            cursor > std::numeric_limits<std::uint64_t>::max() - instruction.length)
+        if (disposition == AddressTakenCodeTargetFlowDisposition::unsupported)
             return false;
         cursor += instruction.length;
     }
@@ -1455,7 +1475,6 @@ public:
     [[nodiscard]] core::Result<SwitchTableCaseTailCapture> capture_switch_table_case_tail(
         std::span<const core::contracts::ListingQueryRecord> records, core::Address first) const {
         constexpr std::size_t maximum_record_count{256U};
-        constexpr std::size_t maximum_instruction_bytes{15U};
         if (records.size() > maximum_record_count)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable,
@@ -1467,9 +1486,8 @@ public:
         auto cursor = first.offset;
         for (const auto& row : records) {
             const auto& decoded = row.instruction;
-            if (decoded.key.address.space != first.space || decoded.key.address.offset != cursor ||
-                decoded.length == 0U || decoded.length > maximum_instruction_bytes ||
-                decoded.length != decoded.bytes.size() ||
+            if (!valid_recovered_instruction(decoded, first, cursor,
+                                              std::numeric_limits<std::uint64_t>::max() - cursor) ||
                 (decoded.flow.kind != core::FlowKind::none && decoded.flow.kind != core::FlowKind::return_op))
                 break;
             auto assembly = masm_instruction_text(decoded);
@@ -1481,8 +1499,6 @@ public:
                 capture.ends_in_return = true;
                 break;
             }
-            if (cursor > std::numeric_limits<std::uint64_t>::max() - decoded.length)
-                break;
             cursor += decoded.length;
         }
         return capture;
@@ -1514,151 +1530,85 @@ public:
         return std::nullopt;
     }
 
-    /// Captures a straight-line code target only when decoded Listing flow proves a terminal JMP or return.
-    /// This keeps address-taken executable targets linkable without manufacturing a behaviorless procedure.
+    /// Captures a contiguous code target only when decoded Listing flow proves its terminal.
     [[nodiscard]] std::optional<AddressTakenCodeTargetCapture> capture_address_taken_code_target(
         std::span<const core::contracts::ListingQueryRecord> records, core::Address first,
         std::string entity_id, std::string link_name) const {
-        constexpr std::size_t maximum_instruction_bytes{15U};
-        if (records.empty() || records.size() > capture_limits.address_taken_code_target_instructions || entity_id.empty() ||
-            !valid_msvc_link_name(link_name))
-            return std::nullopt;
-
-        AddressTakenCodeTargetCapture capture;
-        capture.function.entity_id = std::move(entity_id);
-        capture.function.display_name = "address-taken code at " + address_text(first);
-        capture.function.msvc_link_name = std::move(link_name);
-        capture.function.public_definition = false;
-        capture.function.instructions.reserve(records.size());
-        capture.control_references.reserve(records.size());
-
-        auto cursor = first.offset;
-        std::size_t total_bytes{};
-        bool terminated{};
-        for (const auto& row : records) {
-            const auto& decoded = row.instruction;
-            if (decoded.key.address.space != first.space || decoded.key.address.offset != cursor ||
-                decoded.length == 0U || decoded.length > maximum_instruction_bytes ||
-                decoded.length != decoded.bytes.size() || (decoded.mnemonic.empty() && decoded.assembly.empty()) ||
-                decoded.length > capture_limits.address_taken_code_target_bytes - total_bytes)
-                return std::nullopt;
-
-            auto assembly = masm_instruction_text(decoded);
-            capture.function.instructions.push_back(
-                {decoded.key.address, decoded.bytes.values(), std::move(*assembly), decoded.flow.target, {}});
-
-            if (decoded.flow.target) {
-                core::Reference reference;
-                reference.source = decoded.key.address;
-                reference.target = decoded.flow.target;
-                if (decoded.flow.kind == core::FlowKind::branch)
-                    reference.kind = core::ReferenceKind::unconditional_jump;
-                else if (decoded.flow.kind == core::FlowKind::conditional_branch)
-                    reference.kind = core::ReferenceKind::conditional_jump;
-                else if (decoded.flow.kind == core::FlowKind::conditional_call)
-                    reference.kind = core::ReferenceKind::conditional_call;
-                else if (decoded.flow.kind == core::FlowKind::call)
-                    reference.kind = core::ReferenceKind::unconditional_call;
-                else if (decoded.flow.kind != core::FlowKind::none &&
-                         decoded.flow.kind != core::FlowKind::indirect_branch &&
-                         decoded.flow.kind != core::FlowKind::indirect_call &&
-                         decoded.flow.kind != core::FlowKind::return_op)
-                    return std::nullopt;
-                if (reference.kind == core::ReferenceKind::conditional_jump ||
-                    reference.kind == core::ReferenceKind::unconditional_jump ||
-                    reference.kind == core::ReferenceKind::conditional_call ||
-                    reference.kind == core::ReferenceKind::unconditional_call)
-                    capture.control_references.push_back(std::move(reference));
-            }
-
-            total_bytes += decoded.length;
-            const auto flow_disposition = classify_address_taken_code_target_flow(
-                decoded.flow.kind, decoded.flow.target.has_value(), decoded.flow.has_fallthrough, decoded.mnemonic);
-            if (flow_disposition == AddressTakenCodeTargetFlowDisposition::terminal) {
-                terminated = true;
-                break;
-            }
-            if (flow_disposition == AddressTakenCodeTargetFlowDisposition::unsupported)
-                return std::nullopt;
-            if ((decoded.flow.kind == core::FlowKind::call ||
-                 decoded.flow.kind == core::FlowKind::conditional_call) && !decoded.flow.target)
-                return std::nullopt;
-            if (cursor > std::numeric_limits<std::uint64_t>::max() - decoded.length)
-                return std::nullopt;
-            cursor += decoded.length;
-        }
-        if (!terminated || capture.function.instructions.empty())
-            return std::nullopt;
-        return capture;
+        return capture_bounded_code(records, first, std::nullopt, std::move(entity_id), std::move(link_name));
     }
 
-    /// Captures a complete missing instruction gap when its next instruction boundary is already known.
-    /// Unlike unowned code targets, a gap may contain multiple basic blocks and does not need its own terminal
-    /// transfer: all bytes up to the existing boundary are independently decoded and bounded by the caller.
+    /// Captures every byte in an explicitly owned gap, including multiple basic blocks.
     [[nodiscard]] std::optional<AddressTakenCodeTargetCapture> capture_function_instruction_gap(
         std::span<const core::contracts::ListingQueryRecord> records, core::Address first,
         core::Address end_exclusive, std::string entity_id, std::string link_name) const {
-        constexpr std::size_t maximum_instruction_bytes{15U};
-        if (records.empty() || records.size() > capture_limits.code_gap_instructions || first.space != end_exclusive.space ||
-            first.offset >= end_exclusive.offset || end_exclusive.offset - first.offset > capture_limits.code_gap_bytes ||
-            entity_id.empty() || !valid_msvc_link_name(link_name))
-            return std::nullopt;
+        return capture_bounded_code(records, first, end_exclusive, std::move(entity_id), std::move(link_name));
+    }
 
+private:
+    /// One admission and reference-construction policy. Only the proof of extent differs:
+    /// an exact owned boundary permits multiple blocks, whereas an unowned prefix needs a terminal.
+    [[nodiscard]] static std::optional<AddressTakenCodeTargetCapture> capture_bounded_code(
+        std::span<const core::contracts::ListingQueryRecord> records, const core::Address& first,
+        std::optional<core::Address> end_exclusive, std::string entity_id, std::string link_name) {
+        const auto maximum_records = end_exclusive ? capture_limits.code_gap_instructions
+                                                   : capture_limits.address_taken_code_target_instructions;
+        const auto maximum_bytes = end_exclusive ? capture_limits.code_gap_bytes
+                                                 : capture_limits.address_taken_code_target_bytes;
+        if (records.empty() || records.size() > maximum_records || entity_id.empty() ||
+            !valid_msvc_link_name(link_name))
+            return std::nullopt;
+        if (end_exclusive && (first.space != end_exclusive->space || first.offset >= end_exclusive->offset ||
+                              end_exclusive->offset - first.offset > maximum_bytes))
+            return std::nullopt;
         AddressTakenCodeTargetCapture capture;
         capture.function.entity_id = std::move(entity_id);
-        capture.function.display_name = "missing code instructions at " + address_text(first);
+        capture.function.display_name = (end_exclusive ? "missing code instructions at " : "address-taken code at ") +
+                                        address_text(first);
         capture.function.msvc_link_name = std::move(link_name);
         capture.function.public_definition = false;
         capture.function.instructions.reserve(records.size());
         capture.control_references.reserve(records.size());
 
         auto cursor = first.offset;
-        std::size_t total_bytes{};
+        bool terminated{};
         for (const auto& row : records) {
             const auto& decoded = row.instruction;
-            if (decoded.key.address.space != first.space || decoded.key.address.offset != cursor ||
-                decoded.length == 0U || decoded.length > maximum_instruction_bytes ||
-                decoded.length != decoded.bytes.size() || (decoded.mnemonic.empty() && decoded.assembly.empty()) ||
-                decoded.length > capture_limits.code_gap_bytes - total_bytes ||
-                decoded.length > end_exclusive.offset - cursor)
+            const auto remaining = end_exclusive ? end_exclusive->offset - cursor
+                                                : maximum_bytes - (cursor - first.offset);
+            if (!valid_recovered_instruction(decoded, first, cursor, remaining))
                 return std::nullopt;
-
+            const auto direct = recovered_direct_flow_kind(decoded.flow.kind);
+            if (direct && !decoded.flow.target)
+                return std::nullopt;
+            const auto disposition = classify_address_taken_code_target_flow(
+                decoded.flow.kind, decoded.flow.target.has_value(), decoded.flow.has_fallthrough, decoded.mnemonic);
+            if (!end_exclusive && disposition == AddressTakenCodeTargetFlowDisposition::unsupported)
+                return std::nullopt;
             auto assembly = masm_instruction_text(decoded);
+            if (!assembly)
+                return std::nullopt;
             capture.function.instructions.push_back(
-                {decoded.key.address, decoded.bytes.values(), std::move(*assembly), decoded.flow.target, {}});
-
-            if (decoded.flow.target) {
+                {decoded.key.address, decoded.bytes.values(), std::move(*assembly),
+                 direct ? decoded.flow.target : std::nullopt, {}});
+            if (direct) {
                 core::Reference reference;
                 reference.source = decoded.key.address;
                 reference.target = decoded.flow.target;
-                if (decoded.flow.kind == core::FlowKind::branch)
-                    reference.kind = core::ReferenceKind::unconditional_jump;
-                else if (decoded.flow.kind == core::FlowKind::conditional_branch)
-                    reference.kind = core::ReferenceKind::conditional_jump;
-                else if (decoded.flow.kind == core::FlowKind::conditional_call)
-                    reference.kind = core::ReferenceKind::conditional_call;
-                else if (decoded.flow.kind == core::FlowKind::call)
-                    reference.kind = core::ReferenceKind::unconditional_call;
-                else if (decoded.flow.kind != core::FlowKind::none &&
-                         decoded.flow.kind != core::FlowKind::indirect_branch &&
-                         decoded.flow.kind != core::FlowKind::indirect_call &&
-                         decoded.flow.kind != core::FlowKind::return_op)
-                    return std::nullopt;
-                if (reference.kind == core::ReferenceKind::conditional_jump ||
-                    reference.kind == core::ReferenceKind::unconditional_jump ||
-                    reference.kind == core::ReferenceKind::conditional_call ||
-                    reference.kind == core::ReferenceKind::unconditional_call)
-                    capture.control_references.push_back(std::move(reference));
+                reference.kind = *direct;
+                capture.control_references.push_back(std::move(reference));
             }
-
             cursor += decoded.length;
-            total_bytes += decoded.length;
+            if (!end_exclusive && disposition == AddressTakenCodeTargetFlowDisposition::terminal) {
+                terminated = true;
+                break;
+            }
         }
-        if (cursor != end_exclusive.offset)
+        if (end_exclusive ? cursor != end_exclusive->offset : !terminated)
             return std::nullopt;
         return capture;
     }
 
+public:
     /// Returns unique direct call/jump targets that are outside one captured address-taken body.
     /// Runtime resolves which targets already have owners and whether their executable bytes can be captured.
     [[nodiscard]] std::vector<core::Address> address_taken_code_target_transfer_targets(

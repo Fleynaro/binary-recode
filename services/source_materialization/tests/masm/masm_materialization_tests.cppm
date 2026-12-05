@@ -2895,6 +2895,44 @@ TEST(MasmMaterializationService, CapturesOnlyContiguousStraightLineSwitchCaseTai
     EXPECT_EQ(rejected_branch->addresses, (std::vector<core::Address>{first}));
 }
 
+TEST(MasmMaterializationService, UsesSameAdmissionRulesForRecoveredCodeExtents) {
+    const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
+    core::contracts::ListingQueryRecord row;
+    row.instruction.key.address = first;
+    row.instruction.length = 1U;
+    row.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xC3U}};
+    row.instruction.mnemonic = "RET";
+    row.instruction.flow.kind = core::FlowKind::return_op;
+    const masm::MaterializationService service;
+    const auto check = [&](bool expected) {
+        const std::array records{row};
+        const auto name = masm::local_function_link_name(first, "code");
+        const auto body = service.capture_address_taken_code_target(records, first, "body", name);
+        const auto gap = service.capture_function_instruction_gap(
+            records, first, {first.space, first.offset + 1U}, "gap", name);
+        EXPECT_EQ(body.has_value(), expected);
+        EXPECT_EQ(gap.has_value(), expected);
+        EXPECT_EQ(masm::address_taken_code_target_listing_has_terminal(records, first), expected);
+        if (body && gap) {
+            ASSERT_EQ(body->function.instructions.size(), gap->function.instructions.size());
+            EXPECT_EQ(body->function.instructions.front().bytes, gap->function.instructions.front().bytes);
+            EXPECT_EQ(body->function.instructions.front().assembly, gap->function.instructions.front().assembly);
+        }
+    };
+    check(true);
+    row.instruction.length = 2U;
+    check(false);
+    row.instruction.length = 1U;
+    row.instruction.key.address.offset++;
+    check(false);
+    row.instruction.key.address = first;
+    row.instruction.mnemonic.clear();
+    check(false);
+    row.instruction.mnemonic = "JMP";
+    row.instruction.flow.kind = core::FlowKind::branch;
+    check(false); // Direct flow cannot silently lose its target in either capture mode.
+}
+
 TEST(MasmMaterializationService, CapturesBoundedAddressTakenCodeThunksThroughTerminalJump) {
     const core::Address first{core::AddressSpaceId{"ram"}, 0x140227FA0U};
     const core::Address target{first.space, 0x140068160U};
