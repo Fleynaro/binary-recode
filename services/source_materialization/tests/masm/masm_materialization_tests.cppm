@@ -3790,6 +3790,52 @@ TEST(MasmCapturePolicy, RejectsOutOfExtentInteriorAndKeepsExactAddressAliasesDet
     EXPECT_FALSE(bounded.resolve(other_space).owner);
 }
 
+TEST(MasmCapturePolicy, RejectsConflictingGlobalIdentityFactsRegardlessOfOrder) {
+    const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const core::Address second{first.space, first.offset + 0x100U};
+    std::vector<masm::GlobalOwnerCandidate> facts{
+        {"global.conflict", first, 0x40U},
+        {"global.stable", {first.space, first.offset + 0x80U}, 0x10U},
+        {"global.conflict", second, 0x20U},
+        {"global.stable", {first.space, first.offset + 0x80U}, 0x10U},
+    };
+    for (int permutation{}; permutation < 2; ++permutation) {
+        const masm::GlobalOwnerResolver resolver{facts};
+        EXPECT_FALSE(resolver.resolve(first).owner);
+        EXPECT_FALSE(resolver.resolve(second).owner);
+        const auto stable = resolver.resolve({first.space, first.offset + 0x85U});
+        ASSERT_TRUE(stable.owner);
+        EXPECT_EQ(stable.owner->first, "global.stable");
+        EXPECT_EQ(stable.owner->second, 5U);
+        std::ranges::reverse(facts);
+    }
+}
+
+TEST(MasmReferenceResolver, SectionFallbackRequiresActualContainedDataAddress) {
+    const core::Address start{core::AddressSpaceId{"ram"}, 0x140002000U};
+    const core::Address target{start.space, start.offset + 0x10U};
+    core::MemoryRegion region;
+    region.id = core::EntityId{"region.test"};
+    region.name = ".data";
+    region.range = {start, {start.space, start.offset + 0xFFU}};
+    region.initialized = true;
+    region.permissions.readable = true;
+    std::map<core::Address, core::MemoryRegion> regions{{target, region}};
+    const auto valid = masm::resolve_mapped_section_address(target, regions);
+    ASSERT_TRUE(valid);
+    EXPECT_EQ(valid->link_name, "recode_data_start");
+    EXPECT_EQ(valid->addend, 0x10U);
+    regions.at(target).file_backed = false;
+    EXPECT_EQ(masm::resolve_mapped_section_address(target, regions)->link_name, "recode_data_virtual_start");
+    regions.at(target).permissions.executable = true;
+    EXPECT_FALSE(masm::resolve_mapped_section_address(target, regions));
+    regions.at(target).permissions.executable = false;
+    regions.at(target).range.start.offset = target.offset + 1U;
+    EXPECT_FALSE(masm::resolve_mapped_section_address(target, regions));
+    const masm::GlobalOwnerResolver owner{{{"global.stale", target, 8U}}};
+    EXPECT_FALSE(owner.resolve(target, regions, {}).owner);
+}
+
 TEST(MasmCapturePolicy, UsesAStorageCoveringAliasForInteriorGlobalRelocations) {
     const core::Address owner{core::AddressSpaceId{"ram"}, 0x140001000U};
     const core::Address target{owner.space, 0x140001018U};

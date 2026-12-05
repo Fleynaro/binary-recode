@@ -210,6 +210,21 @@ resolve_preferred_image_base(const core::Address& target, std::uint64_t preferre
     return ResolvedReference{target, ReferenceKind::global, "__ImageBase", "__ImageBase", 0U};
 }
 
+/// The common fallback for an address with no materialized object owner. A map entry is only
+/// a lookup hint; its actual range and storage permissions must prove the target belongs to it.
+[[nodiscard]] inline std::optional<ResolvedReference> resolve_mapped_section_address(
+    const core::Address& target, const std::map<core::Address, core::MemoryRegion>& regions) {
+    const auto found = regions.find(target);
+    if (found == regions.end() || !found->second.range.contains(target) ||
+        !section_materializer::can_emit_section_address_anchor(found->second))
+        return std::nullopt;
+    const auto& region = found->second;
+    return ResolvedReference{target, ReferenceKind::section_offset,
+        std::format("{}:0x{:X}", target.space.name(), target.offset),
+        section_materializer::section_address_anchor(region.name, region.file_backed),
+        target.offset - region.range.start.offset};
+}
+
 /// How the linker encodes an address field in copied storage.
 enum class MemoryRelocationEncoding : std::uint8_t { pointer, image_relative, section_relative };
 
@@ -266,6 +281,23 @@ struct GlobalOwnerMatch final {
 class GlobalOwnerResolver final {
 public:
     explicit GlobalOwnerResolver(std::vector<GlobalOwnerCandidate> candidates) : candidates_(std::move(candidates)) {
+        // Deduplicate identities before sorting by address. Conflicting snapshots of one identity
+        // must never select an arbitrary extent or give two different addresses the same linker owner.
+        std::ranges::sort(candidates_, {}, &GlobalOwnerCandidate::entity_id);
+        std::vector<GlobalOwnerCandidate> unique;
+        unique.reserve(candidates_.size());
+        for (auto first = candidates_.begin(); first != candidates_.end();) {
+            const auto last = std::find_if(first, candidates_.end(), [&](const auto& item) {
+                return item.entity_id != first->entity_id;
+            });
+            if (!first->entity_id.empty() && !first->address.space.empty() &&
+                std::all_of(first, last, [&](const auto& item) {
+                    return item.address == first->address && item.storage_size == first->storage_size;
+                }))
+                unique.push_back(std::move(*first));
+            first = last;
+        }
+        candidates_ = std::move(unique);
         std::ranges::sort(candidates_, [](const auto& left, const auto& right) {
             if (left.address.space != right.address.space)
                 return left.address.space < right.address.space;
@@ -273,10 +305,7 @@ public:
                 return left.address.offset < right.address.offset;
             return left.entity_id < right.entity_id;
         });
-        candidates_.erase(std::unique(candidates_.begin(), candidates_.end(), [](const auto& left, const auto& right) {
-            return left.entity_id == right.entity_id;
-        }), candidates_.end());
-        candidate_addresses_.reserve(candidates_.size());
+         candidate_addresses_.reserve(candidates_.size());
         prefix_last_byte_.reserve(candidates_.size());
         for (const auto& candidate : candidates_) {
             const auto start = candidate.address.offset;
@@ -296,7 +325,10 @@ public:
         return resolve_containing(target, [&](const core::Address& address) -> std::optional<bool> {
             const auto target_region = address_regions.find(target);
             const auto owner_region = address_regions.find(address);
-            if (target_region == address_regions.end() || owner_region == address_regions.end())
+            if (target_region == address_regions.end() || owner_region == address_regions.end() ||
+                !target_region->second.range.contains(target) || !owner_region->second.range.contains(address) ||
+                !section_materializer::can_emit_section_address_anchor(target_region->second) ||
+                !section_materializer::can_emit_section_address_anchor(owner_region->second))
                 return std::nullopt;
             if (target_region->second.id == owner_region->second.id)
                 return false;
@@ -613,23 +645,14 @@ struct DataSectionReferencePlan final {
                              section_materializer::SymbolKind::global, owner->display_name,
                              static_cast<std::int64_t>(owner_match.owner->second), owner->entity_id});
                     } else {
-                        const auto target_region = target_memory_regions.find(*first.target);
-                        if (target_region != target_memory_regions.end() &&
-                            section_materializer::can_emit_section_address_anchor(target_region->second) &&
-                            target_region->second.range.contains(*first.target)) {
-                            const auto addend = first.target->offset - target_region->second.range.start.offset;
-                            if (addend <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-                                const auto display_name = std::format("{}:0x{:X}", first.target->space.name(),
-                                                                      first.target->offset);
-                                plan.relocations.push_back(
-                                    {source_offset, encoding->value().width, encoding->value().encoding,
-                                     section_materializer::section_address_anchor(
-                                         target_region->second.name, target_region->second.file_backed),
-                                    section_materializer::SymbolKind::global, display_name,
-                                    static_cast<std::int64_t>(addend), first.target_entity});
-                                cursor = group_end;
-                                continue;
-                            }
+                        if (const auto section = resolve_mapped_section_address(*first.target, target_memory_regions);
+                            section && section->addend <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                            plan.relocations.push_back(
+                                {source_offset, encoding->value().width, encoding->value().encoding,
+                                 section->link_name, section_materializer::SymbolKind::global, section->display_name,
+                                 static_cast<std::int64_t>(section->addend), first.target_entity});
+                            cursor = group_end;
+                            continue;
                         }
                         const auto target_address = std::format("{}:0x{:X}", first.target->space.name(),
                                                                 first.target->offset);

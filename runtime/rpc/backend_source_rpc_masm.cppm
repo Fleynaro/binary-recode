@@ -2388,7 +2388,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             auto entity = std::exchange(target.link_name, {});
             const auto region = target_memory_regions.find(target.target);
             if (field.encoding == masm::MemoryRelocationEncoding::section_relative) {
-                if (region == target_memory_regions.end() ||
+                if (region == target_memory_regions.end() || !region->second.range.contains(target.target) ||
                     target.target.offset - region->second.range.start.offset != target.addend)
                     continue;
                 target.addend = 0U;
@@ -2421,12 +2421,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 target.kind = target.link_name.starts_with("__imp_") ? masm::ReferenceKind::import_pointer :
                     (function_ids_by_reference_address.contains(target.target) ? masm::ReferenceKind::function :
                                                                                 masm::ReferenceKind::global);
-            } else if (region != target_memory_regions.end() &&
-                       data_sections::can_emit_section_address_anchor(region->second)) {
-                target.link_name = data_sections::section_address_anchor(region->second.name,
-                                                                         region->second.file_backed);
-                target.kind = masm::ReferenceKind::section_offset;
-                target.addend = target.target.offset - region->second.range.start.offset;
+            } else if (auto section = masm::resolve_mapped_section_address(target.target, target_memory_regions)) {
+                target = std::move(*section);
             }
         }
     }
@@ -2497,22 +2493,21 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             const auto target_link = link_names_by_entity.find(target_id);
             // A mapped data section can own shared storage outside declared objects. The renderer still requires
             // the displacement in the actual bracket expression to agree with the projected address.
-            const auto region = target_memory_regions.find(target_address);
-            const bool use_section_offset = !local_branch && !local_read_only_reference && reference.target &&
-                !image_base_reference &&
-                !reference.external && reference.location_kind == core::ReferenceLocationKind::memory &&
+            const auto section = !local_branch && !local_read_only_reference && reference.target &&
+                !image_base_reference && !reference.external &&
+                reference.location_kind == core::ReferenceLocationKind::memory &&
                 !masm::is_function_reference(reference.kind) && !has_import_symbol_at(target_address) &&
-                target_link == link_names_by_entity.end() && region != target_memory_regions.end() &&
-                data_sections::can_emit_section_address_anchor(region->second);
+                target_link == link_names_by_entity.end()
+                ? masm::resolve_mapped_section_address(target_address, target_memory_regions) : std::nullopt;
+            const bool use_section_offset = section.has_value();
             std::string effective_link_name;
             if (image_base_reference) {
                 effective_link_name = image_base_reference->link_name;
             } else if (target_link != link_names_by_entity.end()) {
                 effective_link_name = target_link->second;
             } else if (use_section_offset) {
-                effective_link_name = data_sections::section_address_anchor(region->second.name,
-                                                                            region->second.file_backed);
-                reference_addend = target_address.offset - region->second.range.start.offset;
+                effective_link_name = section->link_name;
+                reference_addend = section->addend;
                 ++mapped_section_reference_count;
             }
             masm::ResolvedReference converted;

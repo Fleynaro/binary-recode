@@ -1708,14 +1708,8 @@ BackendSourceRpcService::regenerate_masm_data_section(
                         }
                     }
                     if (resolved.link_name.empty()) {
-                        const auto memory_region = target_memory_regions.find(target);
-                        if (memory_region != target_memory_regions.end() &&
-                            data_sections::can_emit_section_address_anchor(memory_region->second)) {
-                            resolved.kind = masm::ReferenceKind::section_offset;
-                            resolved.link_name = data_sections::section_address_anchor(
-                                memory_region->second.name, memory_region->second.file_backed);
-                            resolved.addend = target.offset - memory_region->second.range.start.offset;
-                        }
+                        if (auto section = masm::resolve_mapped_section_address(target, target_memory_regions))
+                            resolved = std::move(*section);
                     }
                 }
                 if (resolved.display_name.empty())
