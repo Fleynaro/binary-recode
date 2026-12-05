@@ -521,6 +521,47 @@ plan_input_chunks(const Input& input, std::span<const SectionChunkBoundary> addi
 /// Fills one caller-owned fixed-size byte window from an absolute section-relative offset.
 using ByteReader = std::function<core::Result<void>(std::uint64_t, std::span<std::uint8_t>)>;
 
+/// Reusable bounded reader for atomic fields. A returned view is valid only until the next read.
+/// Reloads always begin at the requested field, so no valid field can be clipped by a cache boundary.
+class BoundedByteWindow final {
+public:
+    BoundedByteWindow(std::uint64_t extent, std::size_t capacity, const ByteReader& reader)
+        : extent_(extent), capacity_(capacity), reader_(reader) {}
+
+    [[nodiscard]] bool contains(std::uint64_t offset, std::size_t width) const noexcept {
+        return valid_ && offset >= start_ && offset - start_ <= bytes_.size() &&
+               width <= bytes_.size() - static_cast<std::size_t>(offset - start_);
+    }
+
+    [[nodiscard]] core::Result<std::span<const std::uint8_t>>
+    read(std::uint64_t offset, std::size_t width, std::size_t read_ahead) {
+        if (!reader_ || width == 0U || width > capacity_ || offset > extent_ || width > extent_ - offset)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "MASM field exceeds its bounded byte window"));
+        if (!contains(offset, width)) {
+            const auto size = static_cast<std::size_t>(std::min<std::uint64_t>(
+                extent_ - offset, std::min(capacity_, std::max(width, read_ahead))));
+            valid_ = false;
+            bytes_.resize(size);
+            const auto result = reader_(offset, bytes_);
+            if (!result)
+                return std::unexpected(result.error());
+            start_ = offset;
+            valid_ = true;
+        }
+        return std::span<const std::uint8_t>{bytes_}.subspan(
+            static_cast<std::size_t>(offset - start_), width);
+    }
+
+private:
+    std::uint64_t extent_{};
+    std::size_t capacity_{};
+    const ByteReader& reader_;
+    std::vector<std::uint8_t> bytes_;
+    std::uint64_t start_{};
+    bool valid_{};
+};
+
 /// One PE resource data-directory field that stores an image-relative target RVA.
 struct ResourceDataRvaField final {
     std::uint32_t field_offset{};

@@ -356,8 +356,7 @@ struct DataSectionReferencePlan final {
     GlobalOwnerResolver global_owner_resolver{std::move(owner_candidates)};
     DataSectionReferencePlan plan;
     constexpr std::size_t byte_window_limit{64U * 1024U};
-    std::vector<std::uint8_t> byte_window;
-    std::uint64_t byte_window_start{std::numeric_limits<std::uint64_t>::max()};
+    section_materializer::BoundedByteWindow byte_window{section_size, byte_window_limit, read_bytes};
     const auto find_function = [functions](const core::Address& address) -> const DataSectionFunctionTarget* {
         const auto found = std::ranges::lower_bound(functions, address, {}, &DataSectionFunctionTarget::entry);
         return found != functions.end() && found->entry == address ? std::addressof(*found) : nullptr;
@@ -372,32 +371,25 @@ struct DataSectionReferencePlan final {
         const auto source_offset = references[candidate_index].source_offset;
         if (source_offset > section_size || section_size - static_cast<std::size_t>(source_offset) < 4U)
             return std::optional<section_materializer::ReferenceFieldEncoding>{};
-        const auto cached = byte_window_start != std::numeric_limits<std::uint64_t>::max() &&
-                            source_offset >= byte_window_start &&
-                            source_offset - byte_window_start <= byte_window.size() &&
-                            std::min<std::size_t>(8U, section_size - static_cast<std::size_t>(source_offset)) <=
-                                byte_window.size() - static_cast<std::size_t>(source_offset - byte_window_start);
-        if (!cached) {
-            const auto maximum_end = std::min<std::uint64_t>(section_size, source_offset + byte_window_limit);
-            auto read_end = std::min<std::uint64_t>(section_size, source_offset + 8U);
+        const auto width = std::min<std::size_t>(8U, section_size - static_cast<std::size_t>(source_offset));
+        auto read_ahead = width;
+        if (!byte_window.contains(source_offset, width)) {
+            // Dense pages share one window; sparse reference sets read only the needed prefix.
             for (auto index = candidate_index; index < references.size(); ++index) {
                 const auto next_offset = references[index].source_offset;
-                if (next_offset < source_offset || next_offset > maximum_end ||
+                if (next_offset < source_offset || next_offset > section_size ||
                     next_offset - source_offset > byte_window_limit - 8U)
                     break;
-                if (next_offset <= section_size && section_size - static_cast<std::size_t>(next_offset) >= 4U)
-                    read_end = std::max(read_end, std::min<std::uint64_t>(section_size, next_offset + 8U));
+                if (section_size - next_offset >= 4U)
+                    read_ahead = std::max(read_ahead, static_cast<std::size_t>(
+                        next_offset - source_offset + std::min<std::uint64_t>(8U, section_size - next_offset)));
             }
-            byte_window_start = source_offset;
-            byte_window.resize(static_cast<std::size_t>(read_end - source_offset));
-            const auto read_result = read_bytes(byte_window_start, byte_window);
-            if (!read_result)
-                return std::unexpected(read_result.error());
         }
-        const auto byte_offset = static_cast<std::size_t>(source_offset - byte_window_start);
+        const auto field = byte_window.read(source_offset, width, read_ahead);
+        if (!field)
+            return std::unexpected(field.error());
         const auto encoding = section_materializer::match_reference_field_encoding(
-            std::span<const std::uint8_t>{byte_window}.subspan(byte_offset), candidate.target->offset,
-            preferred_image_base, pointer_size, candidate.required_encoding);
+            *field, candidate.target->offset, preferred_image_base, pointer_size, candidate.required_encoding);
         return encoding;
     };
 

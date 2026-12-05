@@ -1148,14 +1148,16 @@ public:
             std::set<std::string, std::less<>> image_base_registers;
             for (std::size_t load_index{}; load_index < function.instructions.size(); ++load_index) {
                 const auto& load = function.instructions[load_index];
-                // The load uses the incoming state; writes take effect after the address calculation.
-                const auto anchor = image_base_anchor(load);
-                const auto incoming_bases = image_base_registers;
-                std::erase_if(image_base_registers, [&](const auto& name) {
-                    return writes_general_purpose_register(load, name);
-                });
-                if (!anchor.empty())
-                    image_base_registers.emplace(anchor);
+                // Advance the state from the preceding instruction. The current load sees its incoming
+                // state before writing its destination; no per-instruction copy of the register set is needed.
+                if (load_index != 0U) {
+                    const auto& previous = function.instructions[load_index - 1U];
+                    std::erase_if(image_base_registers, [&](const auto& name) {
+                        return writes_general_purpose_register(previous, name);
+                    });
+                    if (auto anchor = image_base_anchor(previous); !anchor.empty())
+                        image_base_registers.emplace(std::move(anchor));
+                }
                 if (!load.assembly.starts_with("MOV ") || !load.assembly.contains('['))
                     continue;
                 // Scheduled dispatches can re-establish the image base after a load that overwrites its address
@@ -1183,7 +1185,7 @@ public:
                     continue;
                 const auto base = resolve_switch_table_base(load, *add, *jump, input.preferred_image_base,
                     std::span<const std::string>{reloaded_registers}.first(reload_count));
-                if (!base || !incoming_bases.contains(base->image_base_register))
+                if (!base || !image_base_registers.contains(base->image_base_register))
                     continue;
                 SwitchTableDispatchCandidate candidate{function_index, load.address, base->address, {},
                     infer_guarded_index_count(function.instructions, load_index, base->index_register),

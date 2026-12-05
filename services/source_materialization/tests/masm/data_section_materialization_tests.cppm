@@ -12,6 +12,38 @@ import std;
 namespace recode::services::source_materialization::tests {
 namespace data_sections = recode::source_materialization::masm::data_sections;
 
+TEST(MasmDataSectionMaterialization, BoundedFieldReaderNeverClipsFieldsAtWindowBoundaries) {
+    std::vector<std::uint8_t> source(80U);
+    for (std::size_t i{}; i < source.size(); ++i)
+        source[i] = static_cast<std::uint8_t>(i);
+    constexpr std::size_t capacity{16U};
+    std::size_t reads{};
+    const data_sections::ByteReader reader = [&](std::uint64_t offset,
+                                                std::span<std::uint8_t> destination) -> core::Result<void> {
+        EXPECT_LE(destination.size(), capacity);
+        EXPECT_LE(offset + destination.size(), source.size());
+        ++reads;
+        std::ranges::copy(std::span<const std::uint8_t>{source}.subspan(
+            static_cast<std::size_t>(offset), destination.size()), destination.begin());
+        return {};
+    };
+    for (const auto width : {4U, 8U}) {
+        for (std::size_t delta = 1U; delta <= 8U; ++delta) {
+            data_sections::BoundedByteWindow window{source.size(), capacity, reader};
+            ASSERT_TRUE(window.read(0U, width, capacity));
+            const auto offset = capacity - delta;
+            const auto field = window.read(offset, width, capacity);
+            ASSERT_TRUE(field);
+            EXPECT_TRUE(std::ranges::equal(*field, std::span<const std::uint8_t>{source}.subspan(offset, width)));
+            const auto before = reads;
+            ASSERT_TRUE(window.read(offset, width, capacity));
+            EXPECT_EQ(reads, before);
+            ASSERT_TRUE(window.read(source.size() - width, width, capacity));
+            EXPECT_FALSE(window.read(source.size() - width + 1U, width, capacity));
+        }
+    }
+}
+
 TEST(MasmDataSectionMaterialization, MatchesReferenceFieldsUsingTheirEncodedWidth) {
     constexpr std::uint64_t image_base{0x140000000U};
     constexpr std::uint64_t target{0x140019000U};

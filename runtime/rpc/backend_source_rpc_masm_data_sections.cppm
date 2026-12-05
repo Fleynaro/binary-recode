@@ -330,44 +330,37 @@ struct PeRelocationCapture final {
     if (capture.fields.empty())
         return candidates;
     const auto image_end = capture.image_base + capture.image_size;
-    std::size_t cursor{};
-    while (cursor < capture.fields.size()) {
-        if (stop.stop_requested())
-            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
-                                                     "MASM relocation target capture was cancelled"));
-        constexpr auto safe_window_stride = pe_relocation_pointer_window_bytes - 8U;
-        const auto window_start = (capture.fields[cursor].section_offset / safe_window_stride) * safe_window_stride;
-        const auto window_size = std::min(pe_relocation_pointer_window_bytes, section_size -
-            static_cast<std::size_t>(window_start));
-        const auto window_address = core::Address{region.range.start.space,
-                                                   region.range.start.offset + window_start};
-        const auto bytes = read_masm_image_bytes(provider, window_address, window_size,
+    const data_sections::ByteReader reader = [&](std::uint64_t offset,
+                                                 std::span<std::uint8_t> destination) -> core::Result<void> {
+        const core::Address address{region.range.start.space, region.range.start.offset + offset};
+        const auto bytes = read_masm_image_bytes(provider, address, destination.size(),
                                                  "relocation-backed section data");
         if (!bytes)
             return std::unexpected(bytes.error());
         const auto values = bytes->view();
-        while (cursor < capture.fields.size() && capture.fields[cursor].section_offset < window_start + window_size) {
-            const auto& field = capture.fields[cursor];
-            if (field.section_offset < window_start || field.width > window_start + window_size - field.section_offset) {
-                // A field straddling this window belongs to the next overlapping window.
-                // Never consume it before all its bytes have been read.
-                if (field.section_offset > section_size || field.width > section_size - field.section_offset)
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                             "PE relocation field exceeds its section"));
-                break;
-            }
-            ++cursor;
-            const auto local_offset = static_cast<std::size_t>(field.section_offset - window_start);
-            std::uint64_t target_address{};
-            for (std::size_t index{}; index < field.width; ++index)
-                target_address |= static_cast<std::uint64_t>(values[local_offset + index]) << (index * 8U);
-            std::optional<core::Address> target;
-            if (target_address >= capture.image_base && target_address < image_end)
-                target = core::Address{region.range.start.space, target_address};
-            candidates.push_back({field.section_offset, target, {}, {}, false,
-                                  data_sections::ReferenceFieldEncoding{
-                                      field.width, data_sections::RelocationEncoding::pointer}});
-        }
+        if (values.size() != destination.size())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Incomplete PE relocation byte window"));
+        std::ranges::copy(values, destination.begin());
+        return {};
+    };
+    data_sections::BoundedByteWindow window{section_size, pe_relocation_pointer_window_bytes, reader};
+    for (const auto& field : capture.fields) {
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "MASM relocation target capture was cancelled"));
+        const auto bytes = window.read(field.section_offset, field.width, pe_relocation_pointer_window_bytes);
+        if (!bytes)
+            return std::unexpected(bytes.error());
+        std::uint64_t target_address{};
+        for (std::size_t index{}; index < bytes->size(); ++index)
+            target_address |= static_cast<std::uint64_t>((*bytes)[index]) << (index * 8U);
+        std::optional<core::Address> target;
+        if (target_address >= capture.image_base && target_address < image_end)
+            target = core::Address{region.range.start.space, target_address};
+        candidates.push_back({field.section_offset, target, {}, {}, false,
+                              data_sections::ReferenceFieldEncoding{
+                                  field.width, data_sections::RelocationEncoding::pointer}});
     }
     return candidates;
 }
