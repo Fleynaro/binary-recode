@@ -132,106 +132,33 @@ core::Result<detail::AddressTakenCodeTargetListingCapture> detail::capture_addre
             core::DiagnosticCode::invalid_argument,
             "An address-taken MASM code target must lie in initialized executable memory."));
 
-    if (end_exclusive) {
-        if (end_exclusive->space != address.space || end_exclusive->offset <= address.offset ||
-            end_exclusive->offset - address.offset > masm::capture_limits.code_gap_bytes ||
-            end_exclusive->offset > region.range.end.offset ||
-            end_exclusive->offset - 1U > region.range.end.offset)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::invalid_argument,
-                "A bounded MASM code gap must end within its executable memory region."));
+    const auto available = region.range.end.offset - address.offset;
+    if (end_exclusive && (end_exclusive->space != address.space || end_exclusive->offset <= address.offset ||
+                         end_exclusive->offset - address.offset > masm::capture_limits.code_gap_bytes ||
+                         end_exclusive->offset - 1U > region.range.end.offset))
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument,
+            "A bounded MASM code gap must end within its executable memory region."));
 
-        const auto gap_bytes = static_cast<std::size_t>(end_exclusive->offset - address.offset);
-        const auto code = provider.read_project_memory(address, gap_bytes);
-        if (!code || code->size() != gap_bytes)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::projection_failure,
-                "Unable to read the executable bytes for a bounded MASM code gap."));
-
-        detail::AddressTakenCodeTargetListingCapture capture;
-        capture.missing_listing_start = true;
-        const core::ProcessorContext processor_context{{
-            {"addrsize", 2U}, {"opsize", 1U}, {"rexprefix", 0U}, {"longMode", 1U}}};
-        const auto bytes = std::span<const std::uint8_t>{code->values()};
-        auto decoded_offset = std::size_t{};
-        const auto maximum_records = std::min(masm::capture_limits.code_gap_instructions, gap_bytes);
-        capture.records.reserve(maximum_records);
-        const auto record_decode_failure = [&](const core::Address& failure_address,
-                                               std::span<const std::uint8_t> probe,
-                                               std::string reason) {
-            capture.rejected_decode = true;
-            capture.decode_failure_address = failure_address;
-            capture.decode_failure_bytes.clear();
-            for (const auto byte : probe)
-                capture.decode_failure_bytes += std::format("{:02X}", static_cast<unsigned int>(byte));
-            capture.decode_failure_reason = std::move(reason);
-        };
-        while (decoded_offset < bytes.size() && capture.records.size() < maximum_records) {
-            if (stop.stop_requested())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::cancelled, "MASM code-gap recovery was cancelled."));
-            const core::Address instruction_address{address.space, address.offset + decoded_offset};
-            const auto probe = bytes.subspan(decoded_offset, std::min<std::size_t>(15U, bytes.size() - decoded_offset));
-            const auto decoded = provider.decode_instruction(
-                core::contracts::DecodeRequest{instruction_address, core::Bytes{probe}, processor_context});
-            if (!decoded) {
-                record_decode_failure(instruction_address, probe, decoded.error().message);
-                // Preserve the contiguous decoded prefix; the materializer still requires terminal-flow proof.
-                return capture;
-            }
-            if (decoded->length == 0U || decoded->length > probe.size() ||
-                decoded->length != decoded->bytes.size() ||
-                (decoded->assembly.empty() && decoded->mnemonic.empty())) {
-                const auto reason = decoded->length == 0U ? std::string{"decoder_returned_zero_length"}
-                    : decoded->length > probe.size() ? std::string{"decoded_length_exceeds_probe"}
-                    : decoded->length != decoded->bytes.size() ? std::string{"decoded_byte_count_mismatch"}
-                    : std::string{"decoded_text_is_empty"};
-                record_decode_failure(instruction_address, probe, reason);
-                // Preserve the contiguous decoded prefix. The MASM service may use it only if its own flow
-                // validation proves a terminal transfer before the undecodable bytes.
-                return capture;
-            }
-
-            auto instruction = core::materialize_decoded_instruction(*decoded, instruction_address);
-            const auto decoded_references = append_decoded_operand_references(
-                provider, *decoded, instruction, preferred_image_base,
-                "masm bounded code-gap SLEIGH decode", capture.decoded_operand_references);
-            if (!decoded_references)
-                return std::unexpected(decoded_references.error());
-            core::contracts::ListingQueryRecord record;
-            record.instruction = std::move(instruction);
-            capture.records.push_back(std::move(record));
-            decoded_offset += decoded->length;
-        }
-        if (decoded_offset != bytes.size()) {
-            const auto failure_address = core::Address{address.space, address.offset + decoded_offset};
-            const auto remaining_bytes = bytes.subspan(decoded_offset);
-            const auto probe = remaining_bytes.first(std::min<std::size_t>(15U, remaining_bytes.size()));
-            record_decode_failure(failure_address, probe, "bounded_gap_instruction_limit_reached");
-            // A partial gap is not complete-gap evidence, but can still contain a safely bounded terminal body.
-            return capture;
-        }
-        capture.decoded = true;
-        return capture;
-    }
-
-    const auto remaining = region.range.end.offset - address.offset;
-    const auto capture_bytes = std::min<std::uint64_t>(
-        masm::capture_limits.address_taken_code_target_bytes - 1U, remaining) + 1U;
-    core::contracts::ListingQueryRange range;
-    range.address_space = address.space;
-    range.start_offset = address.offset;
-    range.end_offset_inclusive = address.offset + capture_bytes - 1U;
-    range.limit = masm::capture_limits.address_taken_code_target_instructions;
-    range.direction = core::contracts::ListingQueryDirection::forward;
-    range.include_instructions_overlapping_start = false;
-    const auto listing = provider.listing_range_page(
-        range, stop, core::contracts::QueryAccessPattern::sequential_scan);
-    if (!listing)
-        return std::unexpected(listing.error());
-
+    const auto capture_bytes = end_exclusive ? end_exclusive->offset - address.offset :
+        std::min<std::uint64_t>(masm::capture_limits.address_taken_code_target_bytes - 1U, available) + 1U;
+    const auto maximum_records = end_exclusive ? masm::capture_limits.code_gap_instructions
+                                               : masm::capture_limits.address_taken_code_target_instructions;
     detail::AddressTakenCodeTargetListingCapture capture;
-    capture.records = std::move(listing->records);
+    if (!end_exclusive) {
+        core::contracts::ListingQueryRange range;
+        range.address_space = address.space;
+        range.start_offset = address.offset;
+        range.end_offset_inclusive = address.offset + capture_bytes - 1U;
+        range.limit = maximum_records;
+        range.direction = core::contracts::ListingQueryDirection::forward;
+        range.include_instructions_overlapping_start = false;
+        const auto listing = provider.listing_range_page(
+            range, stop, core::contracts::QueryAccessPattern::sequential_scan);
+        if (!listing)
+            return std::unexpected(listing.error());
+        capture.records = std::move(listing->records);
+    }
     const bool listing_starts_at_target = !capture.records.empty() &&
         capture.records.front().instruction.key.address == address;
     if (listing_starts_at_target && masm::address_taken_code_target_listing_has_terminal(capture.records, address))
@@ -240,6 +167,10 @@ core::Result<detail::AddressTakenCodeTargetListingCapture> detail::capture_addre
     capture.missing_listing_start = !listing_starts_at_target;
     const auto code = provider.read_project_memory(address, static_cast<std::size_t>(capture_bytes));
     if (!code || code->size() != capture_bytes) {
+        if (end_exclusive)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "Unable to read the executable bytes for a bounded MASM code gap."));
         capture.rejected_decode = true;
         capture.decode_failure_address = address;
         capture.decode_failure_reason = "unable_to_read_complete_executable_target_bytes";
@@ -251,52 +182,67 @@ core::Result<detail::AddressTakenCodeTargetListingCapture> detail::capture_addre
         {"addrsize", 2U}, {"opsize", 1U}, {"rexprefix", 0U}, {"longMode", 1U}}};
     const auto bytes = std::span<const std::uint8_t>{code->values()};
     std::vector<core::contracts::ListingQueryRecord> decoded_records;
-    decoded_records.reserve(masm::capture_limits.address_taken_code_target_instructions);
-    for (std::size_t offset{};
-         offset < bytes.size() && decoded_records.size() < masm::capture_limits.address_taken_code_target_instructions;) {
+    decoded_records.reserve(std::min(maximum_records, bytes.size()));
+    const auto record_failure = [&](const core::Address& failure_address,
+                                    std::span<const std::uint8_t> probe, std::string reason) {
+        capture.rejected_decode = true;
+        capture.decode_failure_address = failure_address;
+        capture.decode_failure_reason = std::move(reason);
+        capture.decode_failure_bytes.clear();
+        for (const auto byte : probe)
+            capture.decode_failure_bytes += std::format("{:02X}", static_cast<unsigned int>(byte));
+    };
+    std::size_t offset{};
+    while (offset < bytes.size() && decoded_records.size() < maximum_records) {
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::cancelled, "MASM executable range recovery was cancelled."));
         const core::Address instruction_address{address.space, address.offset + offset};
         const auto probe = bytes.subspan(offset, std::min<std::size_t>(15U, bytes.size() - offset));
         const auto decoded = provider.decode_instruction(
             core::contracts::DecodeRequest{instruction_address, core::Bytes{probe}, processor_context});
         if (!decoded) {
-            capture.rejected_decode = true;
-            capture.decode_failure_address = instruction_address;
-            for (const auto byte : probe)
-                capture.decode_failure_bytes += std::format("{:02X}", static_cast<unsigned int>(byte));
-            capture.decode_failure_reason = decoded.error().message;
+            record_failure(instruction_address, probe, decoded.error().message);
             break;
         }
         if (decoded->length == 0U || decoded->length > probe.size() ||
             decoded->length != decoded->bytes.size() ||
-            (decoded->assembly.empty() && decoded->mnemonic.empty())) {
-            capture.rejected_decode = true;
-            capture.decode_failure_address = instruction_address;
-            for (const auto byte : probe)
-                capture.decode_failure_bytes += std::format("{:02X}", static_cast<unsigned int>(byte));
-            capture.decode_failure_reason = decoded->length == 0U ? "decoder_returned_zero_length"
+            (decoded->assembly.empty() && decoded->mnemonic.empty()) ||
+            !std::ranges::equal(decoded->bytes.values(), probe.first(decoded->length))) {
+            const auto reason = decoded->length == 0U ? "decoder_returned_zero_length"
                 : decoded->length > probe.size() ? "decoded_length_exceeds_probe"
                 : decoded->length != decoded->bytes.size() ? "decoded_byte_count_mismatch"
-                : "decoded_text_is_empty";
+                : (decoded->assembly.empty() && decoded->mnemonic.empty()) ? "decoded_text_is_empty"
+                : "decoded_bytes_disagree_with_image";
+            record_failure(instruction_address, probe, reason);
             break;
         }
 
         auto instruction = core::materialize_decoded_instruction(*decoded, instruction_address);
         const auto decoded_references = append_decoded_operand_references(
             provider, *decoded, instruction, preferred_image_base,
-            "masm address-taken code SLEIGH decode", capture.decoded_operand_references);
+            end_exclusive ? "masm bounded code-gap SLEIGH decode" : "masm address-taken code SLEIGH decode",
+            capture.decoded_operand_references);
         if (!decoded_references)
             return std::unexpected(decoded_references.error());
         core::contracts::ListingQueryRecord record;
         record.instruction = std::move(instruction);
         decoded_records.push_back(std::move(record));
         offset += decoded->length;
-
-        const auto flow_disposition = masm::classify_address_taken_code_target_flow(
-            decoded->flow.kind, decoded->flow.target.has_value(), decoded->flow.has_fallthrough, decoded->mnemonic);
-        if (flow_disposition != masm::AddressTakenCodeTargetFlowDisposition::continue_fallthrough) {
-            capture.decoded = true;
+        if (!end_exclusive && masm::classify_address_taken_code_target_flow(
+                decoded->flow.kind, decoded->flow.target.has_value(), decoded->flow.has_fallthrough,
+                decoded->mnemonic) != masm::AddressTakenCodeTargetFlowDisposition::continue_fallthrough)
             break;
-        }
+    }
+
+    if (end_exclusive) {
+        if (offset != bytes.size() && !capture.rejected_decode)
+            record_failure({address.space, address.offset + offset},
+                           bytes.subspan(offset, std::min<std::size_t>(15U, bytes.size() - offset)),
+                           "bounded_gap_instruction_limit_reached");
+        capture.records = std::move(decoded_records);
+        capture.decoded = offset == bytes.size() && !capture.rejected_decode;
+        return capture;
     }
 
     const auto& first_unowned_listing = capture.records.empty()
