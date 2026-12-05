@@ -347,17 +347,26 @@ struct PeRelocationCapture final {
             return std::unexpected(bytes.error());
         const auto values = bytes->view();
         while (cursor < capture.fields.size() && capture.fields[cursor].section_offset < window_start + window_size) {
-            const auto& field = capture.fields[cursor++];
-            if (field.section_offset < window_start || field.width > window_start + window_size - field.section_offset)
-                continue;
+            const auto& field = capture.fields[cursor];
+            if (field.section_offset < window_start || field.width > window_start + window_size - field.section_offset) {
+                // A field straddling this window belongs to the next overlapping window.
+                // Never consume it before all its bytes have been read.
+                if (field.section_offset > section_size || field.width > section_size - field.section_offset)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                             "PE relocation field exceeds its section"));
+                break;
+            }
+            ++cursor;
             const auto local_offset = static_cast<std::size_t>(field.section_offset - window_start);
             std::uint64_t target_address{};
             for (std::size_t index{}; index < field.width; ++index)
                 target_address |= static_cast<std::uint64_t>(values[local_offset + index]) << (index * 8U);
-            if (target_address < capture.image_base || target_address >= image_end)
-                continue;
-            const core::Address target{region.range.start.space, target_address};
-            candidates.push_back({field.section_offset, target, {}, {}, false});
+            std::optional<core::Address> target;
+            if (target_address >= capture.image_base && target_address < image_end)
+                target = core::Address{region.range.start.space, target_address};
+            candidates.push_back({field.section_offset, target, {}, {}, false,
+                                  data_sections::ReferenceFieldEncoding{
+                                      field.width, data_sections::RelocationEncoding::pointer}});
         }
     }
     return candidates;
@@ -439,7 +448,9 @@ struct PeRelocationCapture final {
             continue;
         candidates.push_back({field_address - region.range.start.offset,
                               core::Address{region.range.start.space, capture.image_base + field.target_rva},
-                              {}, {}, false});
+                              {}, {}, false,
+                              data_sections::ReferenceFieldEncoding{
+                                  4U, data_sections::RelocationEncoding::image_relative}});
     }
     span.attribute("recode.source.masm.section.resource_directory_rva",
                    static_cast<std::int64_t>(capture.resource_directory_rva));
@@ -834,7 +845,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
         [](const auto& left, const auto& right) {
             return left.source_offset == right.source_offset && left.target == right.target &&
                    left.target_entity == right.target_entity && left.location_name == right.location_name &&
-                   left.external == right.external;
+                   left.external == right.external && left.required_encoding == right.required_encoding;
         }), reference_candidates.end());
     reference_span.attribute("recode.source.masm.section.reference_count",
                              static_cast<std::int64_t>(reference_candidates.size()));

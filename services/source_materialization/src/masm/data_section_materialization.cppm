@@ -199,26 +199,34 @@ enum class RelocationEncoding : std::uint8_t { pointer, image_relative };
 struct ReferenceFieldEncoding final {
     std::uint8_t width{};
     RelocationEncoding encoding{RelocationEncoding::pointer};
+
+    bool operator==(const ReferenceFieldEncoding&) const = default;
 };
 
 /// Matches original bytes against supported x64 VA-pointer and PE RVA field encodings.
 /// Unmatched values are deliberately left as original bytes; a reference alone does not prove a pointer slot.
 [[nodiscard]] inline std::optional<ReferenceFieldEncoding>
 match_reference_field_encoding(std::span<const std::uint8_t> bytes, std::uint64_t target_address,
-                               std::uint64_t preferred_image_base, std::uint8_t pointer_size) noexcept {
+                               std::uint64_t preferred_image_base, std::uint8_t pointer_size,
+                               std::optional<ReferenceFieldEncoding> required = std::nullopt) noexcept {
     const auto read_little_endian = [](std::span<const std::uint8_t> value) {
         std::uint64_t result{};
         for (std::size_t index{}; index < value.size(); ++index)
             result |= static_cast<std::uint64_t>(value[index]) << (index * 8U);
         return result;
     };
-    if (pointer_size == 8U && bytes.size() >= 8U && read_little_endian(bytes.first(8U)) == target_address)
-        return ReferenceFieldEncoding{8U, RelocationEncoding::pointer};
-    if (preferred_image_base != 0U && target_address >= preferred_image_base) {
+    // Explicit PE metadata must retain its encoding even when another numeric interpretation also matches.
+    const ReferenceFieldEncoding pointer{pointer_size, RelocationEncoding::pointer};
+    const ReferenceFieldEncoding rva_field{4U, RelocationEncoding::image_relative};
+    if ((!required || *required == pointer) && pointer_size == 8U &&
+        bytes.size() >= pointer_size && read_little_endian(bytes.first(pointer_size)) == target_address)
+        return pointer;
+    if ((!required || *required == rva_field) &&
+        preferred_image_base != 0U && target_address >= preferred_image_base) {
         const auto rva = target_address - preferred_image_base;
         if (rva <= std::numeric_limits<std::uint32_t>::max() && bytes.size() >= 4U &&
             read_little_endian(bytes.first(4U)) == rva)
-            return ReferenceFieldEncoding{4U, RelocationEncoding::image_relative};
+            return rva_field;
     }
     return std::nullopt;
 }

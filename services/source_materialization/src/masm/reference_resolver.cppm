@@ -270,6 +270,8 @@ struct DataSectionReferenceCandidate final {
     std::string target_entity;
     std::string location_name;
     bool external{};
+    /// Authoritative field shape supplied by a PE relocation or metadata schema, not inferred from an xref.
+    std::optional<section_materializer::ReferenceFieldEncoding> required_encoding;
 };
 
 /// Function facts needed to select a generated relocation target without querying project state.
@@ -341,8 +343,16 @@ struct DataSectionReferencePlan final {
 
     std::vector<GlobalOwnerCandidate> owner_candidates;
     owner_candidates.reserve(global_owners.size());
-    for (const auto& owner : global_owners)
+    std::map<std::string_view, const DataGlobalOwnerCandidate*, std::less<>> owners_by_id;
+    for (const auto& owner : global_owners) {
         owner_candidates.push_back({owner.entity_id, owner.address, owner.storage_size});
+        const auto [found, inserted] = owners_by_id.try_emplace(owner.entity_id, &owner);
+        if (!inserted && (found->second->address != owner.address ||
+                          found->second->storage_size != owner.storage_size ||
+                          found->second->link_name != owner.link_name))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Conflicting MASM global owner facts"));
+    }
     GlobalOwnerResolver global_owner_resolver{std::move(owner_candidates)};
     DataSectionReferencePlan plan;
     constexpr std::size_t byte_window_limit{64U * 1024U};
@@ -357,7 +367,7 @@ struct DataSectionReferencePlan final {
                                                     &DataSectionExternalTarget::entity_id);
         return found != external_targets.end() && found->entity_id == id ? std::addressof(*found) : nullptr;
     };
-    const auto read_encoding = [&](std::size_t candidate_index, std::uint64_t target_address)
+    const auto read_encoding = [&](std::size_t candidate_index, const DataSectionReferenceCandidate& candidate)
         -> core::Result<std::optional<section_materializer::ReferenceFieldEncoding>> {
         const auto source_offset = references[candidate_index].source_offset;
         if (source_offset > section_size || section_size - static_cast<std::size_t>(source_offset) < 4U)
@@ -386,8 +396,8 @@ struct DataSectionReferencePlan final {
         }
         const auto byte_offset = static_cast<std::size_t>(source_offset - byte_window_start);
         const auto encoding = section_materializer::match_reference_field_encoding(
-            std::span<const std::uint8_t>{byte_window}.subspan(byte_offset), target_address,
-            preferred_image_base, pointer_size);
+            std::span<const std::uint8_t>{byte_window}.subspan(byte_offset), candidate.target->offset,
+            preferred_image_base, pointer_size, candidate.required_encoding);
         return encoding;
     };
 
@@ -397,17 +407,47 @@ struct DataSectionReferencePlan final {
         auto group_end = cursor + 1U;
         while (group_end < references.size() && references[group_end].source_offset == source_offset)
             ++group_end;
-        const auto& first = references[cursor];
-        const bool ambiguous = std::ranges::any_of(references.subspan(cursor + 1U, group_end - cursor - 1U),
-            [&first](const auto& current) {
-                return current.target != first.target || current.target_entity != first.target_entity ||
-                       current.external != first.external;
-            });
+        // Reconcile compatible evidence instead of treating missing entity/encoding hints as contradictions.
+        auto first = references[cursor];
+        bool ambiguous{};
+        std::uint8_t mandatory_width = first.required_encoding ? first.required_encoding->width : 0U;
+        for (const auto& current : references.subspan(cursor + 1U, group_end - cursor - 1U)) {
+            if (current.required_encoding)
+                mandatory_width = std::max(mandatory_width, current.required_encoding->width);
+            ambiguous |= first.external != current.external ||
+                         (first.target && current.target && first.target != current.target) ||
+                         (!first.target_entity.empty() && !current.target_entity.empty() &&
+                          first.target_entity != current.target_entity) ||
+                         (first.required_encoding && current.required_encoding &&
+                          first.required_encoding != current.required_encoding);
+            if (!first.target)
+                first.target = current.target;
+            if (first.target_entity.empty())
+                first.target_entity = current.target_entity;
+            if (!first.required_encoding)
+                first.required_encoding = current.required_encoding;
+            if (first.location_name.empty() ||
+                (!current.location_name.empty() && current.location_name < first.location_name))
+                first.location_name = current.location_name;
+        }
+        if (mandatory_width != 0U) {
+            if ((mandatory_width != 4U && mandatory_width != pointer_size) ||
+                source_offset > section_size || mandatory_width > section_size - source_offset)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Mandatory MASM relocation exceeds its section"));
+            if (ambiguous || !first.target || first.external) {
+                plan.unresolved_fields.push_back({source_offset, mandatory_width,
+                    "Conflicting or missing mandatory PE relocation target"});
+                cursor = group_end;
+                continue;
+            }
+        }
         if (!ambiguous && source_offset <= section_size && 4U <= section_size - source_offset) {
             const auto* external = find_external(first.target_entity);
             const auto* function = first.target ? find_function(*first.target) : nullptr;
             const bool imported_function = function != nullptr && function->external;
-            if (first.external || imported_function || (external != nullptr && external->external)) {
+            if (!first.required_encoding &&
+                (first.external || imported_function || (external != nullptr && external->external))) {
                 std::string library = external == nullptr ? std::string{"external"} : external->library_name;
                 std::string api = external == nullptr ? first.location_name : external->api_name;
                 if (imported_function) {
@@ -431,10 +471,13 @@ struct DataSectionReferencePlan final {
                          : external != nullptr      ? external->entity_id
                                                     : std::string{}});
             } else if (first.target && !first.external) {
-                const auto encoding = read_encoding(cursor, first.target->offset);
+                const auto encoding = read_encoding(cursor, first);
                 if (!encoding)
                     return std::unexpected(encoding.error());
                 if (!encoding->has_value()) {
+                    if (first.required_encoding)
+                        plan.unresolved_fields.push_back({source_offset, first.required_encoding->width,
+                            "Mandatory PE relocation does not match its encoded bytes", first.target_entity});
                     cursor = group_end;
                     continue;
                 }
@@ -480,12 +523,7 @@ struct DataSectionReferencePlan final {
                     }
                     if (owner_match.owner && owner_match.owner->second <=
                                                  static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-                        const auto owner = std::ranges::find(global_owners, owner_match.owner->first,
-                                                             &DataGlobalOwnerCandidate::entity_id);
-                        if (owner == global_owners.end()) {
-                            cursor = group_end;
-                            continue;
-                        }
+                        const auto* owner = owners_by_id.at(owner_match.owner->first);
                         plan.relocations.push_back(
                             {source_offset, encoding->value().width, encoding->value().encoding,
                              section_materializer::assembler_link_name(owner->link_name),
@@ -494,7 +532,8 @@ struct DataSectionReferencePlan final {
                     } else {
                         const auto target_region = target_memory_regions.find(*first.target);
                         if (target_region != target_memory_regions.end() &&
-                            section_materializer::can_emit_section_address_anchor(target_region->second)) {
+                            section_materializer::can_emit_section_address_anchor(target_region->second) &&
+                            target_region->second.range.contains(*first.target)) {
                             const auto addend = first.target->offset - target_region->second.range.start.offset;
                             if (addend <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
                                 const auto display_name = std::format("{}:0x{:X}", first.target->space.name(),

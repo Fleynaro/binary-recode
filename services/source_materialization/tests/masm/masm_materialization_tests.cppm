@@ -3672,7 +3672,9 @@ TEST(MasmCapturePolicy, PlansDataSectionRelocationsImportsAndUnresolvedFieldsFro
     write_little_endian(72U, interior_function_target.offset, 8U);
 
     const std::vector<masm::DataSectionReferenceCandidate> references{
-        {0U, function_entry, {}, {}, false},
+        {0U, function_entry, {}, {}, false,
+         masm::data_sections::ReferenceFieldEncoding{8U, masm::data_sections::RelocationEncoding::pointer}},
+        {0U, function_entry, "fn.mapped", {}, false},
         {8U, global_target, {}, {}, false},
         {16U, std::nullopt, "symbol.import", "GetProcAddress", true},
         {24U, function_entry, {}, {}, false},
@@ -3752,6 +3754,52 @@ TEST(MasmCapturePolicy, PlansDataSectionRelocationsImportsAndUnresolvedFieldsFro
     EXPECT_EQ(plan->unresolved_fields.front().offset, 32U);
     EXPECT_NE(plan->unresolved_fields.front().description.find("unmapped::target"), std::string::npos);
     EXPECT_EQ(plan->interior_global_owner_matches, 1U);
+}
+
+
+TEST(MasmReferenceResolver, PreservesMandatoryPeFieldEncodingAndDiagnosesMissingEvidence) {
+    namespace ds = recode::source_materialization::masm::data_sections;
+    const core::Address target{core::AddressSpaceId{"ram"}, 0x140001000U};
+    constexpr std::uint64_t image_base{0x140000000U};
+    std::vector<std::uint8_t> bytes(32U);
+    for (std::size_t i{}; i < 8U; ++i)
+        bytes[i] = static_cast<std::uint8_t>(target.offset >> (i * 8U));
+    // The RVA is encoded correctly, but the authoritative field says VA64.
+    bytes[9U] = 0x10U;
+    const ds::ReferenceFieldEncoding va{8U, ds::RelocationEncoding::pointer};
+    const ds::ReferenceFieldEncoding rva{4U, ds::RelocationEncoding::image_relative};
+    std::vector<masm::DataSectionReferenceCandidate> references{
+        {0U, target, {}, {}, false, va},
+        {0U, target, "fn.target", {}, false},
+        {8U, target, {}, {}, false, va},
+        {16U, std::nullopt, {}, {}, false, va},
+        {24U, target, {}, {}, false, va},
+        {24U, target, {}, {}, false, rva},
+    };
+    const std::vector<masm::DataSectionFunctionTarget> functions{
+        {target, false, {}, "?target@@YAXXZ", "target", 0U, "fn.target"},
+    };
+    const auto reader = [&](std::uint64_t offset, std::span<std::uint8_t> out) -> core::Result<void> {
+        std::ranges::copy(std::span<const std::uint8_t>{bytes}.subspan(
+            static_cast<std::size_t>(offset), out.size()), out.begin());
+        return {};
+    };
+    const auto check = [&] {
+        const auto plan = masm::plan_data_section_reference_overlays(
+            references, functions, {}, {}, {}, bytes.size(), 8U, image_base, reader);
+        ASSERT_TRUE(plan);
+        ASSERT_EQ(plan->relocations.size(), 1U);
+        EXPECT_EQ(plan->relocations.front().width, 8U);
+        EXPECT_EQ(plan->relocations.front().target_link_name, "?target@@YAXXZ");
+        ASSERT_EQ(plan->unresolved_fields.size(), 3U);
+        EXPECT_EQ(plan->unresolved_fields[0].offset, 8U);
+        EXPECT_EQ(plan->unresolved_fields[1].offset, 16U);
+        EXPECT_EQ(plan->unresolved_fields[2].offset, 24U);
+    };
+    check();
+    std::swap(references[0], references[1]);
+    std::swap(references[4], references[5]);
+    check();
 }
 
 TEST(MasmReferenceResolver, ResolvesStaticVaAndRvaOperandsWithinMappedRegion) {
