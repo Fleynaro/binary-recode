@@ -80,6 +80,110 @@ private:
 };
 
 /// Verifies an unreleased mutation gate keeps durable work unclaimable until the event/projection boundary is ready.
+TEST(RuntimeTaskQueue, SourceFileOwnerRecoveryCoalescesExecutionPolicyChanges) {
+    ScopedTaskQueueDirectory directory{"source-owner-recovery-coalesces"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+
+    task_queue::TaskRequest request{
+        .queue_name = "decompilation",
+        .task_kind = "regenerate_source_file",
+        .deduplication_key = "source-file:owner-recovery",
+        .function_identity = "source-file:owner-recovery",
+        .payload_json =
+            "regenerate-source-file-v6;{\"companionForcedGenerationId\":123,\"companionPriority\":20,"
+            "\"deferCompanionDependencyRefresh\":true,\"fileId\":\"generated-source:functions/f.cpp\","
+            "\"schemaVersion\":6,\"sourceCacheGenerationId\":123}",
+        .input_fingerprint = "source-file-content-v1",
+        .requested_revision = 7U,
+        .priority = 10,
+        .parameters_json = R"({"fileId":"generated-source:functions/f.cpp"})",
+        .restart_if_terminal = true,
+        .retry_failed_terminal_only = false};
+    const auto inserted = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+    ASSERT_EQ(inserted->size(), 1U);
+    auto claimed = (*store)->claim_next("decompilation", "source-owner-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    const auto completed_run_id = claimed->value().current_run_id;
+    ASSERT_TRUE((*store)->complete(claimed->value().task_id, claimed->value().active_run_id,
+                                   "source-owner-worker", "artifact:source-owner"));
+
+    request.payload_json =
+        "regenerate-source-file-v6;{\"companionForcedGenerationId\":0,\"companionPriority\":0,"
+        "\"deferCompanionDependencyRefresh\":false,\"fileId\":\"generated-source:functions/f.cpp\","
+        "\"schemaVersion\":6,\"sourceCacheGenerationId\":0}";
+    request.retry_failed_terminal_only = true;
+    const auto recovered = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(recovered) << (recovered ? "" : recovered.error().message);
+    ASSERT_EQ(recovered->size(), 1U);
+    EXPECT_TRUE(recovered->front().coalesced);
+    EXPECT_FALSE(recovered->front().new_run)
+        << "A no-token owner recovery must not rerun an artifact only because its companion scheduling policy changed";
+    const auto unchanged = (*store)->read_task(inserted->front().task_id);
+    ASSERT_TRUE(unchanged) << (unchanged ? "" : unchanged.error().message);
+    EXPECT_EQ(unchanged->current_run_id, completed_run_id);
+    const auto history = (*store)->runs(inserted->front().task_id);
+    ASSERT_TRUE(history) << (history ? "" : history.error().message);
+    ASSERT_EQ(history->size(), 1U);
+}
+
+/// A one-shot full regeneration must restart completed MASM work without making later ordinary refreshes look new.
+TEST(RuntimeTaskQueue, ForcedMasmGenerationTokenDoesNotChangeSectionInputIdentity) {
+    ScopedTaskQueueDirectory directory{"masm-generation-token-is-execution-policy"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("masm_generation", 1U));
+
+    task_queue::TaskRequest request{
+        .queue_name = "masm_generation",
+        .task_kind = "regenerate_masm_data_section",
+        .deduplication_key = "masm-data-section:section-rdata",
+        .function_identity = "masm-data-section:section-rdata",
+        .payload_json =
+            "regenerate-masm-data-section-v1;{\"regenerationGeneration\":42,\"regionId\":\"section-rdata\"}",
+        .input_fingerprint = "section-content-v1",
+        .requested_revision = 7U,
+        .priority = 10,
+        .parameters_json = "masm-data-section:section-rdata",
+        .restart_if_terminal = true,
+        .retry_failed_terminal_only = false};
+    const auto inserted = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+    ASSERT_EQ(inserted->size(), 1U);
+    auto claimed = (*store)->claim_next("masm_generation", "masm-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    const auto first_run_id = claimed->value().current_run_id;
+    ASSERT_TRUE((*store)->complete(claimed->value().task_id, claimed->value().active_run_id,
+                                   "masm-worker", "artifact:section-rdata"));
+
+    request.payload_json =
+        "regenerate-masm-data-section-v1;{\"regenerationGeneration\":0,\"regionId\":\"section-rdata\"}";
+    request.retry_failed_terminal_only = true;
+    const auto targeted_refresh = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(targeted_refresh) << (targeted_refresh ? "" : targeted_refresh.error().message);
+    ASSERT_EQ(targeted_refresh->size(), 1U);
+    EXPECT_TRUE(targeted_refresh->front().coalesced);
+    EXPECT_FALSE(targeted_refresh->front().new_run);
+    auto unchanged = (*store)->read_task(inserted->front().task_id);
+    ASSERT_TRUE(unchanged) << (unchanged ? "" : unchanged.error().message);
+    EXPECT_EQ(unchanged->current_run_id, first_run_id);
+
+    request.payload_json =
+        "regenerate-masm-data-section-v1;{\"regenerationGeneration\":43,\"regionId\":\"section-rdata\"}";
+    request.retry_failed_terminal_only = false;
+    const auto second_forced_generation = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(second_forced_generation) << (second_forced_generation ? "" : second_forced_generation.error().message);
+    ASSERT_EQ(second_forced_generation->size(), 1U);
+    EXPECT_TRUE(second_forced_generation->front().new_run)
+        << "A later explicit full regeneration must still restart a completed section task";
+}
+
+/// A changed project revision must not rerun function work when its content fingerprint is unchanged.
+
 TEST(RuntimeTaskQueue, GatedTasksCannotRunBeforeTheirMutationBoundary) {
     ScopedTaskQueueDirectory directory{"gate"};
     auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");

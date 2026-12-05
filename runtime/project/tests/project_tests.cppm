@@ -2102,6 +2102,23 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
         std::this_thread::sleep_for(std::chrono::milliseconds{10});
     EXPECT_EQ(completed_publishers.load(std::memory_order_acquire), expected_parts * 2U)
         << "A full-regeneration watermark must rerun all PE section `.asm` and `.inc` publishers";
+    const auto wait_for_masm_idle = [&](std::chrono::milliseconds timeout) {
+        const auto idle_deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < idle_deadline) {
+            const auto current = session->runtime_task_queue()->list("masm_generation", 0, 500U);
+            if (!current)
+                return false;
+            const bool active = std::ranges::any_of(*current, [](const auto& task) {
+                return task.status == "pending" || task.status == "running" || task.status == "retry_wait";
+            });
+            if (!active)
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        return false;
+    };
+    ASSERT_TRUE(wait_for_masm_idle(std::chrono::seconds{10}))
+        << "A completed publisher count must correspond to settled MASM section tasks";
 
     const auto selected_region = std::ranges::find_if(regions, is_data_like);
     ASSERT_NE(selected_region, regions.end());
@@ -2110,6 +2127,8 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
     ASSERT_TRUE(targeted_refresh.has_value())
         << (targeted_refresh ? "" : targeted_refresh.error().message);
     EXPECT_GE(*targeted_refresh, 1U);
+    ASSERT_TRUE(wait_for_masm_idle(std::chrono::seconds{10}))
+        << "An identical targeted refresh must either coalesce or settle without stopping an active publisher";
     EXPECT_EQ(completed_publishers.load(std::memory_order_acquire), expected_parts * 2U)
         << "An identical targeted section refresh should coalesce with its completed full-regeneration output";
 
@@ -2421,6 +2440,682 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitFullSourceRegeneration)
         return task.task_kind == "regenerate_masm_companion" && task.status == "completed";
     }));
 
+    const auto source_publications_before_masm_only = source_file_publication_count.load(std::memory_order_acquire);
+    const auto cpp_publications_before_masm_only = cpp_source_publication_count.load(std::memory_order_acquire);
+    const auto companion_publications_before_masm_only =
+        masm_companion_publication_count.load(std::memory_order_acquire);
+    const auto section_publications_before_masm_only =
+        masm_section_part_publication_count.load(std::memory_order_acquire);
+    const auto shared_header_publications_before_masm_only =
+        project_header_callback_count.load(std::memory_order_acquire);
+    const auto masm_only_started = session->start_full_source_regeneration(true);
+    ASSERT_TRUE(masm_only_started) << (masm_only_started ? "" : masm_only_started.error().message);
+    const auto find_masm_only_regeneration = [&] {
+        return session->runtime_task_queue()->find_task(
+            "decompilation", "source_refresh", R"({"scope":"all_masm_artifacts"})", "all_masm_artifacts");
+    };
+    const auto masm_only_parent = find_masm_only_regeneration();
+    ASSERT_TRUE(masm_only_parent) << (masm_only_parent ? "" : masm_only_parent.error().message);
+    ASSERT_TRUE(masm_only_parent->has_value());
+    EXPECT_EQ(masm_only_parent->value().task_id, masm_only_started->task_id);
+    const auto masm_only_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    bool masm_only_completed{};
+    while (!masm_only_completed && std::chrono::steady_clock::now() < masm_only_deadline) {
+        const auto current = find_masm_only_regeneration();
+        ASSERT_TRUE(current) << (current ? "" : current.error().message);
+        if (current->has_value()) {
+            const auto& record = current->value();
+            if (record.status == "failed")
+                break;
+            masm_only_completed = record.status == "completed" &&
+                                  record.result_key == "all_masm_artifacts_complete";
+        }
+        if (!masm_only_completed)
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    ASSERT_TRUE(masm_only_completed) << "MASM-only regeneration must settle companions and PE-section parts";
+    EXPECT_EQ(source_file_publication_count.load(std::memory_order_acquire), source_publications_before_masm_only)
+        << "MASM-only regeneration must not republish any .h or .cpp source file";
+    EXPECT_EQ(cpp_source_publication_count.load(std::memory_order_acquire), cpp_publications_before_masm_only);
+    EXPECT_EQ(project_header_callback_count.load(std::memory_order_acquire),
+              shared_header_publications_before_masm_only)
+        << "MASM-only regeneration must skip shared C++ header publication";
+    EXPECT_EQ(masm_companion_publication_count.load(std::memory_order_acquire),
+              companion_publications_before_masm_only + local_function_count)
+        << "MASM-only regeneration must force one current companion for each existing .cpp owner";
+    EXPECT_GT(masm_section_part_publication_count.load(std::memory_order_acquire),
+              section_publications_before_masm_only)
+        << "MASM-only regeneration must rebuild the PE-section .asm/.inc parts";
+
+    const auto targeted_revision = session->query()->current_revision().value;
+    const core::SourceFileIdentity targeted_function_identity{"test-function-implementation:targeted.cpp"};
+    core::SourceMaterializedFile targeted_function_file;
+    targeted_function_file.file_id = targeted_function_identity.id;
+    targeted_function_file.source_identity = targeted_function_identity;
+    targeted_function_file.relative_path = "functions/targeted/targeted.cpp";
+    targeted_function_file.file_kind = core::GeneratedSourceFileKind::implementation;
+    targeted_function_file.generation = 1U;
+    targeted_function_file.project_revision = targeted_revision;
+    targeted_function_file.content_digest = "sha256:targeted-function-source";
+    targeted_function_file.dependency_coverage = core::SourceDependencyCoverage::complete;
+    ASSERT_TRUE(session->dependency_index()->publish_source_file_snapshot(targeted_function_file));
+
+    const auto mapped_regions = session->query()->memory_regions();
+    const auto read_only_section = std::ranges::find_if(mapped_regions, [](const auto& region) {
+        return region.name == ".rdata" && region.initialized && region.file_backed &&
+               region.permissions.readable && !region.permissions.executable;
+    });
+    ASSERT_NE(read_only_section, mapped_regions.end());
+    ASSERT_EQ(std::ranges::count_if(mapped_regions, [&](const auto& region) {
+                  return region.name == read_only_section->name && region.file_backed && region.initialized &&
+                         region.permissions.readable && !region.permissions.executable;
+              }), 1);
+    const auto section_size = read_only_section->range.end.offset - read_only_section->range.start.offset + 1U;
+    const auto targeted_section_identity = core::SourceFileIdentity{
+        "masm-data-section-part-v1:" + core::sha256_digest_hex(read_only_section->id.value()) + ":1"};
+    core::SourceMaterializedFile targeted_section_file;
+    targeted_section_file.file_id = targeted_section_identity.id;
+    targeted_section_file.source_identity = targeted_section_identity;
+    targeted_section_file.relative_path = "asm/rdata.asm";
+    targeted_section_file.file_kind = core::GeneratedSourceFileKind::implementation;
+    targeted_section_file.generation = 1U;
+    targeted_section_file.project_revision = targeted_revision;
+    targeted_section_file.content_digest = "sha256:targeted-section-source";
+    targeted_section_file.dependency_coverage = core::SourceDependencyCoverage::complete;
+    targeted_section_file.artifact_metadata = core::SourceFileArtifactMetadata{
+        "masm_data_section_part", read_only_section->id.value(), read_only_section->name,
+        read_only_section->range.start.space.name(), read_only_section->range.start.offset, 0U, section_size, 1U, 1U};
+    ASSERT_TRUE(session->dependency_index()->publish_source_file_snapshot(targeted_section_file));
+
+    const std::array<std::string, 2U> targeted_masm_paths{
+        "functions/targeted/targeted.asm", "asm/rdata.asm"};
+    const auto source_publications_before_targeted = source_file_publication_count.load(std::memory_order_acquire);
+    const auto cpp_publications_before_targeted = cpp_source_publication_count.load(std::memory_order_acquire);
+    const auto companions_before_targeted = masm_companion_publication_count.load(std::memory_order_acquire);
+    const auto section_parts_before_targeted = masm_section_part_publication_count.load(std::memory_order_acquire);
+    const auto targeted_masm = session->start_targeted_masm_regeneration(targeted_masm_paths);
+    ASSERT_TRUE(targeted_masm) << (targeted_masm ? "" : targeted_masm.error().message);
+    const auto targeted_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};
+    std::optional<recode::runtime::task_queue::TaskRecord> targeted_record;
+    while (std::chrono::steady_clock::now() < targeted_deadline) {
+        const auto current = session->runtime_task_queue()->read_task(targeted_masm->task_id);
+        ASSERT_TRUE(current) << (current ? "" : current.error().message);
+        targeted_record = *current;
+        if (targeted_record->status == "completed" || targeted_record->status == "failed")
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    ASSERT_TRUE(targeted_record.has_value());
+    ASSERT_EQ(targeted_record->status, "completed") << targeted_record->last_error;
+    EXPECT_EQ(masm_companion_publication_count.load(std::memory_order_acquire), companions_before_targeted + 1U)
+        << "The selected function .asm companion should be the only function MASM task";
+    EXPECT_EQ(masm_section_part_publication_count.load(std::memory_order_acquire), section_parts_before_targeted + 1U)
+        << "The selected section .asm part should be the only PE section part published";
+    EXPECT_EQ(source_file_publication_count.load(std::memory_order_acquire), source_publications_before_targeted)
+        << "Targeted MASM refresh must not republish a .cpp file";
+    EXPECT_EQ(cpp_source_publication_count.load(std::memory_order_acquire), cpp_publications_before_targeted);
+
+    const auto companions_before_repeated_targeted = masm_companion_publication_count.load(std::memory_order_acquire);
+    const auto section_parts_before_repeated_targeted = masm_section_part_publication_count.load(std::memory_order_acquire);
+    const auto repeated_targeted_masm = session->start_targeted_masm_regeneration(targeted_masm_paths);
+    ASSERT_TRUE(repeated_targeted_masm) << (repeated_targeted_masm ? "" : repeated_targeted_masm.error().message);
+    const auto repeated_targeted_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};
+    std::optional<recode::runtime::task_queue::TaskRecord> repeated_targeted_record;
+    while (std::chrono::steady_clock::now() < repeated_targeted_deadline) {
+        const auto current = session->runtime_task_queue()->read_task(repeated_targeted_masm->task_id);
+        ASSERT_TRUE(current) << (current ? "" : current.error().message);
+        repeated_targeted_record = *current;
+        if (repeated_targeted_record->status == "completed" || repeated_targeted_record->status == "failed")
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    ASSERT_TRUE(repeated_targeted_record.has_value());
+    ASSERT_EQ(repeated_targeted_record->status, "completed") << repeated_targeted_record->last_error;
+    EXPECT_EQ(masm_companion_publication_count.load(std::memory_order_acquire),
+              companions_before_repeated_targeted + 1U)
+        << "A repeated explicit MASM refresh must run its companion instead of reusing a completed child task";
+    EXPECT_EQ(masm_section_part_publication_count.load(std::memory_order_acquire),
+              section_parts_before_repeated_targeted + 1U)
+        << "A repeated explicit MASM refresh must republish its selected PE section part";
+
+    session->close();
+    session.reset();
+    workers->shutdown();
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error) << filesystem_error.message();
+}
+
+TEST(ProjectRuntimeTest, GeneratedDefinitionAppendMergesCurrentLayoutAcrossIndependentWrites) {
+    ProjectConfig config;
+    config.id = core::ProjectId{"generated-definition-append-rebase-project"};
+    config.directory = std::filesystem::temp_directory_path() /
+                       ("recode-generated-definition-append-rebase-" +
+                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    config.automatic_analysis_enabled = false;
+    config.defer_task_dispatch_until_callbacks_registered = true;
+
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+    auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
+        recode::runtime::workers::WorkerPoolConfig{2U, 32U});
+    auto opened = ProjectSession::open(config, workers, std::make_shared<recode::runtime::event_bus::EventBus>());
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto session = std::move(*opened);
+
+    const std::string target_path{"globals/data/test/default.cpp"};
+    const std::string owner_path{"globals/data/test/other.cpp"};
+    const auto member_a = core::GeneratedSourceFileMember{
+        core::GeneratedSourceEntityKind::global, "global.test.a", core::GeneratedSourceEntityRole::definition};
+    const auto member_b = core::GeneratedSourceFileMember{
+        core::GeneratedSourceEntityKind::global, "global.test.b", core::GeneratedSourceEntityRole::definition};
+    const auto member_c = core::GeneratedSourceFileMember{
+        core::GeneratedSourceEntityKind::global, "global.test.c", core::GeneratedSourceEntityRole::definition};
+    const auto member_d = core::GeneratedSourceFileMember{
+        core::GeneratedSourceEntityKind::global, "global.test.d", core::GeneratedSourceEntityRole::definition};
+    const auto member_e = core::GeneratedSourceFileMember{
+        core::GeneratedSourceEntityKind::global, "global.test.e", core::GeneratedSourceEntityRole::definition};
+
+    core::GeneratedSourceFile initial_layout;
+    initial_layout.id = core::generated_source_file_identity(target_path).id;
+    initial_layout.relative_path = target_path;
+    initial_layout.kind = core::GeneratedSourceFileKind::implementation;
+    initial_layout.order_mode = core::GeneratedSourceOrderMode::manual;
+    initial_layout.members.push_back(member_a);
+    const auto initial_revision = session->query()->current_revision();
+    const auto initial = session->mutate_generated_source_files({initial_layout}, {}, initial_revision, false);
+    ASSERT_TRUE(initial) << (initial ? "" : initial.error().message);
+    const auto stale_caller_revision = initial.value();
+
+    auto current_layout = initial_layout;
+    current_layout.generate_masm = false;
+    current_layout.members.push_back(member_b);
+    const auto current = session->mutate_generated_source_files({current_layout}, {}, stale_caller_revision, false);
+    ASSERT_TRUE(current) << (current ? "" : current.error().message);
+
+    core::GeneratedSourceFile other_layout;
+    other_layout.id = core::generated_source_file_identity(owner_path).id;
+    other_layout.relative_path = owner_path;
+    other_layout.kind = core::GeneratedSourceFileKind::implementation;
+    other_layout.members.push_back(member_c);
+    const auto owner = session->mutate_generated_source_files({other_layout}, {}, current.value(), false);
+    ASSERT_TRUE(owner) << (owner ? "" : owner.error().message);
+
+    std::barrier append_start{2U};
+    auto append_d = std::async(std::launch::async, [&] {
+        append_start.arrive_and_wait();
+        return session->append_generated_source_file_members(
+            target_path, core::GeneratedSourceFileKind::implementation, {member_c, member_d});
+    });
+    auto append_e = std::async(std::launch::async, [&] {
+        append_start.arrive_and_wait();
+        return session->append_generated_source_file_members(
+            target_path, core::GeneratedSourceFileKind::implementation, {member_e});
+    });
+    const auto appended_d = append_d.get();
+    const auto appended_e = append_e.get();
+    ASSERT_TRUE(appended_d) << (appended_d ? "" : appended_d.error().message);
+    ASSERT_TRUE(appended_e) << (appended_e ? "" : appended_e.error().message);
+    EXPECT_GT(std::max(appended_d->value, appended_e->value), stale_caller_revision.value);
+
+    const auto target_record = session->query()->generated_source_file_by_path(target_path);
+    ASSERT_TRUE(target_record) << (target_record ? "" : target_record.error().message);
+    ASSERT_TRUE(target_record->has_value());
+    EXPECT_FALSE(target_record->value().generate_masm.value_or(true));
+    ASSERT_EQ(target_record->value().members.size(), 4U);
+    EXPECT_EQ(target_record->value().members[0], member_a);
+    EXPECT_EQ(target_record->value().members[1], member_b);
+    EXPECT_NE(std::ranges::find(target_record->value().members, member_d), target_record->value().members.end());
+    EXPECT_NE(std::ranges::find(target_record->value().members, member_e), target_record->value().members.end());
+
+    const auto owner_record = session->query()->generated_source_file_by_path(owner_path);
+    ASSERT_TRUE(owner_record) << (owner_record ? "" : owner_record.error().message);
+    ASSERT_TRUE(owner_record->has_value());
+    ASSERT_EQ(owner_record->value().members.size(), 1U);
+    EXPECT_EQ(owner_record->value().members.front(), member_c);
+
+    const auto duplicate_append = session->append_generated_source_file_members(
+        target_path, core::GeneratedSourceFileKind::implementation, {member_d});
+    ASSERT_TRUE(duplicate_append) << (duplicate_append ? "" : duplicate_append.error().message);
+    EXPECT_EQ(duplicate_append.value(), std::max(appended_d.value(), appended_e.value()))
+        << "Appending an already-owned member must not publish another revision";
+
+    session->close();
+    session.reset();
+    workers->shutdown();
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error) << filesystem_error.message();
+}
+
+TEST(ProjectRuntimeTest, ExplicitFunctionAndFileRefreshDoNotRestartSeedsWhenPublicationAdvancesRevision) {
+    const auto fixture = std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "analyzers" / "tests" /
+                         "data" / "test_analyzers_integration_core.exe";
+    const auto specification =
+        std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    ProjectConfig config;
+    config.id = core::ProjectId{"source-only-revision-fence-project"};
+    config.directory = std::filesystem::temp_directory_path() /
+                       ("recode-source-only-revision-fence-" +
+                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    config.primary_artifact = core::BinaryArtifact{
+        core::ArtifactId{"primary"}, "test.exe", "PE", fixture.string(), 0U, "fixture", "x86-64", true};
+    set_primary_test_artifact_identity(config);
+    config.sleigh_specification = specification;
+    config.automatic_analysis_enabled = false;
+    config.defer_task_dispatch_until_callbacks_registered = true;
+
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+    auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
+        recode::runtime::workers::WorkerPoolConfig{4U, 64U});
+    auto opened = ProjectSession::open(config, workers, std::make_shared<recode::runtime::event_bus::EventBus>());
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto session = std::move(*opened);
+
+    const auto loaded = session->load_primary_binary();
+    ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    // Exercise the same 500-function owner fan-out (1,000 C++ files and 500 MASM companions) with synthetic unique
+    // owner IDs. The injected publishers isolate queue identity and exactly-once scheduling from renderer cost.
+    constexpr std::size_t selected_function_count = 500U;
+    std::vector<core::GeneratedSourceFile> layouts;
+    layouts.reserve(selected_function_count * 2U);
+    core::GeneratedSourceFile header;
+    std::vector<core::SourceFileIdentity> seeds;
+    seeds.reserve(selected_function_count * 2U);
+    for (std::size_t index = 0; index < selected_function_count; ++index) {
+        const auto function_identity = "source-only-revision-fence-function-" + std::to_string(index);
+        const auto token = core::sha256_digest_hex(function_identity);
+        core::GeneratedSourceFile function_header;
+        function_header.id = "test-source-only-revision-fence:" + token + ".h";
+        function_header.relative_path = "functions/test/source-only-revision-fence/" + token + ".h";
+        function_header.kind = core::GeneratedSourceFileKind::header;
+        function_header.members.push_back({core::GeneratedSourceEntityKind::function,
+                                           function_identity,
+                                           core::GeneratedSourceEntityRole::declaration});
+        if (index == 0U)
+            header = function_header;
+        seeds.push_back({function_header.id});
+        layouts.push_back(std::move(function_header));
+
+        core::GeneratedSourceFile implementation;
+        implementation.id = "test-source-only-revision-fence:" + token + ".cpp";
+        implementation.relative_path = "functions/test/source-only-revision-fence/" + token + ".cpp";
+        implementation.kind = core::GeneratedSourceFileKind::implementation;
+        implementation.members.push_back({core::GeneratedSourceEntityKind::function,
+                                          function_identity,
+                                          core::GeneratedSourceEntityRole::definition});
+        seeds.push_back({implementation.id});
+        layouts.push_back(std::move(implementation));
+    }
+    const auto initial_revision = session->query()->current_revision();
+    auto registered_revision = initial_revision;
+    for (std::size_t offset = 0U; offset < layouts.size(); offset += 250U) {
+        const auto batch_end = std::min(offset + 250U, layouts.size());
+        std::vector<core::GeneratedSourceFile> batch;
+        batch.reserve(batch_end - offset);
+        for (auto index = offset; index < batch_end; ++index)
+            batch.push_back(std::move(layouts[index]));
+        const auto registered =
+            session->mutate_generated_source_files(std::move(batch), {}, registered_revision, false);
+        ASSERT_TRUE(registered) << (registered ? "" : registered.error().message);
+        registered_revision = *registered;
+    }
+
+    std::atomic_uint32_t publication_count{};
+    std::atomic_uint32_t masm_publication_count{};
+    std::atomic_uint64_t revision_after_publication{};
+    std::mutex publication_mutex;
+    std::map<std::string, std::uint32_t, std::less<>> publication_counts;
+    std::map<std::string, std::uint32_t, std::less<>> masm_publication_counts;
+    auto* const session_observer = session.get();
+    session->set_generated_source_file_task_publisher(
+        [&](const core::SourceFileIdentity& identity, std::uint64_t, std::string_view, std::uint64_t, bool,
+            std::stop_token) -> core::Result<void> {
+            if (std::ranges::find(seeds, identity.id, &core::SourceFileIdentity::id) == seeds.end())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Unexpected source-file seed in 500-function revision-fence test"));
+            {
+                std::scoped_lock lock{publication_mutex};
+                ++publication_counts[identity.id];
+            }
+            const auto prior_publications = publication_count.fetch_add(1U, std::memory_order_acq_rel);
+            if (prior_publications == 0U) {
+                auto changed_header = header;
+                changed_header.order_mode = core::GeneratedSourceOrderMode::manual;
+                const auto current_revision = session_observer->query()->current_revision();
+                const auto changed = session_observer->mutate_generated_source_files(
+                    {std::move(changed_header)}, {}, current_revision, false);
+                if (!changed)
+                    return std::unexpected(changed.error());
+                revision_after_publication.store(changed->value, std::memory_order_release);
+            }
+            return {};
+        });
+    session->set_generated_masm_companion_task_publisher(
+        [&](const core::SourceFileIdentity& identity, std::uint64_t, std::string_view, bool, std::stop_token)
+            -> core::Result<bool> {
+            if (!identity.id.ends_with(".cpp"))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Unexpected MASM companion identity in 500-function test"));
+            {
+                std::scoped_lock lock{publication_mutex};
+                ++masm_publication_counts[identity.id];
+            }
+            masm_publication_count.fetch_add(1U, std::memory_order_acq_rel);
+            return true;
+        });
+
+    session->set_generated_project_headers_publisher([] { return core::Result<void>{}; });
+    const auto enabled = session->enable_decompilation_processing();
+    ASSERT_TRUE(enabled) << (enabled ? "" : enabled.error().message);
+    const auto indexing_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    bool indexing_complete{};
+    while (!indexing_complete && std::chrono::steady_clock::now() < indexing_deadline) {
+        const auto progress = session->runtime_dependency_backfill_progress();
+        ASSERT_TRUE(progress) << (progress ? "" : progress.error().message);
+        indexing_complete = progress->has_value() && progress->value().enumeration_complete;
+        if (!indexing_complete)
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    ASSERT_TRUE(indexing_complete) << "The source-only test must start after bounded function indexing is ready";
+
+    const auto enqueued = session->enqueue_mutation_refresh({}, {}, false, 0, {}, true, 0U, {}, seeds, true, true);
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    const auto completion_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    bool queue_idle{};
+    while (!queue_idle && std::chrono::steady_clock::now() < completion_deadline) {
+        const auto counts = session->runtime_task_counts();
+        ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+        queue_idle = counts->pending == 0U && counts->running == 0U && counts->retry_wait == 0U &&
+                     counts->paused == 0U;
+        if (!queue_idle)
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+
+    EXPECT_TRUE(queue_idle) << "The bounded source-only coordinator must settle its file seed";
+    EXPECT_EQ(revision_after_publication.load(std::memory_order_acquire), registered_revision.value + 1U)
+        << "The first file publication deliberately advances the generated-source project revision";
+    EXPECT_EQ(publication_count.load(std::memory_order_acquire), seeds.size())
+        << "Each of the 1,000 .h/.cpp files for 500 functions must publish exactly once";
+    EXPECT_EQ(masm_publication_count.load(std::memory_order_acquire), selected_function_count)
+        << "Each of the 500 C++ implementation files must publish exactly one .asm companion";
+    {
+        const std::scoped_lock lock{publication_mutex};
+        ASSERT_EQ(publication_counts.size(), seeds.size());
+        EXPECT_TRUE(std::ranges::all_of(publication_counts, [](const auto& entry) { return entry.second == 1U; }))
+            << "The .h/.cpp publication map contains a repeated seed";
+        ASSERT_EQ(masm_publication_counts.size(), selected_function_count);
+        EXPECT_TRUE(std::ranges::all_of(masm_publication_counts,
+                                        [](const auto& entry) { return entry.second == 1U; }))
+            << "The MASM publication map contains a repeated companion";
+    }
+    auto source_tasks = session->runtime_task_page(0U, 500U, std::nullopt, std::nullopt, std::nullopt,
+                                                   "regenerate_source_file");
+    ASSERT_TRUE(source_tasks.has_value());
+    ASSERT_EQ(source_tasks->size(), 500U);
+    const auto second_page = session->runtime_task_page(source_tasks->back().task_id, 500U, std::nullopt,
+                                                        std::nullopt, std::nullopt, "regenerate_source_file");
+    ASSERT_TRUE(second_page.has_value());
+    ASSERT_EQ(second_page->size(), 500U);
+    source_tasks->insert(source_tasks->end(), second_page->begin(), second_page->end());
+    ASSERT_EQ(source_tasks->size(), seeds.size());
+    std::set<std::int64_t> unique_source_task_ids;
+    for (const auto& source_task : *source_tasks) {
+        EXPECT_EQ(source_task.status, "completed");
+        EXPECT_EQ(source_task.attempt_count, 1U) << source_task.function_identity;
+        EXPECT_TRUE(unique_source_task_ids.insert(source_task.task_id).second)
+            << "The 500-function .h/.cpp seed set must have one durable task per file identity";
+    }
+    const auto masm_tasks = session->runtime_task_page(0U, 500U, std::nullopt, std::nullopt, std::nullopt,
+                                                       "regenerate_masm_companion", "masm_companion_generation");
+    ASSERT_TRUE(masm_tasks.has_value());
+    ASSERT_EQ(masm_tasks->size(), selected_function_count);
+    EXPECT_TRUE(std::ranges::all_of(*masm_tasks, [](const auto& task) {
+        return task.status == "completed" && task.attempt_count == 1U;
+    })) << "Every function's .asm companion must complete in exactly one task run";
+    const auto function_tasks = session->runtime_task_page(0U, 100U, std::nullopt, std::nullopt, std::nullopt,
+                                                           "decompile_function");
+    ASSERT_TRUE(function_tasks.has_value());
+    EXPECT_TRUE(function_tasks->empty()) << "A source-only seed must not enqueue function decompilation";
+
+    // Exercise the fallback used by explicit function refresh when its source owners are not supplied as file seeds.
+    // One publication advances the revision; the direct function must not be invalidated and rendered again.
+    const auto local_functions = session->query()->functions();
+    const auto direct_function = std::ranges::find_if(local_functions, [](const auto& function) {
+        return !function.external;
+    });
+    ASSERT_NE(direct_function, local_functions.end());
+    const auto direct_function_id = direct_function->key.entity.value();
+    const auto direct_token = core::sha256_digest_hex(direct_function_id);
+    core::GeneratedSourceFile direct_header;
+    direct_header.id = "test-direct-function-revision-fence:" + direct_token + ".h";
+    direct_header.relative_path = "functions/test/direct-function-revision-fence/" + direct_token + ".h";
+    direct_header.kind = core::GeneratedSourceFileKind::header;
+    direct_header.members.push_back({core::GeneratedSourceEntityKind::function, direct_function_id,
+                                     core::GeneratedSourceEntityRole::declaration});
+    core::GeneratedSourceFile direct_implementation;
+    direct_implementation.id = "test-direct-function-revision-fence:" + direct_token + ".cpp";
+    direct_implementation.relative_path = "functions/test/direct-function-revision-fence/" + direct_token + ".cpp";
+    direct_implementation.kind = core::GeneratedSourceFileKind::implementation;
+    direct_implementation.members.push_back({core::GeneratedSourceEntityKind::function, direct_function_id,
+                                             core::GeneratedSourceEntityRole::definition});
+    const auto direct_header_id = direct_header.id;
+    const auto direct_implementation_id = direct_implementation.id;
+    const auto direct_header_for_revision = direct_header;
+    const auto direct_layout_revision = session->query()->current_revision();
+    const auto direct_layouts = session->mutate_generated_source_files(
+        {std::move(direct_header), std::move(direct_implementation)}, {}, direct_layout_revision, false);
+    ASSERT_TRUE(direct_layouts) << (direct_layouts ? "" : direct_layouts.error().message);
+
+    const auto direct_fingerprint =
+        recode::runtime::decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(*direct_function);
+    recode::runtime::decompilation_index::FunctionArtifactEnvelope direct_artifact;
+    direct_artifact.function_identity = direct_function_id;
+    direct_artifact.input_fingerprint = direct_fingerprint;
+    direct_artifact.project_revision = direct_layouts->value;
+    direct_artifact.task_id = 1U;
+    direct_artifact.artifact_json = R"({"source":"void direct_function(void) { return; }"})";
+    direct_artifact.cfg_json = R"({"schemaVersion":1,"blocks":[],"edges":[]})";
+    direct_artifact.dfg_json = R"({"schemaVersion":1,"operations":[],"values":[]})";
+    recode::runtime::decompilation_index::FunctionDependencySnapshot direct_dependencies{
+        direct_function_id, direct_fingerprint, direct_layouts->value,
+        recode::runtime::decompilation_index::DependencyCoverage::complete, {}};
+    const auto direct_artifact_published =
+        session->dependency_index()->publish(std::move(direct_artifact), std::move(direct_dependencies));
+    ASSERT_TRUE(direct_artifact_published)
+        << (direct_artifact_published ? "" : direct_artifact_published.error().message);
+
+    std::mutex direct_publication_mutex;
+    std::map<std::string, std::uint32_t, std::less<>> direct_publication_counts;
+    std::atomic_uint32_t direct_publication_count{};
+    std::atomic_uint32_t direct_masm_publication_count{};
+    std::atomic_uint64_t direct_revision_after_publication{};
+    bool direct_revision_advanced{};
+    auto* const direct_session_observer = session.get();
+    session->set_generated_source_file_task_publisher(
+        [&](const core::SourceFileIdentity& identity, std::uint64_t, std::string_view, std::uint64_t, bool,
+            std::stop_token) -> core::Result<void> {
+            if (identity.id != direct_header_id && identity.id != direct_implementation_id)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Unexpected file identity in direct-function revision-fence test"));
+            std::scoped_lock lock{direct_publication_mutex};
+            ++direct_publication_counts[identity.id];
+            if (!direct_revision_advanced) {
+                auto changed_header = direct_header_for_revision;
+                changed_header.order_mode = core::GeneratedSourceOrderMode::manual;
+                const auto current_revision = direct_session_observer->query()->current_revision();
+                const auto changed = direct_session_observer->mutate_generated_source_files(
+                    {std::move(changed_header)}, {}, current_revision, false);
+                if (!changed)
+                    return std::unexpected(changed.error());
+                direct_revision_after_publication.store(changed->value, std::memory_order_release);
+                direct_revision_advanced = true;
+            }
+            direct_publication_count.fetch_add(1U, std::memory_order_release);
+            return {};
+        });
+    session->set_generated_masm_companion_task_publisher(
+        [&](const core::SourceFileIdentity& identity, std::uint64_t, std::string_view, bool, std::stop_token)
+            -> core::Result<bool> {
+            if (identity.id != direct_implementation_id)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Unexpected MASM identity in direct-function revision-fence test"));
+            direct_masm_publication_count.fetch_add(1U, std::memory_order_release);
+            return true;
+        });
+    const auto direct_refresh = session->enqueue_mutation_refresh(
+        {}, {direct_function_id}, false, 0, {}, true, 0U, {}, {}, true, true);
+    ASSERT_TRUE(direct_refresh) << (direct_refresh ? "" : direct_refresh.error().message);
+    const auto direct_completion_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    bool direct_queue_idle{};
+    while (!direct_queue_idle && std::chrono::steady_clock::now() < direct_completion_deadline) {
+        const auto counts = session->runtime_task_counts();
+        ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+        direct_queue_idle = counts->pending == 0U && counts->running == 0U && counts->retry_wait == 0U &&
+                            counts->paused == 0U;
+        if (!direct_queue_idle)
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    EXPECT_TRUE(direct_queue_idle) << "The direct-function refresh must settle its file and MASM tasks";
+    EXPECT_EQ(direct_revision_after_publication.load(std::memory_order_acquire), direct_layouts->value + 1U);
+    EXPECT_EQ(direct_publication_count.load(std::memory_order_acquire), 2U);
+    EXPECT_EQ(direct_masm_publication_count.load(std::memory_order_acquire), 1U);
+    {
+        const std::scoped_lock lock{direct_publication_mutex};
+        ASSERT_EQ(direct_publication_counts.size(), 2U);
+        EXPECT_TRUE(std::ranges::all_of(direct_publication_counts,
+                                        [](const auto& entry) { return entry.second == 1U; }));
+    }
+    const auto direct_header_tasks = session->runtime_task_page(
+        0U, 10U, std::nullopt, std::nullopt, direct_header_id, "regenerate_source_file");
+    ASSERT_TRUE(direct_header_tasks.has_value());
+    ASSERT_EQ(direct_header_tasks->size(), 1U);
+    EXPECT_EQ(direct_header_tasks->front().status, "completed");
+    EXPECT_EQ(direct_header_tasks->front().attempt_count, 1U);
+    const auto direct_implementation_tasks = session->runtime_task_page(
+        0U, 10U, std::nullopt, std::nullopt, direct_implementation_id, "regenerate_source_file");
+    ASSERT_TRUE(direct_implementation_tasks.has_value());
+    ASSERT_EQ(direct_implementation_tasks->size(), 1U);
+    EXPECT_EQ(direct_implementation_tasks->front().status, "completed");
+    EXPECT_EQ(direct_implementation_tasks->front().attempt_count, 1U);
+    const auto direct_masm_tasks = session->runtime_task_page(
+        0U, 10U, std::nullopt, std::nullopt, direct_implementation_id, "regenerate_masm_companion",
+        "masm_companion_generation");
+    ASSERT_TRUE(direct_masm_tasks.has_value());
+    ASSERT_EQ(direct_masm_tasks->size(), 1U);
+    EXPECT_EQ(direct_masm_tasks->front().status, "completed");
+    EXPECT_EQ(direct_masm_tasks->front().attempt_count, 1U);
+
+    // The first publication advanced the project revision, so refresh the implementation once at that new
+    // revision. Repeating the same source-file seed at the same revision must then coalesce with the completed
+    // task instead of changing its execution-only cache generation and starting a duplicate run.
+    const std::vector<core::SourceFileIdentity> referenced_implementation_seed{{direct_implementation_id}};
+    const auto referenced_source_refresh = session->enqueue_mutation_refresh(
+        {}, {}, false, 0, {}, false, 0U, {}, referenced_implementation_seed, true, true);
+    ASSERT_TRUE(referenced_source_refresh)
+        << (referenced_source_refresh ? "" : referenced_source_refresh.error().message);
+    const auto referenced_completion_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    bool referenced_queue_idle{};
+    while (!referenced_queue_idle && std::chrono::steady_clock::now() < referenced_completion_deadline) {
+        const auto counts = session->runtime_task_counts();
+        ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+        referenced_queue_idle = counts->pending == 0U && counts->running == 0U && counts->retry_wait == 0U &&
+                                counts->paused == 0U;
+        if (!referenced_queue_idle)
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    ASSERT_TRUE(referenced_queue_idle) << "The non-restarting referenced-source refresh must settle";
+    EXPECT_EQ(direct_publication_count.load(std::memory_order_acquire), 3U)
+        << "Only the implementation with the newly advanced revision should be regenerated";
+    EXPECT_EQ(direct_masm_publication_count.load(std::memory_order_acquire), 2U)
+        << "The implementation refresh should generate one companion for its new source revision";
+    const auto referenced_implementation_tasks = session->runtime_task_page(
+        0U, 10U, std::nullopt, std::nullopt, direct_implementation_id, "regenerate_source_file");
+    ASSERT_TRUE(referenced_implementation_tasks.has_value());
+    ASSERT_EQ(referenced_implementation_tasks->size(), 1U);
+    EXPECT_EQ(referenced_implementation_tasks->front().attempt_count, 2U);
+    const auto referenced_masm_tasks = session->runtime_task_page(
+        0U, 10U, std::nullopt, std::nullopt, direct_implementation_id, "regenerate_masm_companion",
+        "masm_companion_generation");
+    ASSERT_TRUE(referenced_masm_tasks.has_value());
+    ASSERT_EQ(referenced_masm_tasks->size(), 1U);
+    EXPECT_EQ(referenced_masm_tasks->front().attempt_count, 2U);
+
+    // An explicit refresh still restarts completed outputs, even though its run token is excluded from semantic
+    // inputs. A later owner-recovery seed with no force token must coalesce with that completed work.
+    const auto forced_source_refresh = session->enqueue_mutation_refresh(
+        {}, {}, false, 0, {}, true, 0U, {}, referenced_implementation_seed, true, true);
+    ASSERT_TRUE(forced_source_refresh)
+        << (forced_source_refresh ? "" : forced_source_refresh.error().message);
+    const auto forced_completion_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    bool forced_queue_idle{};
+    while (!forced_queue_idle && std::chrono::steady_clock::now() < forced_completion_deadline) {
+        const auto counts = session->runtime_task_counts();
+        ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+        forced_queue_idle = counts->pending == 0U && counts->running == 0U && counts->retry_wait == 0U &&
+                            counts->paused == 0U;
+        if (!forced_queue_idle)
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    ASSERT_TRUE(forced_queue_idle) << "The explicit forced source refresh must settle";
+    EXPECT_EQ(direct_publication_count.load(std::memory_order_acquire), 4U)
+        << "An explicit forced refresh must regenerate the implementation once";
+    EXPECT_EQ(direct_masm_publication_count.load(std::memory_order_acquire), 3U)
+        << "An explicit forced refresh must regenerate the MASM companion once";
+    const auto forced_implementation_tasks = session->runtime_task_page(
+        0U, 10U, std::nullopt, std::nullopt, direct_implementation_id, "regenerate_source_file");
+    ASSERT_TRUE(forced_implementation_tasks.has_value());
+    ASSERT_EQ(forced_implementation_tasks->size(), 1U);
+    EXPECT_EQ(forced_implementation_tasks->front().attempt_count, 3U);
+    const auto forced_masm_tasks = session->runtime_task_page(
+        0U, 10U, std::nullopt, std::nullopt, direct_implementation_id, "regenerate_masm_companion",
+        "masm_companion_generation");
+    ASSERT_TRUE(forced_masm_tasks.has_value());
+    ASSERT_EQ(forced_masm_tasks->size(), 1U);
+    EXPECT_EQ(forced_masm_tasks->front().attempt_count, 3U);
+
+    const auto duplicate_source_refresh = session->enqueue_mutation_refresh(
+        {}, {}, false, 0, {}, false, 0U, {}, referenced_implementation_seed, true, true);
+    ASSERT_TRUE(duplicate_source_refresh)
+        << (duplicate_source_refresh ? "" : duplicate_source_refresh.error().message);
+    const auto duplicate_completion_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    bool duplicate_queue_idle{};
+    while (!duplicate_queue_idle && std::chrono::steady_clock::now() < duplicate_completion_deadline) {
+        const auto counts = session->runtime_task_counts();
+        ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+        duplicate_queue_idle = counts->pending == 0U && counts->running == 0U && counts->retry_wait == 0U &&
+                               counts->paused == 0U;
+        if (!duplicate_queue_idle)
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    ASSERT_TRUE(duplicate_queue_idle) << "The owner-recovery source refresh must settle";
+    EXPECT_EQ(direct_publication_count.load(std::memory_order_acquire), 4U)
+        << "A no-token owner recovery must not publish the implementation again";
+    EXPECT_EQ(direct_masm_publication_count.load(std::memory_order_acquire), 3U)
+        << "A no-token owner recovery must not regenerate MASM again";
+    const auto repeated_implementation_tasks = session->runtime_task_page(
+        0U, 10U, std::nullopt, std::nullopt, direct_implementation_id, "regenerate_source_file");
+    ASSERT_TRUE(repeated_implementation_tasks.has_value());
+    ASSERT_EQ(repeated_implementation_tasks->size(), 1U);
+    EXPECT_EQ(repeated_implementation_tasks->front().attempt_count, 3U);
+    const auto repeated_masm_tasks = session->runtime_task_page(
+        0U, 10U, std::nullopt, std::nullopt, direct_implementation_id, "regenerate_masm_companion",
+        "masm_companion_generation");
+    ASSERT_TRUE(repeated_masm_tasks.has_value());
+    ASSERT_EQ(repeated_masm_tasks->size(), 1U);
+    EXPECT_EQ(repeated_masm_tasks->front().attempt_count, 3U);
+
+    const auto direct_function_tasks = session->runtime_task_page(
+        0U, 10U, std::nullopt, std::nullopt, direct_function_id, "decompile_function");
+    ASSERT_TRUE(direct_function_tasks.has_value());
+    ASSERT_EQ(direct_function_tasks->size(), 1U)
+        << "The direct-function fallback may refresh only the one explicitly selected function";
+    EXPECT_EQ(direct_function_tasks->front().status, "completed");
+    EXPECT_EQ(direct_function_tasks->front().attempt_count, 1U);
+
     session->close();
     session.reset();
     workers->shutdown();
@@ -2504,7 +3199,7 @@ TEST(ProjectRuntimeTest, DecompileAllRetriesOnlyFailedSourceFilesAfterArtifactsC
     ASSERT_TRUE(started) << (started ? "" : started.error().message);
     ASSERT_TRUE(started->new_run);
     auto runtime_queue = storage::SqliteConnection::open_readonly(
-        config.directory / ".recode" / "runtime" / "runtime.sqlite");
+        config.directory / "runtime.sqlite");
     ASSERT_TRUE(runtime_queue) << (runtime_queue ? "" : runtime_queue.error().message);
     const std::array<std::string, 1> coordinator_identity{std::to_string(started->task_id)};
     const auto coordinator_priority = (*runtime_queue)->query_text_rows(
@@ -2588,6 +3283,7 @@ TEST(ProjectRuntimeTest, DecompileAllRetriesOnlyFailedSourceFilesAfterArtifactsC
     EXPECT_EQ(successful_publications.load(std::memory_order_acquire), successful_before_retry + 1U)
         << "The retry must not regenerate files that already completed in the first run";
 
+    runtime_queue->reset();
     session->close();
     session.reset();
     workers->shutdown();

@@ -92,6 +92,69 @@ namespace core = recode::core;
     return core::sha256_digest_hex(material);
 }
 
+/// Compares source regeneration payloads without treating downstream scheduling tokens as source inputs.
+/// These fields control companion admission/recovery; the generated source is still determined by its file,
+/// project revision, and overlay identity.
+[[nodiscard]] bool same_source_file_inputs(std::string_view left, std::string_view right) {
+    const auto normalize = [](std::string_view payload) {
+        std::string normalized{payload};
+        for (const auto key : {std::string_view{"sourceCacheGenerationId"},
+                               std::string_view{"companionForcedGenerationId"},
+                               std::string_view{"companionPriority"},
+                               std::string_view{"deferCompanionDependencyRefresh"}}) {
+            std::string marker;
+            marker.reserve(key.size() + 3U);
+            marker.push_back('"');
+            marker.append(key);
+            marker.append("\":");
+            const auto marker_position = normalized.find(marker);
+            if (marker_position == std::string::npos)
+                continue;
+            auto value_begin = marker_position + marker.size();
+            while (value_begin < normalized.size() &&
+                   (normalized[value_begin] == ' ' || normalized[value_begin] == '\t' ||
+                    normalized[value_begin] == '\r' || normalized[value_begin] == '\n'))
+                ++value_begin;
+            if (key == "deferCompanionDependencyRefresh") {
+                if (std::string_view{normalized}.substr(value_begin).starts_with("true"))
+                    normalized.replace(value_begin, 4U, "false");
+            } else {
+                auto value_end = value_begin;
+                while (value_end < normalized.size() && normalized[value_end] >= '0' && normalized[value_end] <= '9')
+                    ++value_end;
+                if (value_end > value_begin)
+                    normalized.replace(value_begin, value_end - value_begin, "0");
+            }
+        }
+        return normalized;
+    };
+    return normalize(left) == normalize(right);
+}
+
+/// Compares MASM section inputs while excluding the forced-regeneration token from payload semantics.
+/// Full regeneration uses restart policy to force completed work; a later ordinary refresh must still coalesce.
+[[nodiscard]] bool same_masm_section_inputs(std::string_view left, std::string_view right) {
+    const auto normalize = [](std::string_view payload) {
+        std::string normalized{payload};
+        constexpr std::string_view key{"\"regenerationGeneration\":"};
+        const auto marker_position = normalized.find(key);
+        if (marker_position == std::string::npos)
+            return normalized;
+        auto value_begin = marker_position + key.size();
+        while (value_begin < normalized.size() &&
+               (normalized[value_begin] == ' ' || normalized[value_begin] == '\t' ||
+                normalized[value_begin] == '\r' || normalized[value_begin] == '\n'))
+            ++value_begin;
+        auto value_end = value_begin;
+        while (value_end < normalized.size() && normalized[value_end] >= '0' && normalized[value_end] <= '9')
+            ++value_end;
+        if (value_end > value_begin)
+            normalized.replace(value_begin, value_end - value_begin, "0");
+        return normalized;
+    };
+    return normalize(left) == normalize(right);
+}
+
 /// Owns one SQLite transaction and rolls it back unless the caller commits successfully.
 /// The connection remains shared with the queue store, while the store mutex prevents interleaved transactions.
 class Transaction final {
@@ -723,12 +786,21 @@ public:
                 const bool matching_function_content = request.task_kind == "decompile_function" &&
                                                         !request.input_fingerprint.empty() &&
                                                         request.input_fingerprint == row[4];
+                const bool matching_source_file_inputs = request.task_kind == "regenerate_source_file" &&
+                                                         task_queue_detail::same_source_file_inputs(request.payload_json,
+                                                                                                    row[3]);
+                const bool matching_masm_section_inputs =
+                    (request.task_kind == "regenerate_masm_data_section" ||
+                     request.task_kind == "regenerate_masm_data_section_part" ||
+                     request.task_kind == "refresh_masm_data_section_inventory") &&
+                    task_queue_detail::same_masm_section_inputs(request.payload_json, row[3]);
                 const bool changed_inputs = !stale_request &&
                                             (request.input_fingerprint != row[4] ||
                                              (request.requested_revision != *old_revision &&
                                               !matching_function_content) ||
                                              (!request.persistent && request.task_kind != "regenerate_masm_companion" &&
-                                              request.payload_json != row[3]));
+                                              !(matching_source_file_inputs || matching_masm_section_inputs ||
+                                                request.payload_json == row[3])));
                 // Shared function page replay retries failed terminal work but treats completed output as satisfied.
                 // Other task kinds keep the generic explicit-restart behavior used by coordinator controls.
                 const bool failed_terminal = row[6] == "failed" || row[6] == "cancelled" || row[6] == "superseded";

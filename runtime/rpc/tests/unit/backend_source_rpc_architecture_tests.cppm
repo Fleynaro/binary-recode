@@ -85,7 +85,9 @@ TEST(BackendSourceRpcArchitecture, MasmSwitchTablePolicyDelegatesToMaterializati
     const std::string source{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
 
     EXPECT_NE(source.find("resolve_switch_table_slots"), std::string::npos);
-    EXPECT_NE(source.find("capture_switch_table_case_tail"), std::string::npos);
+    EXPECT_NE(source.find("capture_switch_table_case_body"), std::string::npos);
+    EXPECT_NE(source.find("address_taken_code_target_listing_has_terminal"), std::string::npos);
+    EXPECT_NE(source.find("address_taken_code_target_listing_matches_decoded_prefix"), std::string::npos);
     EXPECT_EQ(source.find("const auto rva = masm::read_little_endian_dword"), std::string::npos);
 }
 

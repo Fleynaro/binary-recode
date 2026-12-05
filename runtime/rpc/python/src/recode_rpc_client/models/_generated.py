@@ -2177,6 +2177,11 @@ class TaskQueueRegenerateAllSourcesResult(WireModel):
     queue: str = Field(alias='queue', description='Wire value `queue`.')
     task_id: int = Field(alias='taskId', description='Wire value `taskId`.')
 
+class TaskQueueRegenerateAllSourcesParams(WireModel):
+    """Typed DTO for the `task_queue_regenerate_all_sources_params` wire shape."""
+    masm_only: bool | None = Field(default=None, alias='masmOnly', description='Regenerate only function MASM companions and PE-section MASM artifacts; do not republish .h or .cpp files. Required when sourcePaths is supplied.')
+    source_paths: list[str] | None = Field(default=None, alias='sourcePaths', description='Optional exact paths under recode/functions/*.asm or recode/asm/*.asm/.inc. Requires masmOnly: true and selects at most 128 indexed outputs.')
+
 class TaskQueueRunsParams(WireModel):
     """Typed DTO for the `task_queue_runs_params` wire shape."""
     limit: int | None = Field(default=None, alias='limit', description='Wire value `limit`.')
@@ -3058,6 +3063,7 @@ __all__ = [
     'TaskQueueListResult',
     'TaskQueueListResultTasksItem',
     'TaskQueueRegenerateAllSourcesResult',
+    'TaskQueueRegenerateAllSourcesParams',
     'TaskQueueRunsParams',
     'TaskQueueRunsResult',
     'TaskQueueRunsResultRunsItem',

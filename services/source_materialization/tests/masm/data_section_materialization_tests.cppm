@@ -97,6 +97,7 @@ TEST(MasmDataSectionMaterialization, RejectsMalformedResourceLeafAndBoundsCycles
     EXPECT_FALSE(malformed_leaf.has_value());
 }
 
+/// Keeps address-taken procedures beside their relocations and preserves disabled diagnostics as harmless comments.
 TEST(MasmDataSectionMaterialization, EmitsSupportingCodeBesideRelocationsThatUseIt) {
     constexpr std::string_view code_link{"?__recode_data_target@@YAXXZ"};
     data_sections::Input input;
@@ -114,6 +115,7 @@ TEST(MasmDataSectionMaterialization, EmitsSupportingCodeBesideRelocationsThatUse
     input.supporting_code_definitions =
         ".code\nALIGN 16\nPUBLIC ?__recode_data_target@@YAXXZ\n"
         "?__recode_data_target@@YAXXZ PROC\nL_ram_140001100:\nJMP ?target_function@@YAXXZ\n"
+        ";.ERR <Unresolved MASM reference in non-strict output>\n"
         "?__recode_data_target@@YAXXZ ENDP\n";
 
     const auto rendered = data_sections::MaterializationService{}.materialize(input);
@@ -126,8 +128,44 @@ TEST(MasmDataSectionMaterialization, EmitsSupportingCodeBesideRelocationsThatUse
     ASSERT_NE(code_position, std::string::npos);
     ASSERT_NE(end_position, std::string::npos);
     EXPECT_LT(code_position, end_position);
+    EXPECT_NE(rendered->content.find(";.ERR <Unresolved MASM reference in non-strict output>\n"),
+              std::string::npos);
     EXPECT_NE(rendered->content.find("EXTERN ?target_function@@YAXXZ:PROC"), std::string::npos);
     EXPECT_NE(rendered->content.find("DQ OFFSET ?__recode_data_target@@YAXXZ"), std::string::npos);
+}
+
+/// Ensures only active MASM error/terminator directives are rejected; non-strict comment markers remain valid output.
+TEST(MasmDataSectionMaterialization, RejectsActiveSupportingCodeErrorsButAllowsCommentedMarkers) {
+    const auto make_input = [] {
+        data_sections::Input input;
+        input.section_name = ".rdata";
+        input.start = {core::AddressSpaceId{"ram"}, 0x140001000U};
+        input.original_bytes = {0U};
+        return input;
+    };
+
+    auto active_error = make_input();
+    active_error.supporting_code_definitions = "  .err <Unresolved MASM reference at 140001000h>\n";
+    const auto rejected_error = data_sections::MaterializationService{}.materialize(active_error);
+    ASSERT_FALSE(rejected_error.has_value());
+    EXPECT_NE(rejected_error.error().message.find("active assembler error directive"), std::string::npos);
+
+    active_error.supporting_code_definitions = "  .ERRNZ 1\n";
+    const auto rejected_conditional_error = data_sections::MaterializationService{}.materialize(active_error);
+    ASSERT_FALSE(rejected_conditional_error.has_value());
+    EXPECT_NE(rejected_conditional_error.error().message.find("active assembler error directive"), std::string::npos);
+
+    auto embedded_terminator = make_input();
+    embedded_terminator.supporting_code_definitions = ".code\n\tend ; this must terminate the containing module\n";
+    const auto rejected_terminator = data_sections::MaterializationService{}.materialize(embedded_terminator);
+    ASSERT_FALSE(rejected_terminator.has_value());
+    EXPECT_NE(rejected_terminator.error().message.find("must not contain an END directive"), std::string::npos);
+
+    auto commented_error = make_input();
+    commented_error.supporting_code_definitions = ";.ERR <non-strict marker>\n";
+    const auto accepted_comment = data_sections::MaterializationService{}.materialize(commented_error);
+    ASSERT_TRUE(accepted_comment.has_value()) << accepted_comment.error().message;
+    EXPECT_NE(accepted_comment->content.find(";.ERR <non-strict marker>\n"), std::string::npos);
 }
 
 TEST(MasmDataSectionMaterialization, AllowsAnchorsForInitializedVirtualDataTails) {
@@ -1243,6 +1281,30 @@ TEST(MasmDataSectionChunking, DerivesGlobalObjectAndRelocationExtentsFromRendere
         EXPECT_FALSE(10'230U < range.end_offset && range.end_offset < 10'238U);
         EXPECT_FALSE(12'286U < range.end_offset && range.end_offset < 12'288U);
     }
+}
+
+TEST(MasmDataSectionChunking, PreservesLinkerVisibleStorageExtentAndEmitsItsPublicLabel) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x1400A0000U};
+    input.original_bytes.resize(12U * 1024U, 0xA5U);
+    input.original_bytes[0] = 0x12U;
+    input.original_bytes[1] = 0x34U;
+    input.symbols.push_back({4088U, "_tls_used", data_sections::SymbolKind::linker,
+                             "PE TLS directory", {}, 40U});
+
+    const auto plan = data_sections::plan_input_chunks(input);
+    const auto rendered = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(plan);
+    ASSERT_TRUE(rendered);
+    for (const auto& range : *plan)
+        EXPECT_FALSE(4088U < range.end_offset && range.end_offset < 4128U);
+    EXPECT_NE(rendered->content.find("PUBLIC _tls_used\n"), std::string::npos);
+    EXPECT_NE(rendered->content.find("_tls_used LABEL BYTE\n"), std::string::npos);
+    EXPECT_NE(rendered->content.find("12h,34h"), std::string::npos);
+    EXPECT_EQ(rendered->raw_byte_count, input.original_bytes.size());
 }
 
 /// Verifies chained part output omits same-section definitions from EXTERN while retaining cross-section imports.

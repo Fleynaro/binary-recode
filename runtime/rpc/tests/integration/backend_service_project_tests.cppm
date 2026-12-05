@@ -3784,6 +3784,36 @@ TEST_F(BackendServiceIntegrationTest, ProjectEventHistorySearchesAndPagesTheFull
 /// Verifies the generic task-queue RPC exposes bounded durable status and history without handler payloads.
 /// The shared project supplies stable lane state, while parameter failures protect SQLite history paging bounds.
 TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndHistory) {
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "taskQueue/regenerateAllSources",
+                object({{"sourcePaths", JsonValue::Array{JsonValue{"functions/example/example.asm"}}}}));
+        },
+        -32602, "requires masmOnly");
+    expect_rpc_error(
+        [&] {
+            return service().handle("taskQueue/regenerateAllSources",
+                                    object({{"masmOnly", true}, {"sourcePaths", JsonValue::Array{}}}));
+        },
+        -32602, "1 to 128");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "taskQueue/regenerateAllSources",
+                object({{"masmOnly", true},
+                        {"sourcePaths", JsonValue::Array{JsonValue{"functions/../outside.asm"}}}}));
+        },
+        -32602, "normalized");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "taskQueue/regenerateAllSources",
+                object({{"masmOnly", true},
+                        {"sourcePaths", JsonValue::Array{JsonValue{"functions/example/example.inc"}}}}));
+        },
+        -32602, "normalized");
+
     const auto status = service().handle("taskQueue/status", object({}));
     EXPECT_EQ(status.at("queue").string(), "decompilation");
     EXPECT_TRUE(status.at("enabled").boolean());

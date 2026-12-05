@@ -7,6 +7,7 @@ import recode.runtime.api.project;
 import recode.runtime.task_queue.sqlite_store;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
+import recode.runtime.rpc.protocol.parameters;
 import recode.observability.telemetry;
 import std;
 
@@ -16,6 +17,7 @@ namespace core = recode::core;
 namespace api = recode::runtime::api;
 namespace task_queue = recode::runtime::task_queue;
 namespace telemetry = recode::observability::telemetry;
+namespace protocol = recode::runtime::rpc::protocol;
 using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;
@@ -168,13 +170,54 @@ public:
 
     /// Starts full `.h`/`.cpp`/`.asm`/`.inc` regeneration from persisted results without decompiling functions.
     [[nodiscard]] JsonValue regenerate_all_sources(const JsonValue& params) const {
-        static_cast<void>(params);
+        const auto masm_only = protocol::optional_boolean(params, "masmOnly", false);
+        std::vector<std::string> selected_paths;
+        if (const auto* requested_paths = params.find("sourcePaths"); requested_paths != nullptr) {
+            constexpr std::size_t maximum_selected_paths{128U};
+            if (!requested_paths->is_array() || requested_paths->array().empty() ||
+                requested_paths->array().size() > maximum_selected_paths)
+                throw RpcError{-32602, "sourcePaths must contain 1 to 128 MASM output paths"};
+            if (!masm_only)
+                throw RpcError{-32602, "sourcePaths requires masmOnly: true"};
+            std::set<std::string, std::less<>> unique_paths;
+            for (const auto& value : requested_paths->array()) {
+                if (!value.is_string() || value.string().empty() || value.string().size() > 4096U)
+                    throw RpcError{-32602, "sourcePaths must contain non-empty paths of at most 4096 bytes"};
+                auto path_text = value.string();
+                std::ranges::replace(path_text, '\\', '/');
+                std::filesystem::path candidate{path_text};
+                if (candidate.is_absolute() || candidate.has_root_name() || candidate.has_root_directory() ||
+                    path_text.find(':') != std::string::npos)
+                    throw RpcError{-32602, "sourcePaths must be relative to the generated recode/ directory"};
+                auto normalized = candidate.lexically_normal().generic_string();
+                if (normalized.starts_with("recode/"))
+                    normalized.erase(0U, std::string_view{"recode/"}.size());
+                const bool valid_function_companion = normalized.starts_with("functions/") &&
+                                                      normalized.ends_with(".asm");
+                const bool valid_section_artifact = normalized.starts_with("asm/") &&
+                                                    (normalized.ends_with(".asm") || normalized.ends_with(".inc"));
+                if (normalized.empty() || normalized == "." || normalized == ".." ||
+                    normalized.starts_with("../") || candidate.lexically_normal().generic_string() != path_text ||
+                    (!valid_function_companion && !valid_section_artifact))
+                    throw RpcError{-32602,
+                                   "sourcePaths must be normalized functions/*.asm or asm/*.asm/.inc paths"};
+                unique_paths.insert(std::move(normalized));
+            }
+            selected_paths.assign(unique_paths.begin(), unique_paths.end());
+        }
         const auto facade = require_facade();
         telemetry::Span span{"rpc.task_queue.regenerate_all_sources", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "rpc"};
-        const auto result = facade->regenerate_all_sources();
+        span.attribute("recode.source_refresh.masm_only", masm_only);
+        span.attribute("recode.source_refresh.selected_path_count",
+                       static_cast<std::int64_t>(selected_paths.size()));
+        const auto result = selected_paths.empty()
+                                ? facade->regenerate_all_sources(masm_only)
+                                : facade->regenerate_masm_paths(selected_paths);
         if (!result) {
-            span.fail(result.error(), "start_full_source_regeneration");
+            span.fail(result.error(), selected_paths.empty()
+                                          ? masm_only ? "start_full_masm_regeneration" : "start_full_source_regeneration"
+                                          : "start_targeted_masm_regeneration");
             throw RpcError{-32000, result.error().message};
         }
         span.attribute("recode.task.id", result->task_id);

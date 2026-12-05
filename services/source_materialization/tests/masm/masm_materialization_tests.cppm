@@ -90,6 +90,27 @@ TEST(MasmMaterialization, ConvertsCapturedListingRowsAndIndexesInstructions) {
     EXPECT_EQ(reference_addresses, (std::vector<core::Address>{entry, local_target}));
 }
 
+TEST(MasmMaterializationService, UsesUnalignedVectorMovesForStackMemoryOperands) {
+    auto input = mixed_input();
+    auto& instructions = input.functions.front().instructions;
+    const auto space = instructions.front().address.space;
+    instructions.insert(instructions.end() - 1,
+        {masm::Instruction{{space, 0x140001012U}, {0x0FU, 0x28U, 0x45U, 0xE0U},
+                           "MOVAPS XMM0, XMMWORD PTR [RBP-20h]", std::nullopt, {}},
+         masm::Instruction{{space, 0x140001016U}, {0x0FU, 0x28U, 0x57U, 0x20U},
+                           "MOVAPS XMM2, XMMWORD PTR [RDI+20h]", std::nullopt, {}},
+         masm::Instruction{{space, 0x14000101AU}, {0x0FU, 0x28U, 0xC8U},
+                           "MOVAPS XMM1, XMM0", std::nullopt, {}}});
+    instructions.back().address.offset = 0x14000101DU;
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("MOVUPS XMM0, XMMWORD PTR [RBP-20h]"), std::string::npos);
+    EXPECT_NE(output->content.find("MOVAPS XMM2, XMMWORD PTR [RDI+20h]"), std::string::npos);
+    EXPECT_NE(output->content.find("MOVAPS XMM1, XMM0"), std::string::npos);
+}
+
 TEST(MasmMaterialization, RejectsUnknownInstructionTextInsteadOfEmittingInvalidMasm) {
     auto input = mixed_input();
     input.functions.front().instructions.front().assembly = "UNKNOWN";
@@ -631,6 +652,104 @@ TEST(MasmMaterialization, UsesImageRelativeLocalReadOnlyLabelForImageBaseIndexed
     EXPECT_NE(output->content.find("MOV RAX, QWORD PTR [R8 + R13*8h + IMAGEREL L_rdata_ram_140003020]"),
               std::string::npos);
     EXPECT_EQ(output->content.find("R13*8h + 3020h"), std::string::npos);
+}
+
+TEST(MasmMaterialization, ReusesResolvedImageBaseReferenceForRepeatedIndexedAccesses) {
+    auto input = mixed_input();
+    input.preferred_image_base = 0x140000000U;
+    auto& function = input.functions.front();
+    function.instructions.clear();
+    const core::AddressSpaceId ram{"ram"};
+    const core::Address entry{ram, 0x140001000U};
+    const core::Address section_target{ram, 0x14029E8E0U};
+    const core::Address branch_target{ram, entry.offset + 14U};
+    function.instructions = {
+        {entry, {0x4CU, 0x8DU, 0x15U, 0U, 0U, 0U, 0U}, "LEA R10, [140000000h]", std::nullopt,
+         {{core::Address{ram, 0x140000000U}, masm::ReferenceKind::global, "image base", "__ImageBase"}}},
+        {core::Address{ram, entry.offset + 7U}, {0x4AU, 0x83U, 0x3CU, 0xCAU, 0U},
+         "CMP QWORD PTR [R10 + RCX*8h + 29E8E0h], 0", std::nullopt,
+         {{section_target, masm::ReferenceKind::section_offset, "mapped data",
+           "recode_data_virtual_start", 0x166E0U}}},
+        {core::Address{ram, entry.offset + 12U}, {0x75U, 0U}, "JNZ 14000100Eh", branch_target, {}},
+        {branch_target, {0x4DU, 0x89U, 0x1CU, 0xCAU},
+         "MOV QWORD PTR [R10 + RCX*8h + 29E8E0h], R11", std::nullopt, {}},
+        {core::Address{ram, entry.offset + 18U}, {0xC3U}, "RET", std::nullopt, {}},
+    };
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_EQ(output->propagated_image_base_reference_count, 1U);
+    EXPECT_NE(output->content.find("CMP QWORD PTR [R10 + RCX*8h + IMAGEREL recode_data_virtual_start + 166e0h], 0"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("MOV QWORD PTR [R10 + RCX*8h + IMAGEREL recode_data_virtual_start + 166e0h], R11"),
+              std::string::npos);
+}
+
+TEST(MasmMaterialization, StopsImageBaseReferencePropagationAfterBaseRegisterClobber) {
+    auto input = mixed_input();
+    input.preferred_image_base = 0x140000000U;
+    auto& function = input.functions.front();
+    function.instructions.clear();
+    const core::AddressSpaceId ram{"ram"};
+    const core::Address entry{ram, 0x140001000U};
+    const core::Address target{ram, 0x14029E8E0U};
+    function.instructions = {
+        {entry, {0x4CU, 0x8DU, 0x15U, 0U, 0U, 0U, 0U}, "LEA R10, [140000000h]", std::nullopt,
+         {{core::Address{ram, 0x140000000U}, masm::ReferenceKind::global, "image base", "__ImageBase"}}},
+        {core::Address{ram, entry.offset + 7U}, {0x4AU, 0x83U, 0x3CU, 0xCAU, 0U},
+         "CMP QWORD PTR [R10 + RCX*8h + 29E8E0h], 0", std::nullopt,
+         {{target, masm::ReferenceKind::section_offset, "mapped data", "recode_data_virtual_start", 0x166E0U}}},
+        {core::Address{ram, entry.offset + 12U}, {0x4CU, 0x8B, 0xD0U}, "MOV R10, RAX", std::nullopt, {}},
+        {core::Address{ram, entry.offset + 15U}, {0x4DU, 0x89U, 0x1CU, 0xCAU},
+         "MOV QWORD PTR [R10 + RCX*8h + 29E8E0h], R11", std::nullopt, {}},
+        {core::Address{ram, entry.offset + 19U}, {0xC3U}, "RET", std::nullopt, {}},
+    };
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_EQ(output->propagated_image_base_reference_count, 0U);
+    EXPECT_NE(output->content.find("MOV QWORD PTR [R10 + RCX*8h + 29E8E0h], R11"), std::string::npos);
+    EXPECT_EQ(output->content.find("MOV QWORD PTR [R10 + RCX*8h + IMAGEREL recode_data_virtual_start"),
+              std::string::npos);
+}
+
+TEST(MasmMaterialization, StopsImageBaseReferencePropagationAcrossUnknownCall) {
+    auto input = mixed_input();
+    input.preferred_image_base = 0x140000000U;
+    auto& function = input.functions.front();
+    function.instructions.clear();
+    const core::AddressSpaceId ram{"ram"};
+    const core::Address entry{ram, 0x140001000U};
+    const core::Address target{ram, 0x14029E8E0U};
+    const core::Address call_target{ram, entry.offset + 22U};
+    function.instructions = {
+        {entry, {0x4CU, 0x8DU, 0x15U, 0U, 0U, 0U, 0U}, "LEA R10, [140000000h]", std::nullopt,
+         {{core::Address{ram, 0x140000000U}, masm::ReferenceKind::global, "image base", "__ImageBase"}}},
+        {core::Address{ram, entry.offset + 7U}, {0x4AU, 0x83U, 0x3CU, 0xCAU, 0U},
+         "CMP QWORD PTR [R10 + RCX*8h + 29E8E0h], 0", std::nullopt,
+         {{target, masm::ReferenceKind::section_offset, "mapped data", "recode_data_virtual_start", 0x166E0U}}},
+        {core::Address{ram, entry.offset + 12U}, {0xE8U, 0U, 0U, 0U, 0U}, "CALL 140001016h", call_target, {}},
+        {core::Address{ram, entry.offset + 17U}, {0x4DU, 0x89U, 0x1CU, 0xCAU},
+         "MOV QWORD PTR [R10 + RCX*8h + 29E8E0h], R11", std::nullopt, {}},
+        {core::Address{ram, entry.offset + 21U}, {0xC3U}, "RET", std::nullopt, {}},
+        {call_target, {0xC3U}, "RET", std::nullopt, {}},
+    };
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_EQ(output->propagated_image_base_reference_count, 0U);
+    EXPECT_NE(output->content.find("CALL L_ram_140001016"), std::string::npos);
+    EXPECT_NE(output->content.find("CMP QWORD PTR [R10 + RCX*8h + IMAGEREL recode_data_virtual_start"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("MOV QWORD PTR [R10 + RCX*8h + 29E8E0h], R11"), std::string::npos);
+    EXPECT_EQ(output->content.find("MOV QWORD PTR [R10 + RCX*8h + IMAGEREL recode_data_virtual_start"),
+              std::string::npos);
 }
 
 TEST(MasmMaterialization, RelocatesReferencedImageBaseAndGlobalInteriorWithoutChangingInstructionCount) {
@@ -1887,6 +2006,208 @@ TEST(MasmMaterializationService, SelectsSwitchDispatchesFromCapturedInstructionA
                     input, locations, references).empty());
 }
 
+TEST(MasmMaterializationService, DiscoversNestedSwitchAfterAppendingCapturedCaseInstructions) {
+    masm::Input input;
+    input.implementation_relative_path = "functions/nested_switches.cpp";
+    input.preferred_image_base = 0x140000000U;
+    masm::Function function;
+    function.entity_id = "fn.nested_switch";
+    const core::AddressSpaceId space{"ram"};
+    const core::Address entry{space, 0x140001000U};
+    masm::Instruction image_base{entry, {0x4CU, 0x8DU, 0x0DU, 0U, 0U, 0U, 0U},
+                                 "LEA R9, [__ImageBase]", {}, {}};
+    image_base.references.push_back({core::Address{space, input.preferred_image_base},
+                                     masm::ReferenceKind::global, "__ImageBase", "__ImageBase", 0U});
+    function.instructions = {
+        std::move(image_base),
+        {{space, 0x140001007U}, {0x41U, 0x8BU, 0x0CU, 0x81U, 0U, 0x30U, 0U, 0U},
+         "MOV ECX, DWORD PTR [R9+RAX*4+3000h]", {}, {}},
+        {{space, 0x14000100FU}, {0x49U, 0x01U, 0xC9U}, "ADD RCX, R9", {}, {}},
+        {{space, 0x140001012U}, {0xFFU, 0xE1U}, "JMP RCX", {}, {}},
+    };
+    input.functions.push_back(std::move(function));
+
+    masm::InstructionLocationIndex locations;
+    for (std::size_t index{}; index < input.functions.front().instructions.size(); ++index)
+        locations[input.functions.front().instructions[index].address].emplace_back(0U, index);
+    std::set<masm::SwitchTableDispatchIdentity> discovered;
+    const masm::MaterializationService service;
+    auto initial = service.discover_unseen_switch_table_dispatches(input, locations, {}, discovered);
+    ASSERT_EQ(initial.size(), 1U);
+    EXPECT_EQ(initial.front().table, (core::Address{space, 0x140003000U}));
+
+    auto& instructions = input.functions.front().instructions;
+    const auto append = [&](core::Address address, std::vector<std::uint8_t> bytes, std::string assembly,
+                            std::optional<core::Address> branch_target = std::nullopt) {
+        const auto index = instructions.size();
+        instructions.push_back({address, std::move(bytes), std::move(assembly), branch_target, {}});
+        locations[address].emplace_back(0U, index);
+    };
+    append({space, 0x140001100U}, {0x83U, 0xFAU, 0x09U}, "CMP EDX, 9h");
+    append({space, 0x140001103U}, {0x77U, 0x1BU}, "JA L_nested_default", core::Address{space, 0x140001120U});
+    append({space, 0x140001105U}, {0x41U, 0x8BU, 0x8CU, 0x91U, 0x28U, 0x30U, 0U, 0U},
+           "MOV ECX, DWORD PTR [R9+RDX*4+3028h]");
+    append({space, 0x14000110DU}, {0x49U, 0x01U, 0xC9U}, "ADD RCX, R9");
+    append({space, 0x140001110U}, {0xFFU, 0xE1U}, "JMP RCX");
+
+    auto nested = service.discover_unseen_switch_table_dispatches(input, locations, {}, discovered);
+    ASSERT_EQ(nested.size(), 1U);
+    EXPECT_EQ(nested.front().load, (core::Address{space, 0x140001105U}));
+    EXPECT_EQ(nested.front().table, (core::Address{space, 0x140003028U}));
+    EXPECT_TRUE(service.discover_unseen_switch_table_dispatches(input, locations, {}, discovered).empty());
+}
+
+TEST(MasmMaterializationService, InfersSwitchSlotLimitFromGuardedSourceIndexRegister) {
+    masm::Input input;
+    input.implementation_relative_path = "functions/switches.cpp";
+    input.preferred_image_base = 0x140000000U;
+    masm::Function function;
+    function.entity_id = "fn.switch.bound";
+    const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+    function.instructions = {
+        {entry, {0x4CU, 0x8DU, 0x0DU, 0U, 0U, 0U, 0U}, "LEA R9, [140000000h]", {}, {}},
+        {{entry.space, 0x140001007U}, {0x83U, 0xFAU, 0x09U}, "CMP EDX, 9h", {}, {}},
+        {{entry.space, 0x14000100AU}, {0x77U, 0x34U}, "JA 140001040h", core::Address{entry.space, 0x140001040U}, {}},
+        {{entry.space, 0x14000100CU}, {0x48U, 0x63U, 0xC2U}, "MOVSXD RAX, EDX", {}, {}},
+        {{entry.space, 0x14000100FU}, {0x41U, 0x8BU, 0x0CU, 0x81U, 0U, 0x30U, 0U, 0U},
+         "MOV ECX, DWORD PTR [R9+RAX*4+3000h]", {}, {}},
+        {{entry.space, 0x140001017U}, {0x4CU, 0x01U, 0xC9U}, "ADD RCX, R9", {}, {}},
+        {{entry.space, 0x14000101AU}, {0xFFU, 0xE1U}, "JMP RCX", {}, {}},
+    };
+    input.functions.push_back(std::move(function));
+
+    masm::InstructionLocationIndex locations;
+    for (std::size_t index{}; index < input.functions.front().instructions.size(); ++index)
+        locations[input.functions.front().instructions[index].address].emplace_back(0U, index);
+    const auto candidates = masm::MaterializationService{}.detect_switch_table_dispatches(input, locations, {});
+
+    ASSERT_EQ(candidates.size(), 1U);
+    EXPECT_EQ(candidates.front().table, (core::Address{entry.space, 0x140003000U}));
+    ASSERT_TRUE(candidates.front().slot_count.has_value());
+    EXPECT_EQ(*candidates.front().slot_count, 10U);
+}
+
+TEST(MasmMaterializationService, Infers64BitSwitchIndexExtentFromZeroExtended32BitDefinitions) {
+    const auto candidates_for = [](std::string producer, std::vector<std::uint8_t> producer_bytes) {
+        masm::Input input;
+        input.implementation_relative_path = "functions/switches.cpp";
+        input.preferred_image_base = 0x140000000U;
+        masm::Function function;
+        function.entity_id = "fn.switch.zero_extended_index";
+        const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+        auto cursor = entry.offset;
+        const auto append = [&](std::vector<std::uint8_t> bytes, std::string assembly,
+                                std::optional<core::Address> branch_target = std::nullopt) {
+            function.instructions.push_back(
+                {core::Address{entry.space, cursor}, std::move(bytes), std::move(assembly), branch_target, {}});
+            cursor += function.instructions.back().bytes.size();
+        };
+        append({0x4CU, 0x8DU, 0x0DU, 0U, 0U, 0U, 0U}, "LEA R9, [140000000h]");
+        append(std::move(producer_bytes), std::move(producer));
+        append({0x8DU, 0x42U, 0xFBU}, "LEA EAX, [RDX - 5h]");
+        append({0x3CU, 0x02U}, "CMP AL, 2h");
+        append({0x77U, 0x6DU}, "JA L_range_fallback", core::Address{entry.space, 0x140001080U});
+        append({0x83U, 0xFAU, 0x09U}, "CMP EDX, 9h");
+        append({0x77U, 0x68U}, "JA L_switch_default", core::Address{entry.space, 0x140001080U});
+        append({0x41U, 0x8BU, 0x8CU, 0x91U, 0U, 0x30U, 0U, 0U},
+               "MOV ECX, DWORD PTR [R9 + RDX*4h + 3000h]");
+        append({0x4CU, 0x01U, 0xC9U}, "ADD RCX, R9");
+        append({0xFFU, 0xE1U}, "JMP RCX");
+        input.functions.push_back(std::move(function));
+
+        masm::InstructionLocationIndex locations;
+        for (std::size_t index{}; index < input.functions.front().instructions.size(); ++index)
+            locations[input.functions.front().instructions[index].address].emplace_back(0U, index);
+        return masm::MaterializationService{}.detect_switch_table_dispatches(input, locations, {});
+    };
+
+    for (const auto& [producer, bytes] : std::array{
+             std::pair{std::string{"MOVZX EDX, BYTE PTR [R15]"}, std::vector<std::uint8_t>{0x41U, 0x0FU, 0xB6U, 0x17U}},
+             std::pair{std::string{"MOV EDX, EAX"}, std::vector<std::uint8_t>{0x89U, 0xC2U}},
+             std::pair{std::string{"XOR EDX, EDX"}, std::vector<std::uint8_t>{0x31U, 0xD2U}}}) {
+        SCOPED_TRACE(producer);
+        const auto candidates = candidates_for(producer, bytes);
+        ASSERT_EQ(candidates.size(), 1U);
+        ASSERT_TRUE(candidates.front().slot_count.has_value());
+        EXPECT_EQ(*candidates.front().slot_count, 10U);
+    }
+
+    const auto partial_write = candidates_for(
+        "MOV DL, BYTE PTR [R15]", {0x41U, 0x8AU, 0x17U});
+    ASSERT_EQ(partial_write.size(), 1U);
+    EXPECT_FALSE(partial_write.front().slot_count.has_value());
+}
+
+TEST(MasmMaterializationService, GuardedSwitchExtentIgnoresSymbolBoundaryInsideTable) {
+    masm::SwitchTableDispatchCandidate guarded{
+        0U, {core::AddressSpaceId{"ram"}, 0x140001010U},
+        {core::AddressSpaceId{"ram"}, 0x140003000U}, {}, 10U};
+    const masm::MaterializationService service;
+
+    // A symbol at slot 1 is an interior label, not a valid truncation point for the ten-slot guarded table.
+    const auto exact = service.switch_table_capture_extent(guarded, 0x400U, 0x28U, 0x4U);
+    ASSERT_TRUE(exact);
+    EXPECT_EQ(*exact, 0x28U);
+
+    // Mapping and the next candidate table remain hard boundaries even when the index guard is exact.
+    EXPECT_FALSE(service.switch_table_capture_extent(guarded, 0x24U, 0x28U, 0x4U));
+    EXPECT_FALSE(service.switch_table_capture_extent(guarded, 0x400U, 0x24U, 0x4U));
+
+    // Without an exact index guard, the following structural table candidate is the stronger boundary.
+    guarded.slot_count.reset();
+    const auto adjacent = service.switch_table_capture_extent(guarded, 0x400U, 0x28U, 0x4U);
+    ASSERT_TRUE(adjacent);
+    EXPECT_EQ(*adjacent, 0x28U);
+
+    // Without an adjacent table candidate there is no evidence that the symbol is inside a table.
+    const auto conservative = service.switch_table_capture_extent(guarded, 0x400U, std::nullopt, 0x14U);
+    ASSERT_TRUE(conservative);
+    EXPECT_EQ(*conservative, 0x14U);
+}
+
+TEST(MasmMaterializationService, ReusesStagedInstructionForSharedSwitchCaseTarget) {
+    const core::AddressSpaceId space{"ram"};
+    const core::Address captured{space, 0x140001000U};
+    const core::Address shared_case{space, 0x140001010U};
+    const core::Address unmaterialized{space, 0x140001020U};
+    const masm::InstructionLocationIndex instruction_locations{
+        {captured, {{0U, 0U}}}};
+    const masm::InstructionRangeIndex staged_instruction_ranges{
+        {shared_case, shared_case.offset + 7U}};
+
+    EXPECT_TRUE(masm::switch_case_target_already_materialized(
+        captured, instruction_locations, staged_instruction_ranges));
+    EXPECT_TRUE(masm::switch_case_target_already_materialized(
+        shared_case, instruction_locations, staged_instruction_ranges));
+    EXPECT_FALSE(masm::switch_case_target_already_materialized(
+        unmaterialized, instruction_locations, staged_instruction_ranges));
+}
+
+TEST(MasmMaterializationService, DoesNotConsumeAdjacentSlotsPastProvenSwitchIndexLimit) {
+    masm::Input input;
+    input.implementation_relative_path = "functions/switches.cpp";
+    input.preferred_image_base = 0x140000000U;
+    masm::Function materialized_function;
+    materialized_function.entity_id = "fn.switch.bound";
+    input.functions.push_back(std::move(materialized_function));
+
+    const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+    core::FunctionSnapshot selected_function;
+    selected_function.key = core::FunctionKey{core::EntityId{"fn.switch.bound"}, entry};
+    masm::SwitchTableDispatchCandidate candidate{
+        0U, {entry.space, 0x140001010U}, {entry.space, 0x140003000U}, {}, 2U};
+    const std::array<std::uint8_t, 16U> encoded_rvas{
+        0x10U, 0x10U, 0U, 0U, 0x20U, 0x10U, 0U, 0U,
+        0x30U, 0x10U, 0U, 0U, 0x40U, 0x10U, 0U, 0U};
+    const auto resolved = masm::MaterializationService{}.resolve_switch_table_slots(
+        input, std::span{&selected_function, 1U}, candidate, encoded_rvas, {});
+
+    ASSERT_TRUE(resolved) << resolved.error().message;
+    ASSERT_TRUE(resolved->has_value());
+    EXPECT_EQ(resolved->value().slots,
+              (std::vector<core::Address>{{entry.space, 0x140001010U}, {entry.space, 0x140001020U}}));
+}
+
 TEST(MasmMaterializationService, ResolvesOnlyCompleteAllowedSwitchTableRvaSlots) {
     masm::Input input;
     input.implementation_relative_path = "functions/switches.cpp";
@@ -2135,6 +2456,44 @@ TEST(MasmMaterializationService, CapturesBoundedAddressTakenCodeThunksThroughTer
     EXPECT_EQ(captured->control_references.front().kind, core::ReferenceKind::unconditional_jump);
 }
 
+/// Verifies an incomplete Listing prefix is reused only when every overlapping byte matches image decoding.
+TEST(MasmMaterializationService, RevalidatesIncompleteListingPrefixThroughImageDecodedTerminal) {
+    const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
+    core::contracts::ListingQueryRecord setup;
+    setup.instruction.key.address = first;
+    setup.instruction.length = 2U;
+    setup.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x48U, 0x89U}};
+    setup.instruction.mnemonic = "MOV";
+    setup.instruction.assembly = "MOV RAX, RBX";
+
+    core::contracts::ListingQueryRecord ret;
+    ret.instruction.key.address = {first.space, first.offset + 2U};
+    ret.instruction.length = 1U;
+    ret.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xC3U}};
+    ret.instruction.mnemonic = "RET";
+    ret.instruction.assembly = "RET";
+    ret.instruction.flow.kind = core::FlowKind::return_op;
+
+    const std::array incomplete_listing{setup};
+    const std::array decoded_body{setup, ret};
+    EXPECT_FALSE(masm::address_taken_code_target_listing_has_terminal(incomplete_listing, first));
+    EXPECT_TRUE(masm::address_taken_code_target_listing_has_terminal(decoded_body, first));
+    EXPECT_TRUE(masm::address_taken_code_target_listing_matches_decoded_prefix(
+        incomplete_listing, decoded_body, first));
+
+    auto conflicting_listing_row = setup;
+    conflicting_listing_row.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x48U, 0x8BU}};
+    const std::array conflicting_listing{conflicting_listing_row};
+    EXPECT_FALSE(masm::address_taken_code_target_listing_matches_decoded_prefix(
+        conflicting_listing, decoded_body, first));
+
+    auto interior_listing_row = setup;
+    interior_listing_row.instruction.key.address.offset += 1U;
+    const std::array interior_listing{interior_listing_row};
+    EXPECT_FALSE(masm::address_taken_code_target_listing_matches_decoded_prefix(
+        interior_listing, decoded_body, first));
+}
+
 TEST(MasmMaterializationService, CapturesIndirectTerminalBranchWithAddressOperand) {
     const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
     core::contracts::ListingQueryRecord setup;
@@ -2337,6 +2696,8 @@ TEST(MasmMaterializationService, CapturesAddressTakenCaseBlocksThroughTheirTermi
     ASSERT_EQ(captured->control_references.size(), 1U);
     EXPECT_EQ(captured->control_references.front().kind, core::ReferenceKind::unconditional_jump);
     EXPECT_EQ(captured->control_references.front().target, jump.instruction.flow.target);
+    EXPECT_EQ(masm::MaterializationService{}.address_taken_code_target_transfer_targets(*captured),
+              (std::vector<core::Address>{*jump.instruction.flow.target}));
 }
 
 TEST(MasmMaterializationService, CapturesCompleteMissingInstructionGapsAcrossBasicBlocks) {
@@ -2369,17 +2730,152 @@ TEST(MasmMaterializationService, CapturesCompleteMissingInstructionGapsAcrossBas
     case_body.instruction.assembly = "MOV EAX, 1h";
     const std::array records{conditional, jump, case_body};
 
-    const auto captured = masm::MaterializationService{}.capture_function_instruction_gap(
-        records, first, {first.space, first.offset + 12U}, "masm.code_gap.ram:140001000",
+    const auto captured = masm::MaterializationService{}.capture_switch_table_case_body(
+        records, first, std::optional<core::Address>{{first.space, first.offset + 12U}},
+        "masm.code_gap.ram:140001000",
         masm::local_function_link_name(first, "code-gap"));
 
     ASSERT_TRUE(captured);
-    ASSERT_EQ(captured->function.instructions.size(), records.size());
-    ASSERT_EQ(captured->control_references.size(), 2U);
-    EXPECT_EQ(captured->control_references[0].kind, core::ReferenceKind::conditional_jump);
-    EXPECT_EQ(captured->control_references[0].target, conditional.instruction.flow.target);
-    EXPECT_EQ(captured->control_references[1].kind, core::ReferenceKind::unconditional_jump);
-    EXPECT_EQ(captured->control_references[1].target, jump.instruction.flow.target);
+    EXPECT_EQ(captured->path, masm::SwitchTableCaseCapturePath::bounded_function_gap);
+    ASSERT_EQ(captured->body.function.instructions.size(), records.size());
+    ASSERT_EQ(captured->body.control_references.size(), 2U);
+    EXPECT_EQ(captured->body.control_references[0].kind, core::ReferenceKind::conditional_jump);
+    EXPECT_EQ(captured->body.control_references[0].target, conditional.instruction.flow.target);
+    EXPECT_EQ(captured->body.control_references[1].kind, core::ReferenceKind::unconditional_jump);
+    EXPECT_EQ(captured->body.control_references[1].target, jump.instruction.flow.target);
+}
+
+/// Verifies a terminal instruction bounds a usable prefix when a complete owner-to-owner gap is unavailable.
+TEST(MasmMaterializationService, CapturesTerminalSwitchBodyFromIncompleteBoundedGapPrefix) {
+    const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
+    core::contracts::ListingQueryRecord setup;
+    setup.instruction.key.address = first;
+    setup.instruction.length = 1U;
+    setup.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    setup.instruction.mnemonic = "NOP";
+    setup.instruction.assembly = "NOP";
+
+    core::contracts::ListingQueryRecord return_instruction;
+    return_instruction.instruction.key.address = {first.space, first.offset + 1U};
+    return_instruction.instruction.length = 1U;
+    return_instruction.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xC3U}};
+    return_instruction.instruction.mnemonic = "RET";
+    return_instruction.instruction.assembly = "RET";
+    return_instruction.instruction.flow.kind = core::FlowKind::return_op;
+    return_instruction.instruction.flow.has_fallthrough = false;
+    const std::array prefix{setup, return_instruction};
+
+    const auto captured = masm::MaterializationService{}.capture_switch_table_case_body(
+        prefix, first, std::optional<core::Address>{{first.space, first.offset + 8U}},
+        "masm.switch_case.ram:140001000",
+        masm::local_function_link_name(first, "switch-case"));
+
+    ASSERT_TRUE(captured);
+    EXPECT_EQ(captured->path, masm::SwitchTableCaseCapturePath::terminal_body);
+    ASSERT_EQ(captured->body.function.instructions.size(), 2U);
+    EXPECT_EQ(captured->body.function.instructions.back().assembly, "RET");
+}
+
+/// Verifies a complete bounded gap accepts operandless instructions when the decoder supplies only their mnemonic.
+TEST(MasmMaterializationService, CapturesMnemonicOnlyInstructionsInCompleteSwitchGap) {
+    const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
+    core::contracts::ListingQueryRecord vector_clear;
+    vector_clear.instruction.key.address = first;
+    vector_clear.instruction.length = 3U;
+    vector_clear.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xC5U, 0xF8U, 0x77U}};
+    vector_clear.instruction.mnemonic = "VZEROUPPER";
+
+    core::contracts::ListingQueryRecord return_instruction;
+    return_instruction.instruction.key.address = {first.space, first.offset + 3U};
+    return_instruction.instruction.length = 1U;
+    return_instruction.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xC3U}};
+    return_instruction.instruction.mnemonic = "RET";
+    return_instruction.instruction.flow.kind = core::FlowKind::return_op;
+    return_instruction.instruction.flow.has_fallthrough = false;
+    const std::array records{vector_clear, return_instruction};
+
+    const auto captured = masm::MaterializationService{}.capture_switch_table_case_body(
+        records, first, std::optional<core::Address>{{first.space, first.offset + 4U}},
+        "masm.switch_case.ram:140001000",
+        masm::local_function_link_name(first, "switch-case"));
+
+    ASSERT_TRUE(captured);
+    EXPECT_EQ(captured->path, masm::SwitchTableCaseCapturePath::bounded_function_gap);
+    ASSERT_EQ(captured->body.function.instructions.size(), 2U);
+    EXPECT_EQ(captured->body.function.instructions[0].assembly, "VZEROUPPER");
+    EXPECT_EQ(captured->body.function.instructions[1].assembly, "RET");
+}
+
+/// Verifies terminal-flow recovery uses mnemonic-only text and stops before bytes beyond an operandless return.
+TEST(MasmMaterializationService, CapturesMnemonicOnlyInstructionsInTerminalSwitchBody) {
+    const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
+    core::contracts::ListingQueryRecord vector_clear;
+    vector_clear.instruction.key.address = first;
+    vector_clear.instruction.length = 3U;
+    vector_clear.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xC5U, 0xF8U, 0x77U}};
+    vector_clear.instruction.mnemonic = "VZEROUPPER";
+
+    core::contracts::ListingQueryRecord return_instruction;
+    return_instruction.instruction.key.address = {first.space, first.offset + 3U};
+    return_instruction.instruction.length = 1U;
+    return_instruction.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xC3U}};
+    return_instruction.instruction.mnemonic = "RET";
+    return_instruction.instruction.flow.kind = core::FlowKind::return_op;
+    return_instruction.instruction.flow.has_fallthrough = false;
+    const std::array records{vector_clear, return_instruction};
+
+    const auto captured = masm::MaterializationService{}.capture_switch_table_case_body(
+        records, first, std::optional<core::Address>{{first.space, first.offset + 8U}},
+        "masm.switch_case.ram:140001000",
+        masm::local_function_link_name(first, "switch-case"));
+
+    ASSERT_TRUE(captured);
+    EXPECT_EQ(captured->path, masm::SwitchTableCaseCapturePath::terminal_body);
+    ASSERT_EQ(captured->body.function.instructions.size(), 2U);
+    EXPECT_EQ(captured->body.function.instructions[0].assembly, "VZEROUPPER");
+    EXPECT_EQ(captured->body.function.instructions[1].assembly, "RET");
+}
+
+/// Verifies the independently bounded switch-tail policy also accepts a mnemonic-only return instruction.
+TEST(MasmMaterializationService, CapturesMnemonicOnlyInstructionsInSwitchCaseTail) {
+    const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
+    core::contracts::ListingQueryRecord vector_clear;
+    vector_clear.instruction.key.address = first;
+    vector_clear.instruction.length = 3U;
+    vector_clear.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xC5U, 0xF8U, 0x77U}};
+    vector_clear.instruction.mnemonic = "VZEROUPPER";
+
+    core::contracts::ListingQueryRecord return_instruction;
+    return_instruction.instruction.key.address = {first.space, first.offset + 3U};
+    return_instruction.instruction.length = 1U;
+    return_instruction.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xC3U}};
+    return_instruction.instruction.mnemonic = "RET";
+    return_instruction.instruction.flow.kind = core::FlowKind::return_op;
+    const std::array records{vector_clear, return_instruction};
+
+    const auto captured = masm::MaterializationService{}.capture_switch_table_case_tail(records, first);
+
+    ASSERT_TRUE(captured);
+    EXPECT_TRUE(captured->ends_in_return);
+    ASSERT_EQ(captured->instructions.size(), 2U);
+    EXPECT_EQ(captured->instructions[0].assembly, "VZEROUPPER");
+    EXPECT_EQ(captured->instructions[1].assembly, "RET");
+}
+
+TEST(MasmMaterializationService, RejectsIncompleteSwitchBodyPrefixWithoutTerminalFlow) {
+    const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
+    core::contracts::ListingQueryRecord instruction;
+    instruction.instruction.key.address = first;
+    instruction.instruction.length = 1U;
+    instruction.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    instruction.instruction.mnemonic = "NOP";
+    instruction.instruction.assembly = "NOP";
+    const std::array prefix{instruction};
+
+    EXPECT_FALSE(masm::MaterializationService{}.capture_switch_table_case_body(
+        prefix, first, std::optional<core::Address>{{first.space, first.offset + 8U}},
+        "masm.switch_case.ram:140001000",
+        masm::local_function_link_name(first, "switch-case")));
 }
 
 TEST(MasmMaterializationService, CapturesAddressTakenBodiesWithinTheBoundedInstructionLimit) {
@@ -2552,6 +3048,134 @@ TEST(MasmCapturePolicy, CopiesOnlyTypedReadsFromInitializedReadOnlyData) {
 
     reference.operand_index = 2U;
     EXPECT_FALSE(masm::classify_read_only_memory_read(instruction, reference, region, 0x140000000U));
+}
+
+TEST(MasmCapturePolicy, CapturesGuardedByteLookupExtentFromExecutableRegion) {
+    const core::AddressSpaceId space{"ram"};
+    const core::Address table{space, 0x14006190CU};
+    const std::vector<masm::Instruction> instructions{
+        {{space, 0x140001000U}, {0x83U, 0xF8U, 0xF5U}, "CMP EAX, 0F5h", {}, {}},
+        {{space, 0x140001003U}, {0x77U, 0x1BU}, "JA 140001020h", core::Address{space, 0x140001020U}, {}},
+        {{space, 0x140001005U}, {0x48U, 0x98U}, "CDQE", {}, {}},
+        {{space, 0x140001007U}, {0x41U, 0x0FU, 0xB6U, 0x84U, 0U, 0U, 0U, 0U},
+         "MOVZX EAX, BYTE PTR [R8 + RAX*1h + 6190Ch]", {}, {}},
+    };
+    core::Reference reference;
+    reference.source = instructions.back().address;
+    reference.target = table;
+    reference.kind = core::ReferenceKind::read;
+    core::MemoryRegion executable;
+    executable.initialized = true;
+    executable.permissions.readable = true;
+    executable.permissions.executable = true;
+
+    const auto selected = masm::classify_read_only_memory_read(
+        instructions.back(), reference, executable, 0x140000000U, instructions, instructions.size() - 1U);
+    ASSERT_TRUE(selected);
+    EXPECT_EQ(selected->width, 1U);
+    EXPECT_TRUE(selected->indexed);
+    ASSERT_TRUE(selected->bounded_indexed_bytes);
+    EXPECT_EQ(*selected->bounded_indexed_bytes, 246U);
+
+    const auto unguarded = std::span<const masm::Instruction>{instructions}.last(1U);
+    EXPECT_FALSE(masm::classify_read_only_memory_read(
+        instructions.back(), reference, executable, 0x140000000U, unguarded, 0U));
+}
+
+TEST(MasmCapturePolicy, DerivesIndexedExtentFromElementStrideAndRejectsRawExecutableDwordTables) {
+    const core::AddressSpaceId space{"ram"};
+    const core::Address table{space, 0x140070F78U};
+    const std::vector<masm::Instruction> instructions{
+        {{space, 0x140001000U}, {0x83U, 0xF9U, 0x09U}, "CMP ECX, 9h", {}, {}},
+        {{space, 0x140001003U}, {0x77U, 0x2BU}, "JA 140001030h", core::Address{space, 0x140001030U}, {}},
+        {{space, 0x140001005U}, {0x48U, 0x63U, 0xC1U}, "MOVSXD RAX, ECX", {}, {}},
+        {{space, 0x140001008U}, {0x8BU, 0x84U, 0x86U, 0U, 0U, 0U, 0U},
+         "MOV EAX, DWORD PTR [RSI + RAX*4h + 70F78h]", {}, {}},
+    };
+    core::Reference reference;
+    reference.source = instructions.back().address;
+    reference.target = table;
+    reference.kind = core::ReferenceKind::read;
+    core::MemoryRegion read_only;
+    read_only.initialized = true;
+    read_only.permissions.readable = true;
+
+    const auto operand = masm::memory_operand(instructions.back().assembly, table.offset, 0x140000000U);
+    ASSERT_TRUE(operand);
+    EXPECT_EQ(operand->index_scale, 4U);
+    const auto selected = masm::classify_read_only_memory_read(
+        instructions.back(), reference, read_only, 0x140000000U, instructions, instructions.size() - 1U);
+    ASSERT_TRUE(selected);
+    ASSERT_TRUE(selected->bounded_indexed_bytes);
+    EXPECT_EQ(*selected->bounded_indexed_bytes, 40U);
+
+    auto larger_guard = instructions;
+    larger_guard.front().assembly = "CMP ECX, 1000h";
+    const auto larger = masm::classify_read_only_memory_read(
+        larger_guard.back(), reference, read_only, 0x140000000U, larger_guard, larger_guard.size() - 1U);
+    ASSERT_TRUE(larger);
+    ASSERT_TRUE(larger->bounded_indexed_bytes);
+    EXPECT_EQ(*larger->bounded_indexed_bytes, 16'388U);
+
+    read_only.permissions.executable = true;
+    EXPECT_FALSE(masm::classify_read_only_memory_read(
+        instructions.back(), reference, read_only, 0x140000000U, instructions, instructions.size() - 1U));
+}
+
+TEST(MasmCapturePolicy, RequiresAContiguousUnsignedGuardAndUnmodifiedIndexedValue) {
+    const core::AddressSpaceId space{"ram"};
+    const core::Address table{space, 0x14006190CU};
+    const auto make_instructions = [&](std::string guard_branch, std::string between,
+                                       std::string compare = "CMP EAX, 0F5h") {
+        std::vector<masm::Instruction> instructions{
+            {{space, 0x140001000U}, {0x83U, 0xF8U, 0xF5U}, std::move(compare), {}, {}},
+            {{space, 0x140001003U}, {0x77U, 0x1BU}, std::move(guard_branch),
+             core::Address{space, 0x140001020U}, {}},
+        };
+        if (!between.empty())
+            instructions.push_back({{space, 0x140001005U}, {0x48U, 0x98U}, std::move(between), {}, {}});
+        instructions.push_back({{space, 0x140001007U}, {0x41U, 0x0FU, 0xB6U, 0U, 0U, 0U, 0U},
+                                "MOVZX EAX, BYTE PTR [R8 + RAX*1h + 6190Ch]", {}, {}});
+        return instructions;
+    };
+    core::Reference reference;
+    reference.target = table;
+    reference.kind = core::ReferenceKind::read;
+    core::MemoryRegion executable;
+    executable.initialized = true;
+    executable.permissions.readable = true;
+    executable.permissions.executable = true;
+
+    for (auto instructions : {
+             make_instructions("JA 140001020h", "CDQE"),
+             make_instructions("JAE 140001020h", "CDQE", "CMP EAX, 0F6h"),
+         }) {
+        reference.source = instructions.back().address;
+        const auto selected = masm::classify_read_only_memory_read(
+            instructions.back(), reference, executable, 0x140000000U, instructions, instructions.size() - 1U);
+        ASSERT_TRUE(selected);
+        ASSERT_TRUE(selected->bounded_indexed_bytes);
+        EXPECT_EQ(*selected->bounded_indexed_bytes, 246U);
+    }
+
+    auto clobbered_flags = make_instructions("JA 140001020h", "CDQE");
+    clobbered_flags.insert(clobbered_flags.begin() + 1U,
+        {{space, 0x140001002U}, {0x85U, 0xC0U}, "TEST EAX, EAX", {}, {}});
+    reference.source = clobbered_flags.back().address;
+    EXPECT_FALSE(masm::classify_read_only_memory_read(
+        clobbered_flags.back(), reference, executable, 0x140000000U, clobbered_flags,
+        clobbered_flags.size() - 1U));
+
+    auto clobbered_index = make_instructions("JA 140001020h", "INC RAX");
+    reference.source = clobbered_index.back().address;
+    EXPECT_FALSE(masm::classify_read_only_memory_read(
+        clobbered_index.back(), reference, executable, 0x140000000U, clobbered_index,
+        clobbered_index.size() - 1U));
+
+    auto wrong_source = make_instructions("JA 140001020h", "MOVSXD RAX, ECX", "CMP EDX, 0F5h");
+    reference.source = wrong_source.back().address;
+    EXPECT_FALSE(masm::classify_read_only_memory_read(
+        wrong_source.back(), reference, executable, 0x140000000U, wrong_source, wrong_source.size() - 1U));
 }
 
 TEST(MasmCapturePolicy, ResolvesExactAndInteriorGeneratedGlobalOwnersWithinStorage) {
@@ -2755,7 +3379,7 @@ TEST(MasmCapturePolicy, ResolvesFunctionGlobalOwnersAcrossAdjacentSectionRegions
     const auto second = make_region("region.second", ".rdata", 0x140001008U, 0x14000103FU);
     std::map<core::Address, core::MemoryRegion> address_regions{{owner, first}, {target, second}};
     const std::array regions{first, second};
-    const masm::GlobalOwnerResolver resolver{{{"global.rdata", owner}}};
+    const masm::GlobalOwnerResolver resolver{{{"global.rdata", owner, 0x40U}}};
 
     const auto match = resolver.resolve(target, address_regions, regions);
     ASSERT_TRUE(match.owner);
@@ -2786,6 +3410,34 @@ TEST(MasmCapturePolicy, RejectsFunctionGlobalOwnerAcrossDifferentPeSections) {
     const auto match = resolver.resolve(target, address_regions, regions);
     EXPECT_FALSE(match.owner);
     EXPECT_EQ(match.kind, masm::GlobalOwnerMatchKind::cross_section);
+}
+
+TEST(MasmCapturePolicy, RejectsUnrelatedNearestGlobalAndPrefersAContainingCallbackTableGlobal) {
+    const core::Address rtti{core::AddressSpaceId{"ram"}, 0x140287098U};
+    const core::Address callback_table{rtti.space, 0x14028F948U};
+    const core::Address callback_slot{rtti.space, 0x14028F950U};
+    core::MemoryRegion data_region;
+    data_region.id = core::EntityId{"region.data"};
+    data_region.range = {{rtti.space, 0x140280000U}, {rtti.space, 0x140290000U}};
+    data_region.name = ".data";
+    data_region.initialized = true;
+    data_region.permissions.readable = true;
+    const std::map<core::Address, core::MemoryRegion> address_regions{
+        {rtti, data_region}, {callback_table, data_region}, {callback_slot, data_region}};
+    const std::array sections{data_region};
+
+    const masm::GlobalOwnerResolver unrelated{{{"global.rtti_descriptor", rtti, 0x100U}}};
+    const auto rejected = unrelated.resolve(callback_slot, address_regions, sections);
+    EXPECT_FALSE(rejected.owner);
+    EXPECT_EQ(rejected.kind, masm::GlobalOwnerMatchKind::outside_storage);
+
+    const masm::GlobalOwnerResolver with_callback_owner{
+        {{"global.rtti_descriptor", rtti, 0x100U}, {"global.engine_callbacks", callback_table, 0x28U}}};
+    const auto resolved = with_callback_owner.resolve(callback_slot, address_regions, sections);
+    ASSERT_TRUE(resolved.owner);
+    EXPECT_EQ(resolved.owner->first, "global.engine_callbacks");
+    EXPECT_EQ(resolved.owner->second, 8U);
+    EXPECT_EQ(resolved.kind, masm::GlobalOwnerMatchKind::interior);
 }
 
 } // namespace

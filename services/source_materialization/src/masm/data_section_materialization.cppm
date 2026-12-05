@@ -192,7 +192,7 @@ plan_section_chunks(std::uint64_t section_size, std::span<const SectionChunkBoun
 }
 
 enum class SectionKind : std::uint8_t { writable, read_only };
-enum class SymbolKind : std::uint8_t { global, function };
+enum class SymbolKind : std::uint8_t { global, function, linker };
 enum class RelocationEncoding : std::uint8_t { pointer, image_relative };
 
 /// Storage format proven by comparing a reference target with its original encoded bytes.
@@ -480,7 +480,7 @@ plan_input_chunks(const Input& input, std::span<const SectionChunkBoundary> addi
         boundaries.push_back({offset, offset + bounded});
     };
     for (const auto& symbol : input.symbols) {
-        if (symbol.kind != SymbolKind::global || symbol.offset >= extent)
+        if ((symbol.kind != SymbolKind::global && symbol.kind != SymbolKind::linker) || symbol.offset >= extent)
             continue;
         auto size = type_size(symbol.data_type_id);
         if (size == 0U)
@@ -790,12 +790,20 @@ public:
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::invalid_argument,
                     "MASM supporting code has an invalid external declaration"));
-        if (input.supporting_code_definitions.size() > input.maximum_output_bytes ||
-            input.supporting_code_definitions.find("\nEND\n") != std::string::npos ||
-            input.supporting_code_definitions.find(".ERR <") != std::string::npos)
+        // Supporting procedures share the section module, so only live directives alter its assembly structure;
+        // comment-only diagnostics from non-strict rendering are safe to retain verbatim.
+        if (input.supporting_code_definitions.size() > input.maximum_output_bytes)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument,
-                "MASM supporting code definitions contain an invalid terminator or unresolved-reference error"));
+                "MASM supporting code definitions exceed the output limit"));
+        if (contains_masm_directive(input.supporting_code_definitions, "END"))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "MASM supporting code definitions must not contain an END directive"));
+        if (contains_active_masm_error_directive(input.supporting_code_definitions))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "MASM supporting code definitions contain an active assembler error directive"));
         for (auto& [offset, labels] : symbols_at) {
             static_cast<void>(offset);
             std::ranges::sort(labels, {},
@@ -1083,9 +1091,11 @@ public:
         std::set<std::uint64_t> typed_root_ends;
         for (const auto& [offset, labels] : symbols_at) {
             for (const auto* symbol : labels) {
-                if (symbol->kind != SymbolKind::global || offset >= extent)
+                if ((symbol->kind != SymbolKind::global && symbol->kind != SymbolKind::linker) || offset >= extent)
                     continue;
-                const auto declared_size = global_declared_size(*symbol);
+                const auto declared_size = symbol->kind == SymbolKind::linker
+                                               ? static_cast<std::uint64_t>(symbol->data_size)
+                                               : global_declared_size(*symbol);
                 const auto effective_size = declared_size != 0U ? declared_size : inferred_global_span(offset);
                 const auto bounded_size = std::min<std::uint64_t>(effective_size, extent - offset);
                 if (part && bounded_size != 0U && offset + bounded_size > render_end)
@@ -1773,6 +1783,54 @@ public:
     }
 
 private:
+    /// Scans directive tokens rather than raw text so comments cannot be mistaken for active MASM directives.
+    [[nodiscard]] static bool contains_masm_directive(std::string_view text, std::string_view expected) noexcept {
+        const auto equal_ascii_case_insensitive = [](std::string_view left, std::string_view right) noexcept {
+            if (left.size() != right.size())
+                return false;
+            for (std::size_t index{}; index < left.size(); ++index) {
+                auto left_character = left[index];
+                auto right_character = right[index];
+                if (left_character >= 'a' && left_character <= 'z')
+                    left_character = static_cast<char>(left_character - ('a' - 'A'));
+                if (right_character >= 'a' && right_character <= 'z')
+                    right_character = static_cast<char>(right_character - ('a' - 'A'));
+                if (left_character != right_character)
+                    return false;
+            }
+            return true;
+        };
+
+        for (std::size_t line_begin{}; line_begin < text.size();) {
+            const auto line_end = text.find('\n', line_begin);
+            auto line = text.substr(line_begin,
+                                    (line_end == std::string_view::npos ? text.size() : line_end) - line_begin);
+            while (!line.empty() && (line.front() == ' ' || line.front() == '\t' || line.front() == '\r'))
+                line.remove_prefix(1U);
+            if (!line.empty() && line.front() != ';') {
+                const auto token_end = line.find_first_of(" \t\r;<>\n");
+                const auto token = line.substr(0U, token_end);
+                if (equal_ascii_case_insensitive(token, expected))
+                    return true;
+            }
+            if (line_end == std::string_view::npos)
+                break;
+            line_begin = line_end + 1U;
+        }
+        return false;
+    }
+
+    /// Recognizes MASM's active compile-time error directives while ignoring comment-only markers.
+    [[nodiscard]] static bool contains_active_masm_error_directive(std::string_view text) noexcept {
+        constexpr std::array<std::string_view, 11U> directives{
+            ".ERR",   ".ERRB",   ".ERRDEF", ".ERRDIF", ".ERRDIFI", ".ERRE",
+            ".ERRIDN", ".ERRIDNI", ".ERRNB",  ".ERRNDEF", ".ERRNZ"};
+        for (const auto directive : directives)
+            if (contains_masm_directive(text, directive))
+                return true;
+        return false;
+    }
+
     /// Appends directly into the final output while enforcing its budget before every write.
     /// This avoids iostream formatting allocations for each byte and prevents oversized temporary output.
     class TextBuilder final {

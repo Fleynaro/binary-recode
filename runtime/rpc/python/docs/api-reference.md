@@ -1148,9 +1148,9 @@ See [`API.md` method details](../../API.md) for the authoritative runtime contra
 
 Python call: `client.rpc.task_queue.regenerate_all_sources(...)`.
 
-**Parameters.** `{}`
+**Parameters.** `{ masmOnly?: boolean, sourcePaths?: string[] }`; `masmOnly` defaults to `false`; `sourcePaths` requires `masmOnly: true`.
 
-**Result and behavior.** Starts or reuses a durable source-only regeneration coordinator and returns `{ queue, taskId, coalesced, newRun }`. It consumes persisted native function results without scheduling `decompile_function` work, regenerates shared `types/` and `globals/` headers, all function-owned `.h`/`.cpp` files and MASM companions, and all eligible PE-section `.asm`/`.inc` parts. Bounded pages keep project-sized file/function catalogs out of the RPC path and RAM. The task waits for all child publishers before completion and supports `taskQueue/control`. Cost is proportional to the generated artifacts and indexed function/source pages in this explicit background operation.
+**Result and behavior.** Starts or reuses a durable source-only regeneration coordinator and returns `{ queue, taskId, coalesced, newRun }`. It consumes persisted native function results without scheduling `decompile_function` work. By default it regenerates shared `types/` and `globals/` headers, all function-owned `.h`/`.cpp` files and MASM companions, and all eligible PE-section `.asm`/`.inc` parts. With `masmOnly: true`, it skips `.h`/`.cpp` publication and regenerates only function MASM companions and PE-section MASM parts. `sourcePaths` optionally selects at most 128 exact paths under `recode/functions/` (`.asm`) or `recode/asm/` (`.asm`/`.inc`) and requires `masmOnly: true`; selected paths are resolved through one bounded SQLite path-index query and queued through the durable coordinator. Both modes use bounded indexed pages and wait for child publishers before completion; control the background operation with `taskQueue/control`.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 

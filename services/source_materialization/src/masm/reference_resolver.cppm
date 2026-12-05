@@ -206,14 +206,20 @@ public:
         const bool split_regions = target_region->second.id != owner_region->second.id;
         if (nearest_match->addend == 0U)
             return {{std::pair{nearest->entity_id, std::uint64_t{0U}}}, GlobalOwnerMatchKind::exact, split_regions};
-        if (nearest != candidates_.begin()) {
-            const auto previous = std::prev(nearest);
-            if (previous->address.space == nearest->address.space &&
-                previous->address.offset == nearest->address.offset)
-                return {{}, GlobalOwnerMatchKind::ambiguous_alias, split_regions};
+        const auto candidate_start = nearest->address;
+        auto candidate = nearest;
+        for (;;) {
+            if (candidate->storage_size != 0U && nearest_match->addend < candidate->storage_size)
+                return {{std::pair{candidate->entity_id, nearest_match->addend}},
+                        GlobalOwnerMatchKind::interior, split_regions};
+            if (candidate == candidates_.begin())
+                break;
+            const auto previous = std::prev(candidate);
+            if (previous->address.space != candidate_start.space || previous->address.offset != candidate_start.offset)
+                break;
+            candidate = previous;
         }
-        return {{std::pair{nearest->entity_id, nearest_match->addend}},
-                GlobalOwnerMatchKind::interior, split_regions};
+        return {{}, GlobalOwnerMatchKind::outside_storage, split_regions};
     }
 
     /// Resolves an exact or interior global target using the same address ordering as function memory ownership.

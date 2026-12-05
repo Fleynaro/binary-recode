@@ -179,3 +179,50 @@ During this interval, one direct MASM assembly ran (0.3 seconds, passed), one fu
 ### Current Final Outcome
 
 The requested analyzer result remains verified at exactly 288 functions, and the existing single project folder remains in use. All 6,310 manifest-selected MASM artifacts have a successful full-target compile/link baseline, the latest changed companion assembled and linked, and no active `.ERR` directives remain. The compile/link checkpoint is ready for its task-scoped commit. The executable has not yet been rerun after the `FUN_1401EEB50` fallback, so successful game startup/runtime remains unverified and the task is still in progress.
+
+### Runtime Follow-up - 2026-12-05
+
+The runtime phase continued after the previous checkpoint. Direct artifact repairs were made to `FUN_140058AC0.asm` and `FUN_14008FB30.asm` to restore their unresolved switch tables from the original PE. The full MASM-only target still compiles and links successfully after those edits (6,310 selected artifacts).
+
+The latest CDB run still faults at an attempted execution of `0x7FF805DA0000`, which is outside the executable and equals the runtime image base plus `0x1FFC0000`. The fault snapshot has `RAX=2`, `RDX=7`, and `R9` equal to the image base, which suggests another relative dispatch/table problem but does not yet identify a specific source instruction. The stack addresses map to `FUN_140023980` and `FUN_1400289D0`; a targeted CDB trace verified that the observed direct memmove call in `FUN_140023980` returns normally, so it is not established as the cause. See `build/courier_shift_fixes/CourierShift_Runtime_Fixes.md` for the detailed current evidence and trace files.
+
+The prior conclusion that the next crash was simply another switch failure was premature. Current status: two switch-table failures are confirmed and fixed; the newest invalid-target failure is likely related to relative dispatch, but remains unproven and unfixed. Continue CDB/Ghidra correlation before editing more artifacts. No task completion claim or runtime-success claim is made.
+
+### Runtime Status Update - 2026-12-04 23:02 UTC
+
+The full MASM-only executable build remains successful for 6,310 unique `.asm` artifacts. After correcting `FUN_14015D8C0` so its 32 guard-table fallback writes use the relocated output `.data` address, CDB confirmed the writes land in the right table and the game passed the former parser failure, reaching world streaming, pedestrian, traffic, and physics initialization. There is still no validated working game executable: the current run raises an execute access violation at `0x7FF6B4850000`.
+
+The earlier hypothesis that `HeapFree` itself was broken is withdrawn. Its IAT resolves to `KERNEL32!HeapFreeStub`, its observed calls return `EAX=1`, and 21,919 traced calls on the faulting thread returned before the exception. A separate probe recorded 1,743 matching stack-cookie checks and did not hit the security-cookie failure handler. The crash register state has `RCX=RIP=0x7FF6B4850000`; this is consistent with an indirect transfer through `RCX`, but the producing instruction is not yet identified. The stack probe did not show a simple RET to that bad address. Ghidra suggests nearby stack-scan values belong to a string/vector growth path, but unwind data is insufficient to claim this as root cause. No new artifact change was made during this diagnostic interval.
+
+Validation details and the `FUN_14015D8C0` correction are in `build/courier_shift_fixes/CourierShift_Runtime_Fixes.md`. CDB probes took about 2.8–27.9 seconds each; the per-call HeapFree trace generated about 44,000 lines and excessive console output, so later probes redirected output and collected only targeted evidence. The 621-test source-materialization suite was not rerun because this interval changed only generated game artifacts. Disk space remained available (22.65 GB free on C: at the check).
+
+Elapsed wall time from this report's 2026-12-04 02:09:35 UTC start is approximately 20h53m. Progress is measurable at the build and startup stages, but runtime diagnosis has been too slow and a reliable completion date cannot yet be estimated. Continue by catching the exact indirect transfer and mapping it to its original `.asm` artifact; do not make a speculative fix or claim the `.exe` works until a fresh run passes.
+
+### Final Direct-Launch Verification — 2026-12-05 00:55 UTC
+
+#### User request addressed
+
+This continuation addresses the user's request to be able to launch the materialized game executable normally, without a debugger, and have it start successfully. The earlier debugger-started run is not used as acceptance evidence.
+
+#### Root cause and artifact changes
+
+- The rebuilt image had no PE TLS data-directory entry even though recovered code accesses the TLS index and thread-local storage. The existing 40-byte TLS directory and template were already present in `rdata_part_18.inc`, but they were not exposed under the linker-recognized `_tls_used` symbol. The direct launches before this correction crashed during startup while accessing TLS state.
+- Added `PUBLIC _tls_used` and `_tls_used LABEL BYTE` immediately before the existing TLS-directory bytes in [`rdata_part_18.inc`](../../projects/courier-shift/recode/asm/rdata_part_18.inc). This exposes the existing structure to `link.exe`; it does not fabricate a new TLS structure or change its bytes. The mirror is [`rdata_part_18.inc`](../build/courier_shift_fixes/rdata_part_18.inc).
+- Changed only the equal-length UTF-16 title suffix in [`rdata_part_2.inc`](../../projects/courier-shift/recode/asm/rdata_part_2.inc) from ` Westbridge` to ` ReCodeTest`, to distinguish our executable from the original game. Its mirror is [`rdata_part_2.inc`](../build/courier_shift_fixes/rdata_part_2.inc).
+- Both edits carry inline `COURIERSHIFT_FIX` comments. Source and mirror hashes matched when checked.
+
+#### Validation
+
+- Build command: `cmake --build C:\RE\projects\courier-shift\recode\build\.cmake-readonly-sources --config Release --target ReCodeMaterializedSources --parallel 4 -- /verbosity:quiet` — exit code 0 after the TLS-symbol change (approximately 60 seconds). The manifest selected 6,310 unique MASM artifacts; `.h` and `.cpp` were not compiled.
+- Launched `C:\RE\projects\courier-shift\recode\build\bin\ReCodeMaterializedSources.exe` directly with PowerShell `Start-Process`, with working directory `C:\RE\mini-gta\dist\CourierShift` for the game's assets. No debugger or AppVerifier was used for this launch.
+- At 2026-12-05 00:55 UTC, process 10388 had been running for 4 minutes 28 seconds. Its executable path is the materialized build above; its title is `Courier Shift — ReCodeTest`; `Responding=True`. A query for related Windows Application Error events since process start returned zero.
+- `llvm-readobj --coff-tls-directory` confirmed the linked EXE contains a TLS directory: raw data `0x1402575C0–0x1402575D4`, index `0x1402C4070`, callback array `0x140222EC8` (the callback slot is null in the existing structure), and zero-fill size 0.
+- Before exposing `_tls_used`, two direct no-debugger starts failed (one with `0xC0000005`, one with `0xC0000374`); an AppVerifier diagnostic run also failed. Those failures motivated the TLS investigation. The successful direct launch above is the first post-fix no-debugger run; it is separate from all earlier CDB runs.
+
+#### Performance and process reflection
+
+Total elapsed time from the original execution-report start (`2026-12-04 02:09:35 UTC`) to this update (`2026-12-05 00:55:52 UTC`) is about 22 hours 46 minutes. The final incremental build took about 60 seconds. The post-fix direct launch was observed alive and responsive for at least 4 minutes 28 seconds. One PE-header inspection completed immediately. The latest interval after the prior runtime note was about 3 minutes; it covered the direct-process check, event-log query, report update, and final verification. Earlier runtime retries and debugger diagnosis are recorded above and in the linked runtime-fixes report.
+
+#### Final outcome and limits
+
+The materialized EXE now starts directly without a debugger and remains responsive beyond four minutes, with no related Application Error event during that interval. The window is intentionally left open. This confirms normal startup and short-term survival, but it is not an exhaustive playthrough or a claim that every gameplay path is validated. The earlier debugger-only run is not presented as proof of this result.

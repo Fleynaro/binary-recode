@@ -1301,6 +1301,8 @@ struct SourceRefreshImpactTask final {
     bool restart_existing_tasks{};
     /// When false, publish current C++ link identities without scheduling dependent MASM companions again.
     bool regenerate_masm_companions{true};
+    /// Skips source-file publication and sends only the selected C++ owners/section parts to MASM publishers.
+    bool masm_only{};
     /// Defers companion scheduling until every selected source file has published its C++ linkage metadata.
     /// This mode is used when a MASM task first discovers missing referenced-function identities.
     bool parallel_masm_companions{true};
@@ -1460,6 +1462,8 @@ struct DecompileAllFunctionsTask final {
     bool page_enqueued{};
     bool force_all{};
     bool source_only{};
+    /// Full-regeneration mode that republishes only MASM companions and PE-section artifacts.
+    bool masm_only{};
     bool function_scan_complete{};
     /// Cursor for the bounded pass that prepares files for already-current artifacts too.
     std::string source_layout_cursor;
@@ -1749,8 +1753,8 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
 }
 
 /// Identifies a full source and MASM regeneration that consumes existing native function artifacts.
-[[nodiscard]] std::string serialize_full_source_regeneration_parameters() {
-    return R"({"scope":"all_source_artifacts"})";
+[[nodiscard]] std::string serialize_full_source_regeneration_parameters(bool masm_only = false) {
+    return masm_only ? R"({"scope":"all_masm_artifacts"})" : R"({"scope":"all_source_artifacts"})";
 }
 
 /// Gives each distinct impact generation its own stable task identity while coalescing exact duplicate admissions.
@@ -1788,6 +1792,7 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
                           {"pageEnqueued", task.page_enqueued},
                           {"forceAll", task.force_all},
                           {"sourceOnly", task.source_only},
+                          {"masmOnly", task.masm_only},
                           {"functionScanComplete", task.function_scan_complete},
                           {"sourceLayoutCursor", task.source_layout_cursor},
                           {"sourceLayoutScanComplete", task.source_layout_scan_complete},
@@ -1851,6 +1856,11 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
     task.page_enqueued = json["pageEnqueued"].get<bool>();
     task.force_all = json["forceAll"].get<bool>();
     task.source_only = json["sourceOnly"].get<bool>();
+    if (json.contains("masmOnly")) {
+        if (!json["masmOnly"].is_boolean())
+            return std::nullopt;
+        task.masm_only = json["masmOnly"].get<bool>();
+    }
     task.function_scan_complete = json["functionScanComplete"].get<bool>();
     task.source_layout_cursor = json["sourceLayoutCursor"].get<std::string>();
     task.source_layout_scan_complete = json["sourceLayoutScanComplete"].get<bool>();
@@ -1939,7 +1949,7 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
             result.push_back(identity.id);
         return result;
     };
-    const auto state = nlohmann::json{{"schemaVersion", 6},
+    const auto state = nlohmann::json{{"schemaVersion", 7},
                                       {"keys", std::move(keys)},
                                       {"directFunctions", std::move(functions)},
                                       {"includeFiles", serialize_files(task.include_file_seeds)},
@@ -1950,6 +1960,7 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
                                       {"priority", task.priority},
                                       {"restartExistingTasks", task.restart_existing_tasks},
                                       {"regenerateMasmCompanions", task.regenerate_masm_companions},
+                                      {"masmOnly", task.masm_only},
                                       {"parallelMasmCompanions", task.parallel_masm_companions},
                                       {"projectRevision", task.project_revision},
                                       {"worklistRunId", task.worklist_run_id},
@@ -1982,7 +1993,7 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
                                       {"completedSourceFiles", task.completed_source_files},
                                       {"sourceFileErrorCount", task.source_file_error_count},
                                       {"sourceFileCoverageIncomplete", task.source_file_coverage_incomplete}};
-    return "source-refresh-impact-v6;" + state.dump();
+    return "source-refresh-impact-v7;" + state.dump();
 }
 
 /// Parses a bounded impact-scope coordinator state without accepting unbounded persisted pages or seed lists.
@@ -1990,6 +2001,7 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
     constexpr std::string_view version_four_prefix{"source-refresh-impact-v4;"};
     constexpr std::string_view version_five_prefix{"source-refresh-impact-v5;"};
     constexpr std::string_view version_six_prefix{"source-refresh-impact-v6;"};
+    constexpr std::string_view version_seven_prefix{"source-refresh-impact-v7;"};
     constexpr std::size_t maximum_seeds{500U};
     constexpr std::size_t maximum_page_size{500U};
     constexpr std::size_t maximum_source_file_page_size{maximum_decompile_all_source_file_page_size};
@@ -1997,13 +2009,15 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
     const bool version_four = payload.starts_with(version_four_prefix);
     const bool version_five = payload.starts_with(version_five_prefix);
     const bool version_six = payload.starts_with(version_six_prefix);
-    if (!version_four && !version_five && !version_six)
+    const bool version_seven = payload.starts_with(version_seven_prefix);
+    if (!version_four && !version_five && !version_six && !version_seven)
         return std::nullopt;
-    const auto prefix = version_four ? version_four_prefix : version_five ? version_five_prefix : version_six_prefix;
+    const auto prefix = version_four ? version_four_prefix : version_five ? version_five_prefix :
+                        version_six ? version_six_prefix : version_seven_prefix;
     const auto json = nlohmann::json::parse(payload.substr(prefix.size()), nullptr, false);
     if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
         !json["schemaVersion"].is_number_integer() ||
-        json["schemaVersion"].get<int>() != (version_four ? 4 : version_five ? 5 : 6))
+        json["schemaVersion"].get<int>() != (version_four ? 4 : version_five ? 5 : version_six ? 6 : 7))
         return std::nullopt;
     const auto is_u64 = [&json](std::string_view name) {
         return json.contains(name) && json[std::string{name}].is_number_unsigned();
@@ -2028,7 +2042,7 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
         json["priority"].get<std::int64_t>() < std::numeric_limits<std::int32_t>::min() ||
         json["priority"].get<std::int64_t>() > std::numeric_limits<std::int32_t>::max() ||
         !is_bool("restartExistingTasks") || !is_bool("regenerateMasmCompanions") ||
-        (version_five && !is_bool("parallelMasmCompanions")) ||
+        ((version_five || version_six || version_seven) && !is_bool("parallelMasmCompanions")) ||
         (json.contains("parallelMasmCompanions") && !is_bool("parallelMasmCompanions")) || !is_u64("projectRevision") ||
         !is_u64("worklistRunId") || !is_cursor("functionDiscoveryCursor") || !is_cursor("functionWorkCursor") ||
         !is_bool("functionSeedsStaged") || !is_bool("functionDiscoveryComplete") || !is_bool("functionsComplete") ||
@@ -2041,7 +2055,7 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
         !is_u64("discoveredSourceFiles") || !is_u64("completedSourceFiles") || !is_u64("sourceFileErrorCount") ||
         !is_bool("sourceFileCoverageIncomplete"))
         return std::nullopt;
-    if (version_six && (!json.contains("pageMasmSectionResourceKeys") ||
+    if ((version_six || version_seven) && (!json.contains("pageMasmSectionResourceKeys") ||
                         !json["pageMasmSectionResourceKeys"].is_array() ||
                         json["pageMasmSectionResourceKeys"].size() > maximum_source_file_page_size))
         return std::nullopt;
@@ -2052,7 +2066,14 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
     task.priority = json["priority"].get<std::int32_t>();
     task.restart_existing_tasks = json["restartExistingTasks"].get<bool>();
     task.regenerate_masm_companions = json["regenerateMasmCompanions"].get<bool>();
-    task.parallel_masm_companions = version_five ? json["parallelMasmCompanions"].get<bool>() : true;
+    if (version_seven) {
+        if (!is_bool("masmOnly"))
+            return std::nullopt;
+        task.masm_only = json["masmOnly"].get<bool>();
+    }
+    task.parallel_masm_companions = version_five || version_six || version_seven
+                                        ? json["parallelMasmCompanions"].get<bool>()
+                                        : true;
     task.project_revision = json["projectRevision"].get<std::uint64_t>();
     task.worklist_run_id = json["worklistRunId"].get<std::uint64_t>();
     task.function_discovery_cursor = json["functionDiscoveryCursor"].get<std::string>();
@@ -2079,7 +2100,7 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
     task.completed_source_files = json["completedSourceFiles"].get<std::uint64_t>();
     task.source_file_error_count = json["sourceFileErrorCount"].get<std::uint64_t>();
     task.source_file_coverage_incomplete = json["sourceFileCoverageIncomplete"].get<bool>();
-    if (version_six)
+    if (version_six || version_seven)
         for (const auto& resource_key : json["pageMasmSectionResourceKeys"]) {
             if (!resource_key.is_string() || resource_key.get_ref<const std::string&>().empty() ||
                 resource_key.get_ref<const std::string&>().size() > maximum_identity_bytes)
@@ -2198,7 +2219,7 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
                      "sourceFileErrorCount",
                      "sourceFileCoverageIncomplete"})
         json.erase(key);
-    return recode::core::sha256_digest_hex("source-refresh-impact-generation-v4;" + json.dump());
+    return recode::core::sha256_digest_hex("source-refresh-impact-generation-v5;" + json.dump());
 }
 
 /// Builds a compact stable key for one physical file in all durable source-task lookups.
@@ -2576,9 +2597,6 @@ make_regenerate_masm_data_section_task_request(const RegenerateMasmDataSectionTa
                                                std::optional<std::int64_t> parent_task_id = std::nullopt) {
     const auto serialized = serialize_regenerate_masm_data_section_task(task);
     const auto section_resource = "masm-data-section-" + recode::core::sha256_digest_hex(task.region.id.value());
-    std::string impact_identity;
-    for (const auto part_index : task.requested_part_indices)
-        impact_identity += std::to_string(part_index) + ";";
     std::string resource;
     if (task.part_index != 0U)
         resource = section_resource + "-plan-" + task.plan_id + "-part-" + std::format("{:05}", task.part_index);
@@ -2588,8 +2606,9 @@ make_regenerate_masm_data_section_task_request(const RegenerateMasmDataSectionTa
         resource = section_resource;
     // Completed outputs from the former ownership/cursor rules must not coalesce with a requested regeneration.
     const auto fingerprint = recode::core::sha256_digest_hex(
-        // Bump this input generation when section rendering or artifact-chain naming changes. Completed queue rows
-        // with an unchanged fingerprint are satisfied outputs and intentionally are not rerendered by inventory refresh.
+        // Bump this input generation when section rendering or artifact-chain naming changes. Requested-part and
+        // regeneration-generation values are execution policy; completed current outputs must coalesce with a later
+        // narrower refresh instead of rerunning because the request selected a different subset.
         "masm-data-section-input-v16;" + resource + ";" + std::to_string(project_revision) + ";" +
         std::to_string(task.source_overlay_revision) + ";" +
         task.region.content_object_id + ";" + task.artifact_name + ";" +
@@ -2598,10 +2617,7 @@ make_regenerate_masm_data_section_task_request(const RegenerateMasmDataSectionTa
         std::to_string(task.planned_revision) + ";" + task.plan_id + ";" +
         (task.part_range ? std::to_string(task.part_range->first) + "-" +
                                std::to_string(task.part_range->second)
-                         : std::string{}) +
-        (task.regeneration_generation == 0U ? std::string{} : ";full-regeneration=" +
-                                                                std::to_string(task.regeneration_generation)) +
-        (impact_identity.empty() ? std::string{} : ";impact=" + recode::core::sha256_digest_hex(impact_identity)));
+                         : std::string{}));
     const auto section_file_path = masm_data_section_part_relative_path(
         task.artifact_name, task.part_index == 0U ? 1U : task.part_index);
     return {.queue_name = "masm_generation",
@@ -2617,7 +2633,7 @@ make_regenerate_masm_data_section_task_request(const RegenerateMasmDataSectionTa
             .parent_task_id = parent_task_id,
             .persistent = task.part_index == 0U,
             .restart_if_terminal = true,
-            .retry_failed_terminal_only = true,
+            .retry_failed_terminal_only = task.regeneration_generation == 0U,
             .restart_payload_json = serialized,
             .task_name = task.part_index == 0U
                              ? task.requested_part_indices.empty()
@@ -2694,12 +2710,11 @@ make_refresh_masm_data_section_inventory_task_request(std::uint64_t project_revi
                          nlohmann::json{{"schemaVersion", 2},
                                         {"sourceOverlayRevision", source_overlay_revision},
                                         {"regenerationGeneration", regeneration_generation}}.dump();
-    // Bump this input generation when section selection or rendering inputs change so source refresh re-runs the
-    // inventory coordinator and can enqueue data-section tasks with their own current rendering fingerprints.
+    // Keep regenerationGeneration as an execution-only force token. The task queue's retry policy restarts a
+    // completed inventory for explicit full regeneration without turning the token into a new rendering input.
     const auto fingerprint = recode::core::sha256_digest_hex(
         "masm-data-section-inventory-input-v7;" + std::string{identity} + ";" +
-        std::to_string(project_revision) + ";" + std::to_string(source_overlay_revision) + ";" +
-        std::to_string(regeneration_generation));
+        std::to_string(project_revision) + ";" + std::to_string(source_overlay_revision));
     return {.queue_name = "masm_generation",
             .task_kind = "refresh_masm_data_section_inventory",
             .deduplication_key = std::string{identity},
@@ -2711,7 +2726,7 @@ make_refresh_masm_data_section_inventory_task_request(std::uint64_t project_revi
             .parameters_json = std::string{identity},
             .parent_task_id = parent_task_id,
             .restart_if_terminal = true,
-            .retry_failed_terminal_only = true,
+            .retry_failed_terminal_only = regeneration_generation == 0U,
             .restart_payload_json = payload,
             .task_name = "Refresh MASM data-section inventory"};
 }
@@ -4305,6 +4320,15 @@ public:
         return dependency_index_->source_file_identities_by_path(relative_path);
     }
 
+    /// Reads source-file records for a bounded set of exact output paths using one SQLite path-index query.
+    [[nodiscard]] core::Result<std::vector<decompilation_index::SourceFileIndexRecord>>
+    source_file_records_by_paths(std::span<const std::string> relative_paths) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->source_file_records_by_paths(relative_paths);
+    }
+
     /// Resolves source-file display paths for one bounded reverse-index result page with a single set query.
     [[nodiscard]] core::Result<std::vector<decompilation_index::SourceFileIndexRecord>>
     source_file_records(std::span<const core::SourceFileIdentity> identities) const {
@@ -4569,15 +4593,16 @@ public:
     }
 
     /// Regenerates every physical source/MASM artifact from persisted native results without queuing decompilation.
-    [[nodiscard]] core::Result<task_queue::EnqueueResult> start_full_source_regeneration() {
+    [[nodiscard]] core::Result<task_queue::EnqueueResult> start_full_source_regeneration(bool masm_only = false) {
         if (!task_queue_ || !dependency_index_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Project task queue or decompilation index is unavailable"));
-        if (!source_regeneration_enabled() || !masm_companion_regeneration_enabled() ||
+        if ((!masm_only && !source_regeneration_enabled()) || !masm_companion_regeneration_enabled() ||
             !masm_data_section_regeneration_enabled())
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable,
-                "Full source regeneration requires C++, MASM companion and PE section publishers"));
+                masm_only ? "MASM-only regeneration requires MASM companion and PE section publishers"
+                          : "Full source regeneration requires C++, MASM companion and PE section publishers"));
         const auto backfill = dependency_index_->backfill_progress();
         if (!backfill)
             return std::unexpected(backfill.error());
@@ -4597,21 +4622,153 @@ public:
         initial.total_functions = summary->eligible_functions;
         initial.function_scan_complete = true;
         initial.source_only = true;
+        initial.masm_only = masm_only;
+        initial.source_files_complete = masm_only;
         const auto initial_payload = project_session_detail::serialize_decompile_all_task(initial);
         const auto revision = query->current_revision().value;
         const task_queue::TaskRequest request{
             .queue_name = "decompilation",
             .task_kind = "source_refresh",
-            .deduplication_key = "all_source_artifacts",
+            .deduplication_key = masm_only ? "all_masm_artifacts" : "all_source_artifacts",
             .payload_json = initial_payload,
-            .input_fingerprint = std::to_string(revision) + ";source-only-full-regeneration",
+            .input_fingerprint = std::to_string(revision) +
+                                 (masm_only ? ";masm-only-full-regeneration" : ";source-only-full-regeneration"),
             .requested_revision = revision,
             .priority = project_session_detail::project_decompile_all_priority,
-            .parameters_json = project_session_detail::serialize_full_source_regeneration_parameters(),
+            .parameters_json = project_session_detail::serialize_full_source_regeneration_parameters(masm_only),
             .persistent = true,
             .restart_if_terminal = true,
             .restart_payload_json = initial_payload,
-            .task_name = "Regenerate all source and MASM artifacts"};
+            .task_name = masm_only ? "Regenerate all MASM artifacts" : "Regenerate all source and MASM artifacts"};
+        const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
+        if (!enqueued)
+            return std::unexpected(enqueued.error());
+        if (task_dispatcher_)
+            task_dispatcher_->wake();
+        return enqueued->front();
+    }
+
+    /// Queues a bounded MASM-only refresh for selected function companions or indexed PE-section artifacts.
+    [[nodiscard]] core::Result<task_queue::EnqueueResult>
+    start_targeted_masm_regeneration(std::span<const std::string> requested_paths) {
+        constexpr std::size_t maximum_selected_paths{128U};
+        if (requested_paths.empty() || requested_paths.size() > maximum_selected_paths)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Targeted MASM regeneration requires 1 to 128 output paths"));
+        if (!task_queue_ || !dependency_index_ || !projection_ || !masm_companion_regeneration_enabled() ||
+            !masm_data_section_regeneration_enabled())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Targeted MASM regeneration requires both MASM publishers"));
+        const auto query = projection_->pinned_snapshot();
+        if (!query)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Cannot pin the project while resolving selected MASM paths"));
+
+        std::vector<std::string> owner_paths;
+        owner_paths.reserve(requested_paths.size());
+        std::map<std::string, std::string, std::less<>> function_path_to_owner;
+        for (const auto& requested_path : requested_paths) {
+            if (requested_path.empty() || requested_path.size() > 4096U ||
+                std::filesystem::path{requested_path}.lexically_normal().generic_string() != requested_path ||
+                requested_path.starts_with("../") || requested_path == "..")
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Selected MASM paths must be normalized project-relative paths"));
+            if (requested_path.starts_with("functions/") && requested_path.ends_with(".asm")) {
+                auto owner_path = requested_path;
+                owner_path.replace(owner_path.size() - 4U, 4U, ".cpp");
+                function_path_to_owner.emplace(requested_path, owner_path);
+                owner_paths.push_back(std::move(owner_path));
+            } else if (requested_path.starts_with("asm/") &&
+                       (requested_path.ends_with(".asm") || requested_path.ends_with(".inc"))) {
+                owner_paths.push_back(requested_path);
+            } else {
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Targeted MASM paths must be under functions/ with .asm or asm/ with .asm/.inc"));
+            }
+        }
+        std::ranges::sort(owner_paths);
+        owner_paths.erase(std::unique(owner_paths.begin(), owner_paths.end()), owner_paths.end());
+        const auto records = dependency_index_->source_file_records_by_paths(owner_paths);
+        if (!records)
+            return std::unexpected(records.error());
+        std::map<std::string, std::vector<const decompilation_index::SourceFileIndexRecord*>, std::less<>>
+            records_by_path;
+        for (const auto& record : *records)
+            records_by_path[record.relative_path].push_back(&record);
+
+        std::vector<core::SourceFileIdentity> selected_identities;
+        selected_identities.reserve(requested_paths.size());
+        std::size_t unresolved_path_count{};
+        for (const auto& requested_path : requested_paths) {
+            const auto function_owner = function_path_to_owner.find(requested_path);
+            if (function_owner != function_path_to_owner.end()) {
+                const auto found = records_by_path.find(function_owner->second);
+                bool selected{};
+                if (found != records_by_path.end())
+                    for (const auto* record : found->second)
+                        if (project_session_detail::is_generated_cpp_source_file(record->identity)) {
+                            selected_identities.push_back(record->identity);
+                            selected = true;
+                        }
+                if (!selected)
+                    ++unresolved_path_count;
+                continue;
+            }
+            const auto found = records_by_path.find(requested_path);
+            bool selected{};
+            if (found != records_by_path.end())
+                for (const auto* record : found->second) {
+                    const auto& metadata = record->artifact_metadata;
+                    if (!metadata || metadata->kind != "masm_data_section_part" || metadata->owner_id.empty() ||
+                        metadata->part_index == 0U ||
+                        record->identity != project_session_detail::masm_data_section_part_source_identity(
+                                                metadata->owner_id, metadata->part_index) ||
+                        record->relative_path != project_session_detail::masm_data_section_part_relative_path(
+                                                     metadata->artifact_name, metadata->part_index))
+                        continue;
+                    selected_identities.push_back(record->identity);
+                    selected = true;
+                }
+            if (!selected)
+                ++unresolved_path_count;
+        }
+        if (unresolved_path_count != 0U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                std::to_string(unresolved_path_count) +
+                    " selected MASM paths have no current indexed function or PE-section owner"));
+        std::ranges::sort(selected_identities);
+        selected_identities.erase(std::unique(selected_identities.begin(), selected_identities.end()),
+                                  selected_identities.end());
+        if (selected_identities.empty() || selected_identities.size() > 500U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Selected MASM artifacts exceed the 500-owner worklist limit"));
+
+        project_session_detail::SourceRefreshImpactTask state;
+        state.source_file_seeds = std::move(selected_identities);
+        state.masm_only = true;
+        state.source_files_complete = true;
+        state.function_discovery_complete = true;
+        state.functions_complete = true;
+        state.entity_file_discovery_complete = true;
+        state.include_file_discovery_complete = true;
+        state.pending_file_discovery_complete = true;
+        state.project_revision = query->current_revision().value;
+        const auto fingerprint = project_session_detail::source_refresh_impact_generation_fingerprint(state);
+        const auto payload = project_session_detail::serialize_source_refresh_impact_task(state);
+        const task_queue::TaskRequest request{
+            .queue_name = "decompilation",
+            .task_kind = "source_refresh",
+            .deduplication_key = "targeted-masm-refresh-" + fingerprint,
+            .payload_json = payload,
+            .input_fingerprint = fingerprint,
+            .requested_revision = state.project_revision,
+            .priority = project_session_detail::project_decompile_all_priority,
+            .parameters_json = project_session_detail::serialize_source_refresh_impact_parameters(fingerprint),
+            .persistent = true,
+            .restart_if_terminal = true,
+            .task_name = "Regenerate selected MASM artifacts"};
         const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
         if (!enqueued)
             return std::unexpected(enqueued.error());
@@ -6526,10 +6683,13 @@ private:
         const auto parsed = project_session_detail::parse_decompile_all_task(task.payload_json);
         const auto all_functions_scope =
             task.parameters_json == project_session_detail::serialize_decompile_all_parameters();
-        const auto source_only_scope =
-            task.parameters_json == project_session_detail::serialize_full_source_regeneration_parameters();
+        const auto all_source_artifacts_scope =
+            task.parameters_json == project_session_detail::serialize_full_source_regeneration_parameters(false);
+        const auto masm_only_scope =
+            task.parameters_json == project_session_detail::serialize_full_source_regeneration_parameters(true);
+        const auto source_only_scope = all_source_artifacts_scope || masm_only_scope;
         if (task.task_kind != "source_refresh" || (!all_functions_scope && !source_only_scope) ||
-            (parsed && parsed->source_only != source_only_scope) ||
+            (parsed && parsed->source_only != source_only_scope) || (parsed && parsed->masm_only != masm_only_scope) ||
             task.function_identity.size() != 0U || !task.persistent ||
             !parsed)
             return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
@@ -6548,6 +6708,7 @@ private:
         auto state = *parsed;
         span.attribute("recode.source_refresh.all_functions.force_all", state.force_all);
         span.attribute("recode.source_refresh.source_only", state.source_only);
+        span.attribute("recode.source_refresh.masm_only", state.masm_only);
         if (state.worklist_run_id == 0U)
             state.worklist_run_id = task.active_run_id;
         const auto backfill = dependency_index_->backfill_progress();
@@ -6617,7 +6778,7 @@ private:
             state.source_file_page_enqueued = false;
             state.completed_source_files = 0U;
             state.failed_source_files = 0U;
-            state.source_files_complete = false;
+            state.source_files_complete = state.masm_only;
             state.masm_companions_complete = false;
             state.masm_sections_enqueued = false;
             state.shared_headers_enqueued = false;
@@ -6815,7 +6976,7 @@ private:
         return yield_decompile_all_task(task, state, std::chrono::milliseconds{0});
         }
 
-        if (!source_regeneration_enabled()) {
+        if (!source_regeneration_enabled() && !state.masm_only) {
             if (const auto cleared = dependency_index_->clear_source_refresh_files(task.task_id,
                                                                                    state.worklist_run_id);
                 !cleared)
@@ -6852,7 +7013,7 @@ private:
             auto query = projection_->pinned_snapshot();
             if (!query || query->current_revision().value != state.project_revision)
                 return yield_decompile_all_task(task, state, std::chrono::milliseconds{100});
-            if (layout_preparer) {
+            if (layout_preparer && !state.masm_only) {
                 constexpr auto layout_batch_size = core::contracts::maximum_function_snapshot_identity_batch_size;
                 for (std::size_t offset{}; offset < function_ids.size(); offset += layout_batch_size) {
                     if (stop.stop_requested())
@@ -6886,7 +7047,8 @@ private:
                 }
             }
 
-            if (const auto staged = stage_function_source_files(task.task_id, state.worklist_run_id, function_ids);
+            if (const auto staged = stage_function_source_files(task.task_id, state.worklist_run_id, function_ids,
+                                                               state.masm_only);
                 !staged)
                 return std::unexpected(staged.error());
             state.source_layout_cursor = page->functions.back().function_identity;
@@ -7074,7 +7236,7 @@ private:
                                                 : "all_internal_functions_sources_partial",
                 false};
         }
-        if (state.source_only && !state.shared_headers_enqueued) {
+        if (state.source_only && !state.masm_only && !state.shared_headers_enqueued) {
             const auto queued = enqueue_project_headers_generation(state.worklist_run_id, task.task_id);
             if (!queued) {
                 span.fail(queued.error(), "enqueue_full_project_headers");
@@ -7121,10 +7283,12 @@ private:
         }
         state.failed_source_files += children->failed + children->cancelled + children->superseded;
         span.result(state.failed_source_files == 0U ? "all_sections_complete" : "section_tasks_partial");
-        return task_queue::TaskHandlerResult{
-            state.failed_source_files == 0U ? "all_internal_functions_and_sources_complete"
-                                            : "all_internal_functions_sources_partial",
-            false};
+        const auto complete_result = state.masm_only ? "all_masm_artifacts_complete"
+                                                     : "all_internal_functions_and_sources_complete";
+        const auto partial_result = state.masm_only ? "all_masm_artifacts_partial"
+                                                    : "all_internal_functions_sources_partial";
+        return task_queue::TaskHandlerResult{state.failed_source_files == 0U ? complete_result : partial_result,
+                                             false};
     }
 
     /// Bounds the parallel MASM fan-out to the current source-file page by waiting only for its active CPP companions.
@@ -7162,7 +7326,8 @@ private:
 
     /// Stages current owner files for a bounded set of function identities using the indexed member-owner query.
     [[nodiscard]] core::Result<void> stage_function_source_files(
-        std::uint64_t task_id, std::uint64_t worklist_run_id, std::span<const std::string> function_ids) {
+        std::uint64_t task_id, std::uint64_t worklist_run_id, std::span<const std::string> function_ids,
+        bool implementation_files_only = false) {
         telemetry::Span span{"source.refresh.function_file_owners", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "source"};
         span.attribute("recode.source.refresh.function_count", static_cast<std::int64_t>(function_ids.size()));
@@ -7203,7 +7368,8 @@ private:
             std::vector<core::SourceFileIdentity> identities;
             identities.reserve(owners->size());
             for (const auto& owner : *owners)
-                identities.push_back({owner.file_id});
+                if (!implementation_files_only || owner.relative_path.ends_with(".cpp"))
+                    identities.push_back({owner.file_id});
             if (const auto staged = dependency_index_->stage_source_refresh_files(task_id, worklist_run_id,
                                                                                    identities);
                 !staged) {
@@ -7490,6 +7656,9 @@ private:
                 }
                 project_session_detail::RegenerateMasmDataSectionTask section_task{
                     **region, impact.artifact_name, state.options.source_overlay_revision};
+                // This is an explicit targeted regeneration. Carry the coordinator run as an execution-only force
+                // token so an already completed section coordinator still rebuilds the selected part.
+                section_task.regeneration_generation = state.worklist_run_id;
                 section_task.requested_part_indices.assign(impact.part_indices.begin(), impact.part_indices.end());
                 auto section_request = project_session_detail::make_regenerate_masm_data_section_task_request(
                     section_task, state.project_revision, task.task_id);
@@ -7523,7 +7692,11 @@ private:
                 const bool already_enqueued_seed = !masm_phase && state.source_file_seeds_enqueued &&
                                                    std::ranges::find(state.source_file_seeds, identity) !=
                                                        state.source_file_seeds.end();
-                if (!already_enqueued_seed)
+                const bool companion_admitted_by_cpp_task =
+                    masm_phase && !state.masm_only && state.parallel_masm_companions &&
+                    state.regenerate_masm_companions &&
+                    masm_companion_regeneration_enabled();
+                if (!already_enqueued_seed && !companion_admitted_by_cpp_task)
                     request_files.push_back(identity);
             }
             std::vector<task_queue::TaskRequest> requests;
@@ -7536,7 +7709,10 @@ private:
                     requests.push_back(project_session_detail::make_regenerate_masm_companion_task_request(
                         {identity, work_units}, state.project_revision, state.priority,
                         state.options.source_overlay_revision, true,
-                        (state.restart_existing_tasks || state.options.force_native_decompilation)
+                        // Explicit MASM-only refreshes must create a new child generation even when the owner and
+                        // project revision are unchanged; otherwise a completed companion task is coalesced and
+                        // the requested materializer run never happens.
+                        (state.masm_only || state.restart_existing_tasks || state.options.force_native_decompilation)
                             ? state.worklist_run_id
                             : 0U));
                 } else {
@@ -7937,48 +8113,64 @@ private:
         if (current_revision < state.project_revision)
             return yield_source_refresh_impact_task(task, state, std::chrono::milliseconds{500});
         if (current_revision != state.project_revision) {
-            if (const auto cleared = dependency_index_->clear_source_refresh_files(task.task_id, state.worklist_run_id);
-                !cleared)
-                return std::unexpected(cleared.error());
-            state.project_revision = current_revision;
-            state.worklist_run_id = task.active_run_id;
-            state.function_discovery_cursor.clear();
-            state.function_work_cursor.clear();
-            state.page_functions.clear();
-            state.function_seeds_staged = false;
-            state.function_discovery_complete = state.keys.empty();
-            state.functions_complete = false;
-            state.function_page_enqueued = false;
-            state.discovered_functions = 0U;
-            state.completed_functions = 0U;
-            state.function_error_count = 0U;
-            state.function_coverage_incomplete = false;
-            state.entity_file_cursor = {};
-            state.include_file_cursor = {};
-            state.pending_file_cursor = {};
-            state.file_work_cursor = {};
-            state.page_source_files.clear();
-            state.page_masm_section_resource_keys.clear();
-            state.source_file_seeds_staged = false;
-            state.source_file_seeds_enqueued = false;
-            state.entity_file_discovery_complete = state.keys.empty();
-            state.include_file_discovery_complete = state.include_file_seeds.empty();
-            state.pending_file_discovery_started = false;
-            state.pending_file_discovery_complete = false;
-            state.source_files_complete = false;
-            state.masm_companions_complete = false;
-            state.source_file_page_enqueued = false;
-            state.discovered_source_files = 0U;
-            state.completed_source_files = 0U;
-            state.source_file_error_count = 0U;
-            state.source_file_coverage_incomplete = false;
-            return yield_source_refresh_impact_task(task, state, std::chrono::milliseconds{0});
+            const bool source_only_file_refresh = state.keys.empty() && state.direct_function_seeds.empty() &&
+                                                  state.include_file_seeds.empty() &&
+                                                  !state.source_file_seeds.empty();
+            const bool direct_function_only_refresh = state.keys.empty() && !state.direct_function_seeds.empty() &&
+                                                      state.include_file_seeds.empty() &&
+                                                      state.source_file_seeds.empty();
+            if (source_only_file_refresh || direct_function_only_refresh) {
+                // Explicit seeds define this refresh. Publication can advance the project revision itself;
+                // preserve the selected identities and let each child resolve its current inputs.
+                state.project_revision = current_revision;
+                span.attribute("recode.source_refresh.impact.explicit_work_preserved_on_revision_advance", true);
+                span.attribute("recode.source_refresh.impact.explicit_work_kind",
+                               source_only_file_refresh ? "source_files" : "direct_functions");
+            } else {
+                if (const auto cleared =
+                        dependency_index_->clear_source_refresh_files(task.task_id, state.worklist_run_id);
+                    !cleared)
+                    return std::unexpected(cleared.error());
+                state.project_revision = current_revision;
+                state.worklist_run_id = task.active_run_id;
+                state.function_discovery_cursor.clear();
+                state.function_work_cursor.clear();
+                state.page_functions.clear();
+                state.function_seeds_staged = false;
+                state.function_discovery_complete = state.keys.empty();
+                state.functions_complete = false;
+                state.function_page_enqueued = false;
+                state.discovered_functions = 0U;
+                state.completed_functions = 0U;
+                state.function_error_count = 0U;
+                state.function_coverage_incomplete = false;
+                state.entity_file_cursor = {};
+                state.include_file_cursor = {};
+                state.pending_file_cursor = {};
+                state.file_work_cursor = {};
+                state.page_source_files.clear();
+                state.page_masm_section_resource_keys.clear();
+                state.source_file_seeds_staged = false;
+                state.source_file_seeds_enqueued = false;
+                state.entity_file_discovery_complete = state.keys.empty();
+                state.include_file_discovery_complete = state.include_file_seeds.empty();
+                state.pending_file_discovery_started = false;
+                state.pending_file_discovery_complete = false;
+                state.source_files_complete = state.masm_only;
+                state.masm_companions_complete = false;
+                state.source_file_page_enqueued = false;
+                state.discovered_source_files = 0U;
+                state.completed_source_files = 0U;
+                state.source_file_error_count = 0U;
+                state.source_file_coverage_incomplete = false;
+                return yield_source_refresh_impact_task(task, state, std::chrono::milliseconds{0});
+            }
         }
 
         // Publish explicit entity files as soon as their mutation is committed. These files do not
         // require the project-wide dependency backfill; waiting for it here delayed simple type/global
         // renames even when their selected headers were already known.
-        if (source_regeneration_enabled() && !state.source_file_seeds.empty() &&
+        if (!state.masm_only && source_regeneration_enabled() && !state.source_file_seeds.empty() &&
             state.direct_function_seeds.empty() && !state.source_file_seeds_enqueued) {
             const auto cache_generation =
                 (state.restart_existing_tasks || state.options.force_native_decompilation)
@@ -7989,6 +8181,7 @@ private:
             // a burst of source workers pin more listing-cache scopes than the dedicated companion lane permits.
             const bool defer_masm_companions = masm_companion_regeneration_enabled() &&
                                                state.regenerate_masm_companions;
+            const bool enqueue_masm_after_source = defer_masm_companions && state.parallel_masm_companions;
             std::vector<task_queue::TaskRequest> requests;
             requests.reserve(state.source_file_seeds.size());
             for (const auto& identity : state.source_file_seeds)
@@ -7996,8 +8189,8 @@ private:
                     {identity, 0U, project_session_detail::estimate_source_file_work_units(
                                     identity, config_.directory.parent_path().parent_path() / "recode"),
                      defer_masm_companions},
-                    state.project_revision, state.priority, std::nullopt,
-                    state.options.source_overlay_revision, true, cache_generation, state.worklist_run_id));
+                    state.project_revision, state.priority, std::nullopt, state.options.source_overlay_revision, true,
+                    cache_generation, state.worklist_run_id, enqueue_masm_after_source));
             const auto enqueued = task_queue_->enqueue_page(requests);
             if (!enqueued)
                 return std::unexpected(enqueued.error());
@@ -8142,7 +8335,7 @@ private:
                             state.include_file_discovery_complete = state.include_file_seeds.empty();
                             state.pending_file_discovery_started = false;
                             state.pending_file_discovery_complete = false;
-                            state.source_files_complete = false;
+                            state.source_files_complete = state.masm_only;
                             state.masm_companions_complete = false;
                             state.source_file_page_enqueued = false;
                             state.discovered_source_files = 0U;
@@ -8826,7 +9019,7 @@ private:
                 return task_queue::TaskHandlerResult{"masm_data_section_chain_cleaned_with_part_diagnostics", false};
             }
             return std::unexpected(core::Error::make(
-                core::DiagnosticCode::projection_failure,
+                core::DiagnosticCode::generation_failed,
                 "One or more MASM data-section part tasks failed before a complete indexed chain could be cleaned: " +
                     part_set_validation_failure + " (verified_end=" + std::to_string(verified_range_end) +
                     ", section_size=" + std::to_string(section_size) + ")"));
@@ -9098,7 +9291,8 @@ private:
     execute_durable_task(const task_queue::TaskRecord& task, std::stop_token stop) {
         if (task.task_kind == "source_refresh") {
             if (task.parameters_json == project_session_detail::serialize_decompile_all_parameters() ||
-                task.parameters_json == project_session_detail::serialize_full_source_regeneration_parameters())
+                task.parameters_json == project_session_detail::serialize_full_source_regeneration_parameters(false) ||
+                task.parameters_json == project_session_detail::serialize_full_source_regeneration_parameters(true))
                 return execute_decompile_all_task(task, stop);
             if (task.parameters_json == project_session_detail::serialize_project_headers_parameters())
                 return execute_project_headers_task(task, stop);
@@ -9819,10 +10013,14 @@ public:
     [[nodiscard]] core::Result<core::Revision>
     mutate_generated_source_files(std::vector<core::GeneratedSourceFile> files, std::vector<std::string> removals,
                                   std::optional<core::Revision> expected = std::nullopt,
-                                  bool refresh_includers = true) {
+                                  bool refresh_includers = true, bool append_members = false) {
         std::scoped_lock lock(mutex_);
         if (state_.status == ProjectStatus::closed)
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+        if (append_members && (files.size() != 1U || !removals.empty() || expected.has_value()))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Appending generated-source members requires one file, no removals, and no expected revision"));
         constexpr std::size_t maximum_affected_files = 256U;
         if (files.size() + removals.size() == 0U || files.size() + removals.size() > maximum_affected_files)
             return std::unexpected(core::Error::make(
@@ -9885,6 +10083,47 @@ public:
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure,
                         "Generated-source path batch returned an unknown or duplicate file"));
+        }
+
+        if (append_members) {
+            auto& target_file = files.front();
+            auto additions = std::move(target_file.members);
+            const auto current = current_files_by_id.find(target_file.id);
+            if (current != current_files_by_id.end()) {
+                if (current->second.relative_path != target_file.relative_path ||
+                    current->second.kind != target_file.kind)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "Generated-source identity is already registered with a different path or kind"));
+                target_file = current->second;
+            }
+
+            std::map<core::GeneratedSourceFileMember, std::string> owners_by_member;
+            if (!additions.empty()) {
+                const auto owners = projection_->generated_source_member_owners(additions);
+                if (!owners)
+                    return std::unexpected(owners.error());
+                for (const auto& owner : *owners)
+                    owners_by_member.emplace(owner.member, owner.file_id);
+            }
+            for (const auto& member : additions) {
+                const auto owner = owners_by_member.find(member);
+                if (owner != owners_by_member.end() && owner->second != target_file.id)
+                    continue;
+                if (std::ranges::find(target_file.members, member) == target_file.members.end())
+                    target_file.members.push_back(member);
+            }
+            if (current == current_files_by_id.end() && target_file.members.empty())
+                return state_.revision;
+
+            target_members.clear();
+            for (const auto& file : files)
+                for (std::size_t ordinal = 0; ordinal < file.members.size(); ++ordinal)
+                    if (!target_members.emplace(file.members[ordinal],
+                                                std::pair{file.id, static_cast<std::uint64_t>(ordinal)}).second)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::invalid_argument,
+                            "Appending generated-source members would assign one entity role to multiple files"));
         }
 
         const auto correlation = core::CorrelationId{core::make_identifier("generated-source", next_operation_++)};
@@ -10043,6 +10282,18 @@ public:
         std::vector<core::GeneratedSourceFile> files;
         files.push_back(std::move(file));
         return mutate_generated_source_files(std::move(files), {}, expected);
+    }
+
+    /// Appends unowned generated-source members using the current layout while holding the session commit lock.
+    [[nodiscard]] core::Result<core::Revision>
+    append_generated_source_file_members(std::string relative_path, core::GeneratedSourceFileKind kind,
+                                         std::vector<core::GeneratedSourceFileMember> members) {
+        core::GeneratedSourceFile file;
+        file.id = core::generated_source_file_identity(relative_path).id;
+        file.relative_path = std::move(relative_path);
+        file.kind = kind;
+        file.members = std::move(members);
+        return mutate_generated_source_files({std::move(file)}, {}, std::nullopt, true, true);
     }
 
     /// Removes one empty generated-source file layout after its source file has been deleted.

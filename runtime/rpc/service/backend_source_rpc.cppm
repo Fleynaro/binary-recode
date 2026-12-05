@@ -56,8 +56,12 @@ struct AddressTakenCodeTargetListingCapture final {
     std::vector<core::contracts::ListingQueryRecord> records;
     std::vector<core::Reference> decoded_operand_references;
     bool missing_listing_start{};
-    bool decoded{};
-    bool rejected_decode{};
+    bool decoded{}; ///< A bounded gap or address-taken body was decoded through its proven end.
+    bool rejected_decode{}; ///< Decoding stopped; a retained prefix still requires independent terminal-flow proof.
+    bool matched_existing_listing_prefix{}; ///< Image-decoded rows matched an incomplete Listing prefix byte for byte.
+    std::optional<core::Address> decode_failure_address;
+    std::string decode_failure_bytes;
+    std::string decode_failure_reason;
 };
 
 /// Captures a target body from indexed Listing rows, decoding a bounded byte gap when Listing has no start row.

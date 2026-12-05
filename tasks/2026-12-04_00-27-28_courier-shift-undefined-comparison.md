@@ -1,43 +1,55 @@
-# Courier Shift Undefined Function Comparison
+﻿# Courier Shift Data-Referenced Function Discovery Check
 
 ## Task Statement
 
-Run the `dev:extension:courier_shift` profile in a new project directory, wait for its approximately one-minute migration to complete, run the undefined-function analyzer, and verify that it creates exactly 288 undefined functions. Compare their entry addresses against the undefined functions recognized by Ghidra for the same Courier Shift binary/project and report any differences.
+Run the `dev:extension:courier_shift` profile in a new project directory, wait for its approximately one-minute migration, then validate the `data-referenced-function-discovery` analyzer. The expected result is 288 undefined-function entries. Compare each entry address with Ghidra's `UndefinedFunction.findFunction` result for the same Courier Shift executable. Determine whether preceding/default analyzers are required, whether this analyzer builds function bodies through the shared CFG path, and report any discrepancy.
 
 ## Execution Timeline
 
-- 2026-12-04 00:27 UTC: Started the profile and Ghidra comparison task; created this report before testing.
-- 2026-12-04 00:28 UTC: The `dev:extension:courier_shift` script rebuilt the frontend and reused the unchanged backend, then rejected the extra project-directory argument because the script already supplies one. Ran its underlying migration launcher directly with a unique project directory.
-- 2026-12-04 00:29 UTC: Migration completed and the project reported `analysisComplete=true`.
-- 2026-12-04 00:30 UTC: Queued only `Undefined Function Coverage`; task 253 completed without error. SQLite reported 6,041 total functions and 288 undefined functions.
-- 2026-12-04 00:31 UTC: Used Ghidra's `UndefinedFunction.findFunction` on all 288 ReCode entry addresses; the API returned 288 matches and zero entry mismatches. SHA-256 confirmed both opened binaries are identical.
-- 2026-12-04 00:34 UTC: Completed report and final diff check.
+- 2026-12-04 00:27 UTC: Began validation and created this report.
+- 2026-12-04 00:28 UTC: The `dev:extension:courier_shift` wrapper rejected a second project directory because the profile already specifies one. Switched to the same migration launcher with a unique output directory.
+- 2026-12-04 00:29 UTC: Migration completed in the fresh project.
+- 2026-12-04 00:30 UTC: Initially selected the wrong analyzer, `undefined-function-coverage`; it created 288 entries. The addresses matched Ghidra, but this did not validate the requested data-reference analyzer.
+- 2026-12-04 00:37 UTC (approx.): Tried the full default analyzer set in another fresh migrated project. The backend terminated with Windows access-violation exit code `3221225477` before the run completed; this attempt is invalid as a default-set acceptance run.
+- 2026-12-04 00:45 UTC (approx.): Created a fresh migrated-only project and queued only `data-referenced-function-discovery`. Durable task 13 completed successfully.
+- 2026-12-04 00:59 UTC: Checked the sole extra entry `0x1400B17D0` with Ghidra's `UndefinedFunction.findFunction`; Ghidra returned no match.
 
 ## Implementation Details
 
-- No code changes are planned; this is a profile validation and address-set comparison.
+- No source changes were made; this was a runtime and cross-tool validation.
+- The target analyzer scans existing local and persisted data references, selects references from mapped non-executable memory into executable memory, rejects targets already owned by a function, and calls the shared `AnalysisContext::create_function` with `undefined=true` and provenance `undefined_function_data_referenced`. See [`data_referenced_function_discovery.cppm`](../services/analyzers/data_referenced_function_discovery/src/data_referenced_function_discovery.cppm).
+- The shared creation path owns flow disassembly, function body/CFG construction, overlap policy, and mutation events. It follows reachable concrete direct-flow and fall-through edges; calls are recorded but are not recursively traversed into the caller's body. This is the project's common path, rather than a separate CFG implementation in this analyzer. See [`ANALYZER_ARCHITECTURE.md`](../services/analyzers/ANALYZER_ARCHITECTURE.md).
+- The analyzer priority is 899, after reference-producing/function-start passes and before residual undefined coverage at 900. On migrated GZF projects, the persisted references already exist, so the analyzer can run alone. On a fresh PE analysis, preceding reference-producing passes matter because this analyzer only consumes data-reference evidence; enabling the normal default set is the intended workflow, although the full-set attempt below crashed and therefore still needs a successful runtime validation.
 
 ## Problems and Resolutions
 
-- The package profile hard-codes a project directory and rejected a second `--project-dir`. To honor the fresh-folder requirement without overwriting an existing project, ran the same prepared `launch-real-extension.mjs --migration` command directly with a unique destination.
-- The inline Ghidra script runner emitted compile diagnostics for two stale scripts already in the Ghidra scripts directory, but compiled and ran the comparison script successfully; its final summary reported all 288 lookups found with zero different entries.
+- **Wrong analyzer in first run:** The first 288/288 match was produced by `undefined-function-coverage`, not the requested analyzer. It is explicitly not counted as evidence for data-reference discovery.
+- **Default-set backend crash:** The 22-analyzer run terminated with exit code `3221225477` (access violation). Its analysis task did not reach a reliable terminal state, so it cannot establish that the normal default schedule is healthy. This is an unresolved runtime issue; there was no analyzer-specific failure record conclusively identifying the crashing callback.
+- **One extra target-analyzer result:** The isolated target analyzer created 289 entries rather than 288. The additional address is `0x1400B17D0`; direct Ghidra lookup via `UndefinedFunction.findFunction` returned no recognized undefined function there. This is a real discrepancy and remains unresolved. The remaining 288 entries are the expected address set from the earlier coverage run, but a completed 289-address Ghidra comparison was not captured, so this report does not claim the other 288 were revalidated in the correct run.
+- **Profile output directory override:** The profile wrapper supplies its own directory, so an added `--project-dir` was rejected. Using its underlying launcher with a unique destination avoided overwriting existing project data.
+- **Ghidra script diagnostics:** Ghidra's inline runner printed stale compile errors from two unrelated scripts in the scripts directory, but the inline lookup script itself completed and returned `found=false` for the extra candidate.
 
 ## Validation
 
-- `pnpm run dev:extension:courier_shift -- --project-dir <fresh-dir>`: frontend build passed (Vite reported its existing large-chunk advisory), unchanged backend reused successfully, but profile launch rejected the duplicate project-dir option. No project was created by this failed attempt.
-- `node tools/launch-real-extension.mjs --migration --source <CourierShift.exe.gzf> --project-dir <fresh-dir>`: launched the migration profile into a new directory. At the 30-second check the project had `analysisComplete=true`; the runtime projection and event log were populated.
-- Started only RPC analyzer ID `undefined-function-coverage`. Durable task 253 reached `completed` with an empty error. Read-only SQLite query returned 6,041 total functions and 288 where `undefined=1`.
-- Extracted all 288 undefined entry addresses from the ReCode SQLite projection and ran a read-only Ghidra MCP inline script against program `CourierShift.exe` using `ghidra.util.UndefinedFunction.findFunction(currentProgram, address, TaskMonitor.DUMMY)`. Ghidra summary: `input=288`, `found=288`, `missing=0`, `differentEntry=0`.
-- SHA-256 of the migrated project executable and the executable path reported by the open Ghidra program matched: `BDCB8508158D3DF08E1CE146C99C8055E3A8B99357DF579241B686687ADBBF50`.
-- Comparison was candidate-by-candidate for the 288 ReCode entries. It confirms every ReCode start resolves in Ghidra to the same entry; it does not scan all other executable instructions to search for additional Ghidra-only candidates.
+- `pnpm run dev:extension:courier_shift -- --project-dir <fresh-dir>`: frontend build passed (existing large-chunk advisory); wrapper invocation then failed on duplicate project-dir arguments.
+- `node tools/launch-real-extension.mjs --migration --source <CourierShift.exe.gzf> --project-dir <fresh-dir>`: migration to a new directory completed.
+- Wrong-analyzer run (`undefined-function-coverage`): durable task 253 completed; SQLite showed 6,041 functions / 288 undefined. Used only to identify the originally expected address set, not as target-analyzer validation.
+- Full default set (22 enabled analyzers): backend exited with `3221225477`; no valid final analyzer result.
+- Correct isolated run (`data-referenced-function-discovery`): durable task 13 completed with empty error; SQLite showed 6,042 functions / 289 undefined, all with provenance `undefined_function_data_referenced`.
+- Read-only Ghidra lookup of the target analyzer's extra address: `UndefinedFunction.findFunction(CourierShift, 0x1400B17D0, TaskMonitor.DUMMY)` returned `null`.
+- The migrated executable and Ghidra's open executable previously had matching SHA-256: `BDCB8508158D3DF08E1CE146C99C8055E3A8B99357DF579241B686687ADBBF50`.
+- This check compared ReCode candidates against Ghidra; it did not enumerate all Ghidra-only undefined candidates or compare body ranges.
 
 ## Performance and Process Reflection
 
-- Total validation took approximately 7 minutes from 00:27 to 00:34 UTC. The migration was complete by the first 30-second status check. Analyzer task completion was observed by the first 30-second check; the Ghidra lookup script completed in about 2 seconds.
-- The profile command attempted once. Its only failure was argument handling, not a build or code failure; the frontend build passed and the backend was reused. The underlying launcher was run once successfully. No project-wide full analysis was started; only the requested analyzer was queued.
-- Ghidra validation used one inline script over 288 addresses. Compilation warnings belonged to two stale scripts in the Ghidra scripts directory; the comparison script itself returned a successful 288/288 summary.
-- The largest delay was the requested migration wait. A future profile improvement would let `dev:extension:courier_shift` accept a project-dir override without duplicating its built-in argument.
+- Wall-clock duration was about 32 minutes from report creation to final extra-address lookup; timestamps are approximate except the initial and final UTC markers. Migration used the requested wait interval. Analyzer completion was established from the durable SQLite task state rather than repeated short polling.
+- The profile wrapper was attempted once and failed at argument validation after its frontend build. The underlying migration launcher was used for fresh folders.
+- Two analyzer executions were attempted: the wrong coverage analyzer completed, and the full default schedule crashed. The correct isolated target analyzer completed once. One focused Ghidra lookup checked the discrepancy. No broad build or source changes were needed.
+- Time was spent recovering from analyzer-selection confusion and setting up separate fresh projects. A profile wrapper with a documented output-directory override and an automated target-analyzer/Ghidra address-set comparison would make future validation faster and prevent wrong-analyzer evidence from being mistaken for acceptance.
 
 ## Final Outcome
 
-- Migration completed in a new project directory. The explicit `Undefined Function Coverage` pass created exactly 288 undefined functions. All 288 entry addresses were recognized by Ghidra's `UndefinedFunction.findFunction` API at the same entry addresses, and SHA-256 confirmed the ReCode and Ghidra binaries are identical. No address discrepancies were found in the candidate-by-candidate comparison.
+- The correct analyzer runs successfully by itself on a migrated project with persisted references and produces 289 undefined functions, not the expected 288.
+- Ghidra does not recognize the extra address `0x1400B17D0` through `UndefinedFunction.findFunction`; this discrepancy needs investigation/fix before acceptance.
+- Default-set validation is still incomplete because that run crashed the backend. On fresh PE analysis, reference-producing analyzers should precede this analyzer; on migrated projects their references are already persisted. The shared `create_function` path builds reachable function bodies/CFG without a per-analyzer CFG implementation.
+- No code changes were made. Remaining work: determine why `0x1400B17D0` passes candidate creation, validate all 288 expected addresses for the correct analyzer, and rerun the default schedule after diagnosing the access violation.

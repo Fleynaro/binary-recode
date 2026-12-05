@@ -464,6 +464,12 @@ public:
         return session_->source_file_identities_by_path(relative_path);
     }
 
+    /// Reads source-file records for a bounded set of exact output paths through one indexed query.
+    [[nodiscard]] core::Result<std::vector<decompilation_index::SourceFileIndexRecord>>
+    source_file_records_by_paths(std::span<const std::string> relative_paths) const {
+        return session_->source_file_records_by_paths(relative_paths);
+    }
+
     /// Resolves paths for one bounded source-file page through a set-oriented index query.
     [[nodiscard]] core::Result<std::vector<decompilation_index::SourceFileIndexRecord>>
     source_file_records(std::span<const core::SourceFileIdentity> identities) const {
@@ -656,8 +662,14 @@ public:
     }
 
     /// Starts full source regeneration from persisted analysis artifacts without scheduling decompilation.
-    [[nodiscard]] core::Result<task_queue::EnqueueResult> regenerate_all_sources() {
-        return session_->start_full_source_regeneration();
+    [[nodiscard]] core::Result<task_queue::EnqueueResult> regenerate_all_sources(bool masm_only = false) {
+        return session_->start_full_source_regeneration(masm_only);
+    }
+
+    /// Queues a bounded MASM-only refresh for selected generated `.asm`/`.inc` paths.
+    [[nodiscard]] core::Result<task_queue::EnqueueResult>
+    regenerate_masm_paths(std::span<const std::string> relative_paths) {
+        return session_->start_targeted_masm_regeneration(relative_paths);
     }
 
     /// Applies pause/resume/stop/restart to one permanent task identity.
@@ -952,6 +964,13 @@ public:
                                   bool refresh_includers = true) {
         return session_->mutate_generated_source_files(std::move(files), std::move(removals), expected,
                                                        refresh_includers);
+    }
+
+    /// Appends unowned generated-source members using the current layout under the project session commit lock.
+    [[nodiscard]] core::Result<core::Revision>
+    append_generated_source_file_members(std::string relative_path, core::GeneratedSourceFileKind kind,
+                                         std::vector<core::GeneratedSourceFileMember> members) {
+        return session_->append_generated_source_file_members(std::move(relative_path), kind, std::move(members));
     }
 
     /// Commits one generated-source layout and its file-local member sequence.

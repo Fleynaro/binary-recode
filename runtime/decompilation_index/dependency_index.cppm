@@ -3858,6 +3858,66 @@ public:
         return identities;
     }
 
+    /// Loads source-file snapshots for a bounded set of exact output paths in one indexed SQLite query.
+    /// @param relative_paths Distinct normalized project-relative paths selected by the caller.
+    /// @return Matching source snapshots ordered by path and stable identity, capped at 500 rows.
+    [[nodiscard]] core::Result<std::vector<SourceFileIndexRecord>>
+    source_file_records_by_paths(std::span<const std::string> relative_paths) const {
+        constexpr std::size_t maximum_path_count{128U};
+        constexpr std::size_t maximum_result_count{500U};
+        if (relative_paths.size() > maximum_path_count ||
+            std::ranges::any_of(relative_paths, [](const auto& path) {
+                return path.empty() || path.size() > 4096U;
+            }) || std::set<std::string>(relative_paths.begin(), relative_paths.end()).size() != relative_paths.size())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Source-file path batch requires at most 128 distinct paths of 1..4096 bytes"));
+        if (relative_paths.empty())
+            return std::vector<SourceFileIndexRecord>{};
+
+        std::string sql{"WITH requested(relative_path) AS (VALUES "};
+        std::vector<std::string> values;
+        values.reserve(relative_paths.size() + 2U);
+        for (std::size_t index{}; index < relative_paths.size(); ++index) {
+            if (index != 0U)
+                sql.push_back(',');
+            sql += "(?)";
+            values.push_back(relative_paths[index]);
+        }
+        sql += ") SELECT s.source_id,s.relative_path,s.generation,s.project_revision,s.content_digest,"
+               "s.dependency_coverage,s.publication_state,s.artifact_metadata_json FROM source_file_state AS s "
+               "JOIN requested AS r ON r.relative_path=s.relative_path WHERE s.project_id=? "
+               "ORDER BY s.relative_path,s.source_id LIMIT ?;";
+        values.push_back(project_id_);
+        values.push_back(std::to_string(maximum_result_count + 1U));
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(sql, values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() > maximum_result_count)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Selected output paths resolve to more than 500 source-file records"));
+
+        std::vector<SourceFileIndexRecord> records;
+        records.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 8U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Source-file path lookup returned a malformed row"));
+            const auto generation = dependency_index_detail::parse_u64(row[2], "source generation");
+            const auto revision = dependency_index_detail::parse_u64(row[3], "source revision");
+            const auto coverage = parse_source_coverage(row[5]);
+            const auto metadata = dependency_index_detail::parse_artifact_metadata(row[7]);
+            if (!generation || !revision || !coverage || !metadata)
+                return std::unexpected(!generation ? generation.error() : !revision ? revision.error() :
+                                       !coverage ? coverage.error() : metadata.error());
+            records.push_back(SourceFileIndexRecord{core::SourceFileIdentity{row[0]}, row[1], *generation, *revision,
+                                                    row[4], *coverage, row[6] == "pending", *metadata});
+        }
+        return records;
+    }
+
     /// Loads durable function dependency snapshots for one bounded function batch without per-function queries.
     /// @param function_identities Stable identities already selected for one generated physical file.
     /// @return One coverage/dependency snapshot per found function, ordered by stable identity.

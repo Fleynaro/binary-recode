@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from recode_rpc_client.models._generated import (
     TaskQueueEnqueueFunctionsParams,
     TaskQueueEnqueueFunctionsResult,
+    TaskQueueRegenerateAllSourcesParams,
     TaskQueueRegenerateAllSourcesResult,
     TaskQueueStartDecompileAllResult,
     TaskQueueStatusResult,
@@ -37,6 +38,9 @@ class TaskQueueClient:
         """Start the bounded project-wide pass for missing or stale function artifacts."""
         return await self._client.rpc.task_queue.start_decompile_all()
 
-    async def regenerate_all_sources(self) -> TaskQueueRegenerateAllSourcesResult:
-        """Regenerate all materialized source and MASM files without scheduling decompilation."""
-        return await self._client.rpc.task_queue.regenerate_all_sources()
+    async def regenerate_all_sources(
+        self, params: TaskQueueRegenerateAllSourcesParams | None = None
+    ) -> TaskQueueRegenerateAllSourcesResult:
+        """Regenerate all or selected MASM artifacts without scheduling decompilation."""
+        request = params if params is not None else TaskQueueRegenerateAllSourcesParams()
+        return await self._client.rpc.task_queue.regenerate_all_sources(request)

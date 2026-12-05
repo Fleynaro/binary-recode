@@ -2478,6 +2478,29 @@ TEST(RuntimeDependencyIndex, MasmSectionPartsUseUnifiedSourceFileEntityEdgesAndM
     later_part.artifact_metadata = core::SourceFileArtifactMetadata{
         "masm_data_section_part", "region:rdata", "rdata", "ram", 0x4000U, 0x1800U, 0x2000U, 2U, 2U};
     ASSERT_TRUE((*opened)->publish_source_file_snapshot(later_part));
+    const std::array<std::string, 2U> selected_paths{"asm/rdata.asm", "asm/rdata_part_2.inc"};
+    const auto selected_records = (*opened)->source_file_records_by_paths(selected_paths);
+    ASSERT_TRUE(selected_records) << (selected_records ? "" : selected_records.error().message);
+    ASSERT_EQ(selected_records->size(), 2U);
+    EXPECT_EQ((*selected_records)[0].relative_path, "asm/rdata.asm");
+    EXPECT_EQ((*selected_records)[1].relative_path, "asm/rdata_part_2.inc");
+    EXPECT_EQ((*selected_records)[1].identity, later_part.source_identity);
+    auto query_connection = storage::SqliteConnection::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(query_connection) << (query_connection ? "" : query_connection.error().message);
+    const std::array<std::string, 4U> path_plan_parameters{
+        "asm/rdata.asm", "asm/rdata_part_2.inc", "project:masm-section-source-index", "501"};
+    const auto path_plan = (*query_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN WITH requested(relative_path) AS (VALUES (?),(?)) "
+        "SELECT s.source_id,s.relative_path FROM source_file_state AS s JOIN requested AS r "
+        "ON r.relative_path=s.relative_path WHERE s.project_id=? ORDER BY s.relative_path,s.source_id LIMIT ?;",
+        path_plan_parameters);
+    ASSERT_TRUE(path_plan) << (path_plan ? "" : path_plan.error().message);
+    std::string path_plan_text;
+    for (const auto& row : *path_plan)
+        for (const auto& cell : row)
+            path_plan_text.append(cell).push_back(' ');
+    EXPECT_NE(path_plan_text.find("source_file_state_path_lookup"), std::string::npos);
+    EXPECT_EQ(path_plan_text.find("SCAN source_file_state"), std::string::npos);
     const auto stale_parts = (*opened)->source_file_records_for_artifact_owner_after_part("region:rdata", 1U);
     ASSERT_TRUE(stale_parts) << (stale_parts ? "" : stale_parts.error().message);
     ASSERT_EQ(stale_parts->size(), 1U);
@@ -2489,8 +2512,6 @@ TEST(RuntimeDependencyIndex, MasmSectionPartsUseUnifiedSourceFileEntityEdgesAndM
         << (remaining_stale_parts ? "" : remaining_stale_parts.error().message);
     EXPECT_TRUE(remaining_stale_parts->empty());
 
-    auto query_connection = storage::SqliteConnection::open(directory.path() / "runtime.sqlite");
-    ASSERT_TRUE(query_connection) << (query_connection ? "" : query_connection.error().message);
     const std::array<std::string, 3> artifact_owner_plan_parameters{"project:masm-section-source-index",
                                                                     "region:rdata", "1"};
     const auto artifact_owner_plan = (*query_connection)->query_text_rows(

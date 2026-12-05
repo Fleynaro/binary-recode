@@ -31,6 +31,8 @@ struct PeRelocationCapture final {
     std::uint32_t image_size{};
     std::uint32_t resource_directory_rva{};
     std::uint32_t resource_directory_size{};
+    std::uint32_t tls_directory_rva{};
+    std::uint32_t tls_directory_structure_size{};
     std::uint32_t directory_rva{};
     std::uint32_t directory_size{};
     std::size_t entry_count{};
@@ -150,6 +152,7 @@ struct PeRelocationCapture final {
     const std::size_t directory_table_offset = pe32_plus ? 112U : 96U;
     constexpr std::size_t resource_directory_index{2U};
     constexpr std::size_t base_relocation_directory_index{5U};
+    constexpr std::size_t tls_directory_index{9U};
     if (optional_bytes.size() < directory_table_offset || optional_bytes.size() < directory_count_offset + 4U)
         return fail(core::Error::make(core::DiagnosticCode::projection_failure,
                                       "PE optional header does not contain the data-directory table"),
@@ -179,6 +182,38 @@ struct PeRelocationCapture final {
             return fail(core::Error::make(core::DiagnosticCode::projection_failure,
                                           "PE resource directory has an invalid mapped-image extent"),
                         "validate_resource_directory");
+    }
+    if (directory_count > tls_directory_index) {
+        const auto tls_entry_offset = directory_table_offset + tls_directory_index * 8U;
+        const auto tls_directory_rva = read_u32(optional_bytes, tls_entry_offset);
+        const auto tls_directory_size = read_u32(optional_bytes, tls_entry_offset + 4U);
+        const auto tls_structure_size = static_cast<std::uint32_t>(pe32_plus ? 40U : 24U);
+        if ((tls_directory_rva == 0U) != (tls_directory_size == 0U) ||
+            (tls_directory_rva != 0U &&
+             (tls_directory_rva >= capture.image_size || tls_directory_size < tls_structure_size ||
+              tls_directory_size > capture.image_size - tls_directory_rva ||
+              capture.image_base > std::numeric_limits<std::uint64_t>::max() - tls_directory_rva)))
+            return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                                          "PE TLS directory has an invalid mapped-image extent"),
+                        "validate_tls_directory");
+        if (tls_directory_rva != 0U) {
+            capture.tls_directory_rva = tls_directory_rva;
+            capture.tls_directory_structure_size = tls_structure_size;
+            const auto tls_address = core::Address{section_start.space, capture.image_base + tls_directory_rva};
+            const auto tls_end = core::Address{section_start.space,
+                                               tls_address.offset + tls_structure_size - 1U};
+            const auto tls_regions = provider.memory_regions_in_range(core::AddressRange{tls_address, tls_end}, 2U);
+            if (!tls_regions)
+                return fail(tls_regions.error(), "resolve_tls_directory_region");
+            const auto tls_region = std::ranges::find_if(*tls_regions, [&](const core::MemoryRegion& candidate) {
+                return candidate.range.contains(tls_address) && candidate.range.contains(tls_end);
+            });
+            if (tls_region == tls_regions->end() || !tls_region->initialized || !tls_region->file_backed ||
+                !tls_region->permissions.readable)
+                return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                                              "PE TLS directory is not fully contained in initialized file-backed memory"),
+                            "validate_tls_directory_region");
+        }
     }
     if (directory_count <= base_relocation_directory_index) {
         span.result("no_base_relocation_directory");
@@ -730,6 +765,37 @@ BackendSourceRpcService::regenerate_masm_data_section(
         input.pointer_size, stop);
     if (!pe_relocations)
         return fail(pe_relocations.error(), "capture_pe_base_relocations");
+    if (pe_relocations->tls_directory_structure_size != 0U) {
+        const core::Address tls_address{region.range.start.space,
+                                        pe_relocations->image_base + pe_relocations->tls_directory_rva};
+        if (region.range.contains(tls_address)) {
+            const auto tls_size = static_cast<std::uint64_t>(pe_relocations->tls_directory_structure_size);
+            if (!region.file_backed || tls_size == 0U || tls_size - 1U > region.range.end.offset - tls_address.offset)
+                return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                                              "PE TLS directory does not fit in one file-backed section"),
+                            "validate_tls_section_extent");
+            const auto tls_offset = tls_address.offset - region.range.start.offset;
+            if (tls_offset >= capture_range.start.offset - region.range.start.offset &&
+                tls_offset <= capture_range.end.offset - region.range.start.offset) {
+                if (tls_size - 1U > capture_range.end.offset - tls_address.offset)
+                    return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                  "MASM section chunk splits the PE TLS directory"),
+                                "validate_tls_part_extent");
+                constexpr std::string_view tls_link_name{"_tls_used"};
+                const auto conflicting_symbol = std::ranges::find_if(input.symbols, [](const auto& symbol) {
+                    return symbol.link_name == "_tls_used";
+                });
+                if (conflicting_symbol != input.symbols.end() && conflicting_symbol->offset != tls_offset)
+                    return fail(core::Error::make(core::DiagnosticCode::conflict,
+                                                  "PE TLS linker symbol conflicts with an existing section symbol"),
+                                "validate_tls_linker_symbol");
+                if (conflicting_symbol == input.symbols.end())
+                    input.symbols.push_back({tls_offset, std::string{tls_link_name},
+                                             data_sections::SymbolKind::linker, "PE TLS directory", {},
+                                             pe_relocations->tls_directory_structure_size, {}});
+            }
+        }
+    }
     const auto relocation_candidates = relocation_reference_candidates(
         project_provider, region, section_size, stop, *pe_relocations);
     if (!relocation_candidates)
