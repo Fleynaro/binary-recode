@@ -485,10 +485,9 @@ struct PeRelocationCapture final {
         return candidates;
     const auto directory_begin = capture.image_base + capture.exception_directory_rva;
     const auto directory_end = directory_begin + capture.exception_directory_size;
-    if (capture_range.start.offset >= directory_end || capture_range.end.offset < directory_begin)
+    const auto image_end = capture.image_base + capture.image_size;
+    if (capture_range.start.offset >= image_end || capture_range.end.offset < capture.image_base)
         return candidates;
-    const auto begin = std::max(directory_begin, capture_range.start.offset) - directory_begin;
-    const auto end = std::min(directory_end - 1U, capture_range.end.offset) - directory_begin + 1U;
     const data_sections::ByteReader reader = [&](std::uint64_t offset,
                                                  std::span<std::uint8_t> destination) -> core::Result<void> {
         const auto bytes = read_masm_image_bytes(provider,
@@ -498,23 +497,83 @@ struct PeRelocationCapture final {
         std::ranges::copy(bytes->view(), destination.begin());
         return {};
     };
-    const auto fields = data_sections::capture_runtime_function_rva_fields(
-        capture.exception_directory_size, capture.image_size, begin, end, reader, stop);
-    if (!fields)
-        return std::unexpected(fields.error());
-    candidates.reserve(fields->size());
-    for (const auto& field : *fields) {
-        std::optional<core::Address> range_begin;
-        std::optional<core::Address> range_end;
-        if (field.range_begin_rva)
-            range_begin = core::Address{region.range.start.space, capture.image_base + *field.range_begin_rva};
-        if (field.range_end_rva)
-            range_end = core::Address{region.range.start.space, capture.image_base + *field.range_end_rva};
-        candidates.push_back({directory_begin + field.field_offset - region.range.start.offset,
-            core::Address{region.range.start.space, capture.image_base + field.target_rva},
-            {}, {}, false, data_sections::ReferenceFieldEncoding{4U, data_sections::RelocationEncoding::image_relative},
-            range_begin, range_end});
+    const auto append_fields = [&](const auto& fields, std::uint64_t source_base) -> core::Result<void> {
+        for (const auto& field : fields) {
+            if (candidates.size() >= data_sections::maximum_reference_candidates)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                    "MASM exception reference capture exceeds its candidate budget"));
+            std::optional<core::Address> range_begin;
+            std::optional<core::Address> range_end;
+            if (field.range_begin_rva)
+                range_begin = core::Address{region.range.start.space, capture.image_base + *field.range_begin_rva};
+            if (field.range_end_rva)
+                range_end = core::Address{region.range.start.space, capture.image_base + *field.range_end_rva};
+            candidates.push_back({source_base + field.field_offset - region.range.start.offset,
+                core::Address{region.range.start.space, capture.image_base + field.target_rva},
+                {}, {}, false, data_sections::ReferenceFieldEncoding{4U, data_sections::RelocationEncoding::image_relative},
+                range_begin, range_end});
+        }
+        return {};
+    };
+    if (capture_range.start.offset < directory_end && capture_range.end.offset >= directory_begin) {
+        const auto begin = std::max(directory_begin, capture_range.start.offset) - directory_begin;
+        const auto end = std::min(directory_end - 1U, capture_range.end.offset) - directory_begin + 1U;
+        const auto fields = data_sections::capture_runtime_function_rva_fields(
+            capture.exception_directory_size, capture.image_size, begin, end, reader, stop);
+        if (!fields)
+            return std::unexpected(fields.error());
+        if (const auto appended = append_fields(*fields, directory_begin); !appended)
+            return std::unexpected(appended.error());
     }
+
+    // Follow unwind roots by RVA, not by section name: MSVC frequently merges .xdata into .rdata.
+    // Cache one mapped byte window, shared by dense sorted roots, and never read across a mapping
+    // boundary or assume the complete preferred-image extent is initialized.
+    std::optional<core::MemoryRegion> mapped;
+    std::vector<std::uint8_t> cached;
+    std::uint64_t cached_start{};
+    const data_sections::ByteReader read_image = [&](std::uint64_t rva,
+                                                     std::span<std::uint8_t> destination) -> core::Result<void> {
+        if (destination.empty() || rva >= capture.image_size || destination.size() > capture.image_size - rva)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                "AMD64 unwind metadata read exceeds the mapped image"));
+        const core::Address address{region.range.start.space, capture.image_base + rva};
+        const core::Address last{address.space, address.offset + destination.size() - 1U};
+        if (!mapped || !mapped->range.contains(address) || !mapped->range.contains(last)) {
+            const auto found = provider.memory_region_at(address);
+            if (!found)
+                return std::unexpected(found.error());
+            if (!*found || !(**found).initialized || !(**found).permissions.readable ||
+                !(**found).range.contains(last))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                    "AMD64 unwind metadata is not fully mapped in readable initialized memory"));
+            mapped = **found;
+            cached.clear();
+        }
+        if (rva < cached_start || rva - cached_start > cached.size() ||
+            destination.size() > cached.size() - static_cast<std::size_t>(rva - cached_start)) {
+            const auto available = std::min(image_end - address.offset,
+                                            mapped->range.end.offset - address.offset + 1U);
+            const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(available, 64U * 1024U));
+            const auto bytes = read_masm_image_bytes(provider, address, count, "PE unwind information");
+            if (!bytes)
+                return std::unexpected(bytes.error());
+            const auto view = bytes->view();
+            cached.assign(view.begin(), view.end());
+            cached_start = rva;
+        }
+        std::ranges::copy(std::span<const std::uint8_t>{cached}.subspan(
+            static_cast<std::size_t>(rva - cached_start), destination.size()), destination.begin());
+        return {};
+    };
+    const auto begin_rva = std::max(capture_range.start.offset, capture.image_base) - capture.image_base;
+    const auto end_rva = std::min(capture_range.end.offset, image_end - 1U) - capture.image_base + 1U;
+    const auto unwind_fields = data_sections::capture_unwind_rva_fields(
+        capture.exception_directory_size, capture.image_size, begin_rva, end_rva, reader, read_image, stop);
+    if (!unwind_fields)
+        return std::unexpected(unwind_fields.error());
+    if (const auto appended = append_fields(*unwind_fields, capture.image_base); !appended)
+        return std::unexpected(appended.error());
     return candidates;
 }
 

@@ -104,6 +104,67 @@ TEST(MasmDataSectionMaterialization, CapturesAmd64RuntimeFunctionFieldsWithExclu
     EXPECT_FALSE(data_sections::capture_runtime_function_rva_fields(directory.size() - 1U, 0x5000U, 0U, 12U, reader));
 }
 
+TEST(MasmDataSectionMaterialization, CapturesUnwindHandlerAfterAlignedSlotArrayAndFollowsChains) {
+    // The top-level record points to a chained unwind record. Its primary unwind
+    // information is not a top-level directory root, and has an odd slot count.
+    const std::array<std::uint8_t, 12U> directory{
+        0x00U, 0x10U, 0U, 0U, 0x30U, 0x10U, 0U, 0U, 0x00U, 0x20U, 0U, 0U};
+    std::vector<std::uint8_t> image(0x5000U);
+    const auto write_dword = [&](std::size_t offset, std::uint32_t value) {
+        for (std::size_t i{}; i < 4U; ++i)
+            image[offset + i] = static_cast<std::uint8_t>(value >> (8U * i));
+    };
+    image[0x2000U] = 0x21U; // Version 1, UNW_FLAG_CHAININFO.
+    image[0x2002U] = 2U;
+    write_dword(0x2008U, 0x1100U);
+    write_dword(0x200CU, 0x1120U);
+    write_dword(0x2010U, 0x3000U);
+    image[0x3000U] = 0x09U; // Version 1, UNW_FLAG_EHANDLER.
+    image[0x3001U] = 5U;
+    image[0x3002U] = 1U;   // One real slot plus one alignment slot.
+    write_dword(0x3008U, 0x1200U);
+    const data_sections::ByteReader directory_reader =
+        [&](std::uint64_t offset, std::span<std::uint8_t> out) -> core::Result<void> {
+            std::ranges::copy(std::span{directory}.subspan(static_cast<std::size_t>(offset), out.size()), out.begin());
+            return {};
+        };
+    const data_sections::ByteReader image_reader =
+        [&](std::uint64_t offset, std::span<std::uint8_t> out) -> core::Result<void> {
+            std::ranges::copy(std::span{image}.subspan(static_cast<std::size_t>(offset), out.size()), out.begin());
+            return {};
+        };
+    const auto captured = data_sections::capture_unwind_rva_fields(
+        directory.size(), static_cast<std::uint32_t>(image.size()), 0x2000U, 0x4000U,
+        directory_reader, image_reader);
+    ASSERT_TRUE(captured);
+    ASSERT_EQ(captured->size(), 4U);
+    EXPECT_EQ((*captured)[0].field_offset, 0x2008U);
+    EXPECT_EQ((*captured)[0].range_end_rva, 0x1120U);
+    EXPECT_EQ((*captured)[1].range_begin_rva, 0x1100U);
+    EXPECT_EQ((*captured)[2].target_rva, 0x3000U);
+    EXPECT_EQ((*captured)[3].field_offset, 0x3008U);
+    EXPECT_EQ((*captured)[3].target_rva, 0x1200U);
+    const auto primary = data_sections::capture_unwind_rva_fields(
+        directory.size(), static_cast<std::uint32_t>(image.size()), 0x3000U, 0x4000U,
+        directory_reader, image_reader);
+    ASSERT_TRUE(primary);
+    ASSERT_EQ(primary->size(), 1U); // Follow a chain even when its root is outside this chunk.
+    EXPECT_EQ(primary->front().field_offset, 0x3008U);
+
+    EXPECT_FALSE(data_sections::capture_unwind_rva_fields(
+        directory.size(), static_cast<std::uint32_t>(image.size()), 0x3009U, 0x4000U,
+        directory_reader, image_reader));
+    image[0x3000U] = 0x29U; // CHAININFO and EHANDLER are mutually exclusive.
+    EXPECT_FALSE(data_sections::capture_unwind_info_references(0x3000U, 0x5000U, image_reader));
+    image[0x3000U] = 0x21U;
+    write_dword(0x3008U, 0x1100U);
+    write_dword(0x300CU, 0x1120U);
+    write_dword(0x3010U, 0x2000U); // Cycle back to the first record.
+    EXPECT_FALSE(data_sections::capture_unwind_rva_fields(
+        directory.size(), static_cast<std::uint32_t>(image.size()), 0x2000U, 0x4000U,
+        directory_reader, image_reader));
+}
+
 TEST(MasmDataSectionMaterialization, CapturesResourceLeafRvaFieldsWithoutReadingPayloads) {
     std::array<std::uint8_t, 64U> directory{};
     directory[14U] = 1U; // Root has one ID entry.
