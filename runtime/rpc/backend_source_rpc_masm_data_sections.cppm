@@ -1431,6 +1431,8 @@ BackendSourceRpcService::regenerate_masm_data_section(
             global.name, global.namespace_name, global.id, source_text_context.source_namespace_name);
         const auto linkage = context_.materialization_service->resolve_global_linkage(
             core::SourceMaterializationGlobalLinkageRequest{id, qualified_name, global.type_id, {}, {}, false}, types);
+        if (!linkage && linkage.error().code == core::DiagnosticCode::unsupported)
+            continue; // Raw section bytes and section-relative relocations preserve opaque local data exactly.
         if (!linkage || linkage->link_name.empty())
             return fail(linkage ? core::Error::make(core::DiagnosticCode::unsupported,
                                                     "Structured global linkage is empty for " + id)

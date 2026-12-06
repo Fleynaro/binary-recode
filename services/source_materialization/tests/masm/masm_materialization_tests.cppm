@@ -1679,6 +1679,24 @@ TEST(MasmReferenceResolver, TreatsImportedLabelsAsImportAddressTableSymbols) {
     imported_label.source = core::SymbolSource::analysis;
     EXPECT_FALSE(masm::references::is_import_symbol(imported_label));
     EXPECT_FALSE(masm::references::import_symbol_link_name(imported_label));
+
+    imported_label.kind = core::SymbolKind::data;
+    imported_label.name = "vftable";
+    imported_label.source = core::SymbolSource::import;
+    EXPECT_FALSE(masm::references::is_import_symbol(imported_label));
+    EXPECT_FALSE(masm::references::import_symbol_link_name(imported_label));
+
+    imported_label.name = "__imp__tls_index";
+    EXPECT_TRUE(masm::references::is_import_symbol(imported_label));
+    const auto explicit_import_link_name = masm::references::import_symbol_link_name(imported_label);
+    ASSERT_TRUE(explicit_import_link_name);
+    EXPECT_EQ(*explicit_import_link_name, "__imp__tls_index");
+
+    imported_label.kind = core::SymbolKind::external;
+    imported_label.name = "WriteFile";
+    const auto external_import_link_name = masm::references::import_symbol_link_name(imported_label);
+    ASSERT_TRUE(external_import_link_name);
+    EXPECT_EQ(*external_import_link_name, "__imp_WriteFile");
 }
 
 TEST(MsvcNameMangler, ResolvesRecoveredBuiltinAliasesAndPdbVoidPointerForFunctionParameters) {

@@ -440,6 +440,8 @@ void BackendSourceRpcService::publish_masm_companion(std::string_view source_fil
             const core::SourceMaterializationGlobalLinkageRequest request{
                 candidate.id, qualified_name, candidate.symbol.type_id, {}, {}, false};
             const auto linkage = context_.materialization_service->resolve_global_linkage(request, types);
+            if (!linkage && linkage.error().code == core::DiagnosticCode::unsupported)
+                continue; // Section-relative references remain available when an opaque local global cannot be mangled.
             if (!linkage || linkage->link_name.empty())
                 throw RpcError{-32001, "Unable to resolve structured MASM global linker identity for " +
                                            candidate.id + ": " +
@@ -2232,6 +2234,8 @@ void BackendSourceRpcService::publish_masm_companion(std::string_view source_fil
         const core::SourceMaterializationGlobalLinkageRequest request{
             id, qualified_name, global.type_id, {}, {}, false};
         const auto linkage = context_.materialization_service->resolve_global_linkage(request, types);
+        if (!linkage && linkage.error().code == core::DiagnosticCode::unsupported)
+            continue; // Unnamed local data still resolves through its containing PE section and exact address.
         if (!linkage || linkage->link_name.empty())
             throw RpcError{-32001, "Unable to resolve structured MASM global linker identity for " + id + ": " +
                                        (linkage ? std::string{"the materializer returned an empty name"}

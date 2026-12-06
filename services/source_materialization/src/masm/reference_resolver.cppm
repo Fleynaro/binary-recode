@@ -12,9 +12,13 @@ import recode.source_materialization.masm.data_sections;
 
 export namespace recode::source_materialization::masm::references {
 
-/// Identifies imported project symbols, including import labels whose normalized kind is not `external`.
+/// Identifies linker imports without mistaking imported symbol-name provenance for PE import-table membership.
 [[nodiscard]] inline bool is_import_symbol(const core::Symbol& symbol) noexcept {
-    return symbol.source == core::SymbolSource::import && !symbol.name.empty();
+    if (symbol.source != core::SymbolSource::import || symbol.name.empty())
+        return false;
+    if (symbol.name.starts_with("__imp_"))
+        return true;
+    return symbol.kind == core::SymbolKind::external || symbol.kind == core::SymbolKind::label;
 }
 
 /// Returns the MSVC import-address-table symbol for a structured imported symbol identity.
