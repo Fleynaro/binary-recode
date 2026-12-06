@@ -632,11 +632,19 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     auto functions = std::move(*selected_functions);
 
     auto function_linkages = source_file.function_linkages;
-    if (function_linkages.empty()) {
+    if (function_linkages.empty() && !source_file.assembly_only) {
         const auto persisted = project_provider.source_file_function_linkages(source_file.source_identity);
         if (!persisted)
             throw RpcError{-32001, "Unable to read generated function linker metadata: " + persisted.error().message};
         function_linkages = *persisted;
+    }
+    if (source_file.assembly_only) {
+        // No C++ source or ABI declaration is emitted in this mode. Use deterministic private procedure labels
+        // derived from analyzed function entry addresses so references remain local to each assembly object.
+        function_linkages.reserve(functions.size());
+        for (const auto& function : functions)
+            function_linkages.push_back({function.key.entity.value(), {},
+                                         masm::local_function_link_name(function.key.entry, "function-asm"), false, {}});
     }
     telemetry::Span masm_span{"source.file.masm", telemetry::current_operation_id(),
                               telemetry::SpanKind::internal, "source"};
@@ -914,6 +922,11 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     link_names_by_entity.reserve(input.functions.size());
     for (const auto& function : input.functions)
         link_names_by_entity.emplace(function.entity_id, function.msvc_link_name);
+    if (source_file.assembly_only)
+        for (auto& function : input.functions) {
+            function.public_definition = false;
+            function.emit_private_definition = true;
+        }
     linker_identity_span->attribute("recode.source.masm.type_closure_count", static_cast<std::int64_t>(types.size()));
     linker_identity_span->attribute("recode.source.masm.function_link_name_count",
                                     static_cast<std::int64_t>(input.functions.size()));
@@ -2108,7 +2121,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     referenced_linkage_span.attribute("recode.source.masm.referenced_function_count",
                                       static_cast<std::int64_t>(referenced_function_ids.size()));
     constexpr std::size_t function_linkage_batch_size{500U};
-    for (std::size_t offset{}; offset < referenced_function_ids.size(); offset += function_linkage_batch_size) {
+    for (std::size_t offset{}; !source_file.assembly_only && offset < referenced_function_ids.size();
+         offset += function_linkage_batch_size) {
         const auto count = std::min(function_linkage_batch_size, referenced_function_ids.size() - offset);
         const auto linkages = project_provider.source_function_linkages(
             std::span<const std::string>{referenced_function_ids}.subspan(offset, count));
@@ -2123,6 +2137,11 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             link_names_by_entity.insert_or_assign(linkage.function_id, linkage.link_name);
         }
     }
+    if (source_file.assembly_only)
+        for (const auto& function : referenced_functions)
+            if (!function.external && !function.body.ranges().empty())
+                link_names_by_entity.try_emplace(function.key.entity.value(),
+                    masm::local_function_link_name(function.key.entry, "function-asm"));
     std::vector<std::string> missing_function_linkages;
     for (const auto& function_id : referenced_function_ids)
         if (!link_names_by_entity.contains(function_id))

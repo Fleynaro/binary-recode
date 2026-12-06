@@ -3821,6 +3821,23 @@ TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndHistory
     EXPECT_TRUE(status.at("counts").find("pending") != nullptr);
     EXPECT_TRUE(status.at("counts").find("running") != nullptr);
 
+    const auto indexing_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    auto indexing_status = status;
+    while ((!indexing_status.at("backfill").at("enumerationComplete").boolean() ||
+            !indexing_status.at("decompilationWork").at("ready").boolean()) &&
+           std::chrono::steady_clock::now() < indexing_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        indexing_status = service().handle("taskQueue/status", object({}));
+    }
+    ASSERT_TRUE(indexing_status.at("backfill").at("enumerationComplete").boolean())
+        << "Function indexing must finish before full function assembly can be queued";
+    ASSERT_TRUE(indexing_status.at("decompilationWork").at("ready").boolean())
+        << "Function coverage must be reconciled before full function assembly can be queued";
+    const auto function_assembly =
+        service().handle("taskQueue/regenerateAllFunctionAssembly", object({}));
+    EXPECT_EQ(function_assembly.at("queue").string(), "decompilation");
+    EXPECT_GT(function_assembly.at("taskId").integer(), 0);
+
     const auto task_page = service().handle("taskQueue/list", object({{"limit", std::int64_t{2}}}));
     EXPECT_EQ(task_page.at("queue").string(), "decompilation");
     ASSERT_TRUE(task_page.at("tasks").is_array());

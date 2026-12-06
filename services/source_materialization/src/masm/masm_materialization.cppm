@@ -41,6 +41,8 @@ struct Function final {
     std::vector<Instruction> instructions;
     /// Public source definitions participate in the MSVC link-name ABI; captured private code remains local to this object.
     bool public_definition{true};
+    /// Emits this private body even when no captured operand references it (for function-only assembly artifacts).
+    bool emit_private_definition{};
 };
 
 /// One source-owned global whose definition must be present in an assembly-only build.
@@ -1863,6 +1865,9 @@ public:
             if (!function.public_definition && used_operand_symbols.emplace(function.msvc_link_name).second)
                 pending_private_functions.push_back(std::addressof(function));
         };
+        for (const auto& function : input.functions)
+            if (!function.public_definition && function.emit_private_definition)
+                retain_private_function(function);
         const auto retain_instruction_targets = [&](const Function& function) {
             for (const auto& instruction : function.instructions) {
                 for (const auto& reference : instruction.references) {

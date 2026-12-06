@@ -6766,6 +6766,7 @@
             "taskQueue/status",
             "taskQueue/startDecompileAll",
             "taskQueue/regenerateAllSources",
+            "taskQueue/regenerateAllFunctionAssembly",
             "taskQueue/control",
             "taskQueue/runs",
             "taskQueue/enqueueFunctions",
@@ -10012,7 +10013,7 @@
       ],
       "type": "object"
     },
-    "task_queue_regenerate_all_sources_result": {
+    "task_queue_regenerate_all_function_assembly_result": {
       "additionalProperties": false,
       "properties": {
         "coalesced": {
@@ -10042,27 +10043,34 @@
       ],
       "type": "object"
     },
-    "task_queue_regenerate_all_sources_params": {
+    "task_queue_regenerate_all_sources_result": {
       "additionalProperties": false,
       "properties": {
-        "masmOnly": {
-          "default": false,
-          "description": "Regenerate only function MASM companions and PE-section MASM artifacts; do not republish .h or .cpp files. Required when sourcePaths is supplied.",
-          "type": "boolean"
+        "coalesced": {
+          "enum": [
+            false,
+            true
+          ]
         },
-        "sourcePaths": {
-          "description": "Optional exact paths under recode/functions/*.asm or recode/asm/*.asm/.inc. Requires masmOnly: true and selects at most 128 indexed outputs.",
-          "items": {
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
-          "maxItems": 128,
-          "minItems": 1,
-          "type": "array",
-          "uniqueItems": true
+        "newRun": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "queue": {
+          "type": "string"
+        },
+        "taskId": {
+          "type": "integer"
         }
       },
+      "required": [
+        "queue",
+        "taskId",
+        "coalesced",
+        "newRun"
+      ],
       "type": "object"
     },
     "task_queue_run": {
@@ -15067,12 +15075,12 @@
     },
     {
       "documentation": {
-        "behavior": "Starts or reuses a durable source-only regeneration coordinator and returns `{ queue, taskId, coalesced, newRun }`. It consumes persisted native function results without scheduling `decompile_function` work. By default it regenerates shared `types/` and `globals/` headers, all function-owned `.h`/`.cpp` files and MASM companions, and all eligible PE-section `.asm`/`.inc` parts. With `masmOnly: true`, it skips `.h`/`.cpp` publication and regenerates only function MASM companions and PE-section MASM parts. `sourcePaths` optionally selects at most 128 exact paths under `recode/functions/` (`.asm`) or `recode/asm/` (`.asm`/`.inc`) and requires `masmOnly: true`; selected paths are resolved through one bounded SQLite path-index query and queued through the durable coordinator. Both modes use bounded indexed pages and wait for child publishers before completion; control the background operation with `taskQueue/control`.",
-        "parameters": "`{ masmOnly?: boolean, sourcePaths?: string[] }`; `masmOnly` defaults to `false`; `sourcePaths` requires `masmOnly: true`."
+        "behavior": "Starts or reuses a durable source-only regeneration coordinator and returns `{ queue, taskId, coalesced, newRun }`. It consumes persisted native function results without scheduling `decompile_function` work. By default it regenerates shared `types/` and `globals/` headers, function-owned `.h`/`.cpp` files and MASM companions, and eligible PE-section `.asm`/`.inc` parts. With `masmOnly: true` and no `sourcePaths`, it regenerates all function MASM companions and PE-section MASM parts while skipping `.h`/`.cpp` publication. With `sourcePaths`, it regenerates only those indexed function companions or selected PE-section parts. Target selection uses one bounded SQLite lookup through `source_file_state_path_lookup` and returns after durable task admission; selected work is bounded by the 128 paths and 500 owner records. Full modes use bounded indexed pages and wait for child publishers; control the operation with `taskQueue/control`.",
+        "parameters": "Optional `{ masmOnly?: boolean, sourcePaths?: string[] }`; `masmOnly` defaults to `false`. `sourcePaths` requires `masmOnly: true`, contains 1–128 normalized paths under `recode/functions/` (`.asm`) or `recode/asm/` (`.asm`/`.inc`), and may omit the `recode/` prefix."
       },
       "method": "taskQueue/regenerateAllSources",
       "params": {
-        "$ref": "#/$defs/task_queue_regenerate_all_sources_params"
+        "$ref": "#/$defs/debug_capabilities_params"
       },
       "path": [
         "task_queue",
@@ -15084,7 +15092,24 @@
     },
     {
       "documentation": {
-        "behavior": "Updated stable-task lifecycle and progress. Restart creates a new execution run beneath the same task row. The all-functions `source_refresh` coordinator runs the required `decompile_function` phase first; `taskQueue/regenerateAllSources` consumes existing native artifacts and skips that phase. Both regenerate deduplicated physical files in bounded pages. A retry preserves failed file identities and reuses completed same-generation file tasks. Function or file failures remain visible in task status and may produce a partial result.",
+        "behavior": "Starts or reuses a durable queued coordinator and returns `{ queue, taskId, coalesced, newRun }`. It reads existing function artifacts and regenerates only function-owned MASM `.asm` companions in their normal `recode/functions/...` folders. It does not decompile functions, publish `.h`/`.cpp`, or generate PE-section `.asm`/`.inc` artifacts. Admission reads indexed coverage and enqueues one coordinator; execution pages the indexed source-file worklist and waits for bounded child companion tasks, so request latency does not scale with project function count. Control the operation with `taskQueue/control`.",
+        "parameters": "`{}`"
+      },
+      "method": "taskQueue/regenerateAllFunctionAssembly",
+      "params": {
+        "$ref": "#/$defs/debug_capabilities_params"
+      },
+      "path": [
+        "task_queue",
+        "regenerate_all_function_assembly"
+      ],
+      "result": {
+        "$ref": "#/$defs/task_queue_regenerate_all_function_assembly_result"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "Updated stable-task lifecycle and progress. Restart creates a new execution run beneath the same task row. The all-functions `source_refresh` coordinator runs the required `decompile_function` phase first; source-only regeneration commands consume existing native artifacts and skip that phase. They regenerate deduplicated physical files in bounded pages. A retry preserves failed file identities and reuses completed same-generation file tasks. Function or file failures remain visible in task status and may produce a partial result.",
         "parameters": "`{ taskId, action }`; `action` is `pause`, `resume`, `stop`, or `restart`."
       },
       "method": "taskQueue/control",

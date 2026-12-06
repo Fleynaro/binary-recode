@@ -798,6 +798,8 @@ public:
             return TaskQueueRpcService{project_state_.facade}.start_decompile_all(params);
         if (method == "taskQueue/regenerateAllSources")
             return TaskQueueRpcService{project_state_.facade}.regenerate_all_sources(params);
+        if (method == "taskQueue/regenerateAllFunctionAssembly")
+            return TaskQueueRpcService{project_state_.facade}.regenerate_all_function_assembly(params);
         if (method == "taskQueue/control")
             return TaskQueueRpcService{project_state_.facade}.control(params);
         if (method == "taskQueue/runs")

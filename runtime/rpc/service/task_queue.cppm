@@ -228,6 +228,25 @@ public:
                        {"coalesced", result->coalesced}, {"newRun", result->new_run}});
     }
 
+    /// Starts or reuses queued generation of every function `.asm` companion from persisted artifacts.
+    [[nodiscard]] JsonValue regenerate_all_function_assembly(const JsonValue& params) const {
+        static_cast<void>(params);
+        const auto facade = require_facade();
+        telemetry::Span span{"rpc.task_queue.regenerate_all_function_assembly", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        const auto result = facade->regenerate_all_function_assembly();
+        if (!result) {
+            span.fail(result.error(), "start_function_assembly_regeneration");
+            throw RpcError{-32000, result.error().message};
+        }
+        span.attribute("recode.task.id", result->task_id);
+        span.attribute("recode.task_queue.coalesced", result->coalesced);
+        span.attribute("recode.task_queue.new_run", result->new_run);
+        span.result("started");
+        return object({{"queue", "decompilation"}, {"taskId", result->task_id},
+                       {"coalesced", result->coalesced}, {"newRun", result->new_run}});
+    }
+
     /// Applies pause, resume, stop, or restart to one stable task identity.
     [[nodiscard]] JsonValue control(const JsonValue& params) const {
         const auto facade = require_facade();

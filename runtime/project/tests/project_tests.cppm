@@ -2487,6 +2487,57 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitFullSourceRegeneration)
               section_publications_before_masm_only)
         << "MASM-only regeneration must rebuild the PE-section .asm/.inc parts";
 
+    const auto source_publications_before_function_asm = source_file_publication_count.load(std::memory_order_acquire);
+    const auto cpp_publications_before_function_asm = cpp_source_publication_count.load(std::memory_order_acquire);
+    const auto companion_publications_before_function_asm =
+        masm_companion_publication_count.load(std::memory_order_acquire);
+    const auto section_publications_before_function_asm =
+        masm_section_part_publication_count.load(std::memory_order_acquire);
+    const auto function_asm_started = session->start_full_source_regeneration(false, true);
+    ASSERT_TRUE(function_asm_started) << (function_asm_started ? "" : function_asm_started.error().message);
+    const auto find_function_asm_regeneration = [&] {
+        return session->runtime_task_queue()->find_task(
+            "decompilation", "source_refresh", R"({"scope":"all_function_asm_artifacts"})",
+            "all_function_asm_artifacts");
+    };
+    bool function_asm_completed{};
+    std::string function_asm_failure;
+    const auto function_asm_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    while (!function_asm_completed && std::chrono::steady_clock::now() < function_asm_deadline) {
+        const auto current = find_function_asm_regeneration();
+        ASSERT_TRUE(current) << (current ? "" : current.error().message);
+        if (current->has_value()) {
+            const auto& record = current->value();
+            if (record.status == "failed") {
+                function_asm_failure = record.result_key + ": " + record.last_error;
+                break;
+            }
+            function_asm_completed = record.status == "completed" &&
+                                     record.result_key == "all_function_asm_artifacts_complete";
+        }
+        if (!function_asm_completed)
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    ASSERT_TRUE(function_asm_completed)
+        << "Function assembly regeneration must settle its function companions without section work; task="
+        << function_asm_failure;
+    EXPECT_EQ(source_file_publication_count.load(std::memory_order_acquire),
+              source_publications_before_function_asm)
+        << "Function assembly regeneration must not republish any .h or .cpp source file";
+    EXPECT_EQ(cpp_source_publication_count.load(std::memory_order_acquire), cpp_publications_before_function_asm);
+    EXPECT_EQ(masm_companion_publication_count.load(std::memory_order_acquire),
+              companion_publications_before_function_asm + local_function_count)
+        << "Function assembly regeneration must publish one companion per existing function implementation";
+    EXPECT_EQ(masm_section_part_publication_count.load(std::memory_order_acquire),
+              section_publications_before_function_asm)
+        << "Function assembly regeneration must not schedule PE-section artifacts";
+    const auto unexpected_function_asm_decompilation_tasks = session->runtime_task_page(
+        0, 500U, std::nullopt, std::nullopt, std::nullopt, "decompile_function");
+    ASSERT_TRUE(unexpected_function_asm_decompilation_tasks)
+        << (unexpected_function_asm_decompilation_tasks ? "" : unexpected_function_asm_decompilation_tasks.error().message);
+    EXPECT_TRUE(unexpected_function_asm_decompilation_tasks->empty())
+        << "Function assembly regeneration must not queue native decompilation";
+
     const auto targeted_revision = session->query()->current_revision().value;
     const core::SourceFileIdentity targeted_function_identity{"test-function-implementation:targeted.cpp"};
     core::SourceMaterializedFile targeted_function_file;

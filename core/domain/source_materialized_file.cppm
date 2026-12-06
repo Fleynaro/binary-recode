@@ -19,6 +19,8 @@ struct SourceMaterializedFile final {
     std::string relative_path;
     /// Header or implementation role validated against the file extension.
     GeneratedSourceFileKind file_kind{GeneratedSourceFileKind::header};
+    /// Builds a function-only MASM companion from analyzed snapshots when no C++ file was materialized.
+    bool assembly_only{};
     /// Monotonic generation expected by the publisher.
     std::uint64_t generation{};
     /// Project revision represented by the file's captured inputs.

@@ -1464,6 +1464,8 @@ struct DecompileAllFunctionsTask final {
     bool source_only{};
     /// Full-regeneration mode that republishes only MASM companions and PE-section artifacts.
     bool masm_only{};
+    /// Full-regeneration mode that republishes only function MASM companions, excluding PE-section artifacts.
+    bool function_asm_only{};
     bool function_scan_complete{};
     /// Cursor for the bounded pass that prepares files for already-current artifacts too.
     std::string source_layout_cursor;
@@ -1757,6 +1759,11 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
     return masm_only ? R"({"scope":"all_masm_artifacts"})" : R"({"scope":"all_source_artifacts"})";
 }
 
+/// Identifies a full function-only assembly regeneration that consumes persisted native function artifacts.
+[[nodiscard]] std::string serialize_function_asm_regeneration_parameters() {
+    return R"({"scope":"all_function_asm_artifacts"})";
+}
+
 /// Gives each distinct impact generation its own stable task identity while coalescing exact duplicate admissions.
 [[nodiscard]] std::string serialize_source_refresh_impact_parameters(std::string_view generation) {
     return nlohmann::json{{"generation", generation}, {"scope", "impact"}}.dump();
@@ -1793,6 +1800,7 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
                           {"forceAll", task.force_all},
                           {"sourceOnly", task.source_only},
                           {"masmOnly", task.masm_only},
+                          {"functionAsmOnly", task.function_asm_only},
                           {"functionScanComplete", task.function_scan_complete},
                           {"sourceLayoutCursor", task.source_layout_cursor},
                           {"sourceLayoutScanComplete", task.source_layout_scan_complete},
@@ -1860,6 +1868,11 @@ decompile_function_input_fingerprints(Query& query, std::span<const std::string>
         if (!json["masmOnly"].is_boolean())
             return std::nullopt;
         task.masm_only = json["masmOnly"].get<bool>();
+    }
+    if (json.contains("functionAsmOnly")) {
+        if (!json["functionAsmOnly"].is_boolean())
+            return std::nullopt;
+        task.function_asm_only = json["functionAsmOnly"].get<bool>();
     }
     task.function_scan_complete = json["functionScanComplete"].get<bool>();
     task.source_layout_cursor = json["sourceLayoutCursor"].get<std::string>();
@@ -4593,15 +4606,21 @@ public:
     }
 
     /// Regenerates every physical source/MASM artifact from persisted native results without queuing decompilation.
-    [[nodiscard]] core::Result<task_queue::EnqueueResult> start_full_source_regeneration(bool masm_only = false) {
+    [[nodiscard]] core::Result<task_queue::EnqueueResult> start_full_source_regeneration(
+        bool masm_only = false, bool function_asm_only = false) {
         if (!task_queue_ || !dependency_index_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Project task queue or decompilation index is unavailable"));
-        if ((!masm_only && !source_regeneration_enabled()) || !masm_companion_regeneration_enabled() ||
-            !masm_data_section_regeneration_enabled())
+        if (masm_only && function_asm_only)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "MASM-only and function-assembly-only modes are mutually exclusive"));
+        if (((!masm_only && !function_asm_only) && !source_regeneration_enabled()) ||
+            !masm_companion_regeneration_enabled() ||
+            (!function_asm_only && !masm_data_section_regeneration_enabled()))
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable,
-                masm_only ? "MASM-only regeneration requires MASM companion and PE section publishers"
+                function_asm_only ? "Function assembly regeneration requires the MASM companion publisher"
+                : masm_only ? "MASM-only regeneration requires MASM companion and PE section publishers"
                           : "Full source regeneration requires C++, MASM companion and PE section publishers"));
         const auto backfill = dependency_index_->backfill_progress();
         if (!backfill)
@@ -4622,24 +4641,31 @@ public:
         initial.total_functions = summary->eligible_functions;
         initial.function_scan_complete = true;
         initial.source_only = true;
-        initial.masm_only = masm_only;
-        initial.source_files_complete = masm_only;
+        initial.masm_only = masm_only || function_asm_only;
+        initial.function_asm_only = function_asm_only;
+        initial.source_files_complete = initial.masm_only;
         const auto initial_payload = project_session_detail::serialize_decompile_all_task(initial);
         const auto revision = query->current_revision().value;
+        const auto task_scope = function_asm_only
+                                    ? project_session_detail::serialize_function_asm_regeneration_parameters()
+                                    : project_session_detail::serialize_full_source_regeneration_parameters(masm_only);
         const task_queue::TaskRequest request{
             .queue_name = "decompilation",
             .task_kind = "source_refresh",
-            .deduplication_key = masm_only ? "all_masm_artifacts" : "all_source_artifacts",
+            .deduplication_key = function_asm_only ? "all_function_asm_artifacts"
+                                                   : masm_only ? "all_masm_artifacts" : "all_source_artifacts",
             .payload_json = initial_payload,
             .input_fingerprint = std::to_string(revision) +
-                                 (masm_only ? ";masm-only-full-regeneration" : ";source-only-full-regeneration"),
+                                 (function_asm_only ? ";function-asm-only-full-regeneration"
+                                  : masm_only ? ";masm-only-full-regeneration" : ";source-only-full-regeneration"),
             .requested_revision = revision,
             .priority = project_session_detail::project_decompile_all_priority,
-            .parameters_json = project_session_detail::serialize_full_source_regeneration_parameters(masm_only),
+            .parameters_json = task_scope,
             .persistent = true,
             .restart_if_terminal = true,
             .restart_payload_json = initial_payload,
-            .task_name = masm_only ? "Regenerate all MASM artifacts" : "Regenerate all source and MASM artifacts"};
+            .task_name = function_asm_only ? "Regenerate all function assembly"
+                         : masm_only ? "Regenerate all MASM artifacts" : "Regenerate all source and MASM artifacts"};
         const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
         if (!enqueued)
             return std::unexpected(enqueued.error());
@@ -6687,9 +6713,13 @@ private:
             task.parameters_json == project_session_detail::serialize_full_source_regeneration_parameters(false);
         const auto masm_only_scope =
             task.parameters_json == project_session_detail::serialize_full_source_regeneration_parameters(true);
-        const auto source_only_scope = all_source_artifacts_scope || masm_only_scope;
+        const auto function_asm_only_scope =
+            task.parameters_json == project_session_detail::serialize_function_asm_regeneration_parameters();
+        const auto source_only_scope = all_source_artifacts_scope || masm_only_scope || function_asm_only_scope;
         if (task.task_kind != "source_refresh" || (!all_functions_scope && !source_only_scope) ||
-            (parsed && parsed->source_only != source_only_scope) || (parsed && parsed->masm_only != masm_only_scope) ||
+            (parsed && parsed->source_only != source_only_scope) ||
+            (parsed && parsed->masm_only != (masm_only_scope || function_asm_only_scope)) ||
+            (parsed && parsed->function_asm_only != function_asm_only_scope) ||
             task.function_identity.size() != 0U || !task.persistent ||
             !parsed)
             return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
@@ -7013,7 +7043,10 @@ private:
             auto query = projection_->pinned_snapshot();
             if (!query || query->current_revision().value != state.project_revision)
                 return yield_decompile_all_task(task, state, std::chrono::milliseconds{100});
-            if (layout_preparer && !state.masm_only) {
+            // Function-only ASM regeneration needs stable function-to-file membership so each queued companion
+            // can keep the normal generated-source path. Preparing that indexed layout is metadata-only: the
+            // function companion lane publishes the .asm file and never invokes the .h/.cpp source publisher.
+            if (layout_preparer && (!state.masm_only || state.function_asm_only)) {
                 constexpr auto layout_batch_size = core::contracts::maximum_function_snapshot_identity_batch_size;
                 for (std::size_t offset{}; offset < function_ids.size(); offset += layout_batch_size) {
                     if (stop.stop_requested())
@@ -7246,6 +7279,13 @@ private:
             span.attribute("recode.source_refresh.shared_headers_queued", true);
             span.result("project_headers_enqueued");
             return yield_decompile_all_task(task, state, std::chrono::milliseconds{0});
+        }
+        if (state.function_asm_only) {
+            span.result("function_assembly_complete");
+            return task_queue::TaskHandlerResult{
+                state.failed_source_files == 0U ? "all_function_asm_artifacts_complete"
+                                                : "all_function_asm_artifacts_partial",
+                false};
         }
         if (!state.masm_sections_enqueued) {
             const auto queued = enqueue_masm_data_section_inventory_refresh(
@@ -9292,7 +9332,8 @@ private:
         if (task.task_kind == "source_refresh") {
             if (task.parameters_json == project_session_detail::serialize_decompile_all_parameters() ||
                 task.parameters_json == project_session_detail::serialize_full_source_regeneration_parameters(false) ||
-                task.parameters_json == project_session_detail::serialize_full_source_regeneration_parameters(true))
+                task.parameters_json == project_session_detail::serialize_full_source_regeneration_parameters(true) ||
+                task.parameters_json == project_session_detail::serialize_function_asm_regeneration_parameters())
                 return execute_decompile_all_task(task, stop);
             if (task.parameters_json == project_session_detail::serialize_project_headers_parameters())
                 return execute_project_headers_task(task, stop);

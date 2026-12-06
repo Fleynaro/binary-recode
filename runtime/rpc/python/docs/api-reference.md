@@ -1148,9 +1148,19 @@ See [`API.md` method details](../../API.md) for the authoritative runtime contra
 
 Python call: `client.rpc.task_queue.regenerate_all_sources(...)`.
 
-**Parameters.** `{ masmOnly?: boolean, sourcePaths?: string[] }`; `masmOnly` defaults to `false`; `sourcePaths` requires `masmOnly: true`.
+**Parameters.** Optional `{ masmOnly?: boolean, sourcePaths?: string[] }`; `masmOnly` defaults to `false`. `sourcePaths` requires `masmOnly: true`, contains 1–128 normalized paths under `recode/functions/` (`.asm`) or `recode/asm/` (`.asm`/`.inc`), and may omit the `recode/` prefix.
 
-**Result and behavior.** Starts or reuses a durable source-only regeneration coordinator and returns `{ queue, taskId, coalesced, newRun }`. It consumes persisted native function results without scheduling `decompile_function` work. By default it regenerates shared `types/` and `globals/` headers, all function-owned `.h`/`.cpp` files and MASM companions, and all eligible PE-section `.asm`/`.inc` parts. With `masmOnly: true`, it skips `.h`/`.cpp` publication and regenerates only function MASM companions and PE-section MASM parts. `sourcePaths` optionally selects at most 128 exact paths under `recode/functions/` (`.asm`) or `recode/asm/` (`.asm`/`.inc`) and requires `masmOnly: true`; selected paths are resolved through one bounded SQLite path-index query and queued through the durable coordinator. Both modes use bounded indexed pages and wait for child publishers before completion; control the background operation with `taskQueue/control`.
+**Result and behavior.** Starts or reuses a durable source-only regeneration coordinator and returns `{ queue, taskId, coalesced, newRun }`. It consumes persisted native function results without scheduling `decompile_function` work. By default it regenerates shared `types/` and `globals/` headers, function-owned `.h`/`.cpp` files and MASM companions, and eligible PE-section `.asm`/`.inc` parts. With `masmOnly: true` and no `sourcePaths`, it regenerates all function MASM companions and PE-section MASM parts while skipping `.h`/`.cpp` publication. With `sourcePaths`, it regenerates only those indexed function companions or selected PE-section parts. Target selection uses one bounded SQLite lookup through `source_file_state_path_lookup` and returns after durable task admission; selected work is bounded by the 128 paths and 500 owner records. Full modes use bounded indexed pages and wait for child publishers; control the operation with `taskQueue/control`.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `taskQueue/regenerateAllFunctionAssembly`
+
+Python call: `client.rpc.task_queue.regenerate_all_function_assembly(...)`.
+
+**Parameters.** `{}`
+
+**Result and behavior.** Starts or reuses a durable queued coordinator and returns `{ queue, taskId, coalesced, newRun }`. It reads existing function artifacts and regenerates only function-owned MASM `.asm` companions in their normal `recode/functions/...` folders. It does not decompile functions, publish `.h`/`.cpp`, or generate PE-section `.asm`/`.inc` artifacts. Admission reads indexed coverage and enqueues one coordinator; execution pages the indexed source-file worklist and waits for bounded child companion tasks, so request latency does not scale with project function count. Control the operation with `taskQueue/control`.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -1160,7 +1170,7 @@ Python call: `client.rpc.task_queue.control(...)`.
 
 **Parameters.** `{ taskId, action }`; `action` is `pause`, `resume`, `stop`, or `restart`.
 
-**Result and behavior.** Updated stable-task lifecycle and progress. Restart creates a new execution run beneath the same task row. The all-functions `source_refresh` coordinator runs the required `decompile_function` phase first; `taskQueue/regenerateAllSources` consumes existing native artifacts and skips that phase. Both regenerate deduplicated physical files in bounded pages. A retry preserves failed file identities and reuses completed same-generation file tasks. Function or file failures remain visible in task status and may produce a partial result.
+**Result and behavior.** Updated stable-task lifecycle and progress. Restart creates a new execution run beneath the same task row. The all-functions `source_refresh` coordinator runs the required `decompile_function` phase first; source-only regeneration commands consume existing native artifacts and skip that phase. They regenerate deduplicated physical files in bounded pages. A retry preserves failed file identities and reuses completed same-generation file tasks. Function or file failures remain visible in task status and may produce a partial result.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 

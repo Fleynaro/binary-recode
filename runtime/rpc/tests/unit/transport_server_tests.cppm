@@ -104,6 +104,7 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
         std::string_view{"taskQueue/enqueueFunctions"},
         std::string_view{"taskQueue/control"},
         std::string_view{"taskQueue/startDecompileAll"},
+        std::string_view{"taskQueue/regenerateAllFunctionAssembly"},
         std::string_view{"runtimePatch/editFunction"},
         std::string_view{"runtimePatch/createTests"},
     };
@@ -217,6 +218,7 @@ TEST(RuntimeRpcServer, ClassifiesAllSourceChangeMethods) {
         std::string_view{"type/create"},
         std::string_view{"type/update"},
         std::string_view{"type/delete"},
+        std::string_view{"taskQueue/regenerateAllFunctionAssembly"},
     };
     for (const auto method : source_changes) {
         EXPECT_TRUE(Server::is_source_change_method(method)) << method;

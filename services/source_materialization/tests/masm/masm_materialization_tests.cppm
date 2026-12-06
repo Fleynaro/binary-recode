@@ -1354,6 +1354,31 @@ TEST(MasmMaterialization, KeepsCapturedPrivateFunctionsLocalToTheAssemblyUnit) {
     EXPECT_EQ(used_output->content.find("__recode_local_data"), std::string::npos);
 }
 
+TEST(MasmMaterialization, EmitsRequestedPrivateFunctionBodiesWithoutMakingThemPublic) {
+    masm::Input input;
+    input.implementation_relative_path = "functions/assembly_only/FUN_140001000.cpp";
+    masm::Function function;
+    function.entity_id = "fn.assembly_only";
+    function.display_name = "FUN_140001000";
+    function.msvc_link_name = "__recode_function_140001000";
+    function.public_definition = false;
+    function.emit_private_definition = true;
+    const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+    function.instructions = {
+        {entry, {0xB8U, 0x2AU, 0x00U, 0x00U, 0x00U}, "MOV EAX, 2Ah", std::nullopt, {}},
+        {{entry.space, entry.offset + 5U}, {0xC3U}, "RET", std::nullopt, {}},
+    };
+    input.functions.push_back(std::move(function));
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("__recode_function_140001000 PROC PRIVATE\n"), std::string::npos);
+    EXPECT_NE(output->content.find("MOV EAX, 2Ah"), std::string::npos);
+    EXPECT_NE(output->content.find("RET"), std::string::npos);
+    EXPECT_EQ(output->content.find("PUBLIC __recode_function_140001000"), std::string::npos);
+}
+
 TEST(MasmMaterialization, ConvertsGhidraLockAndRepeatMnemonicSuffixesToMasmPrefixes) {
     auto input = mixed_input();
     input.functions.front().instructions = {

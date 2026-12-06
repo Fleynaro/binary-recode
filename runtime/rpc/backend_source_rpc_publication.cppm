@@ -877,6 +877,13 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
     source_file.relative_path = selected->value().relative_path;
     source_file.file_kind = selected->value().kind;
     source_file.project_revision = recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{latest_query}.current_revision().value;
+    const recode::runtime::source_materialization::ProjectGeneratedArtifactProvider artifact_provider{
+        context_.project_state.descriptor.rootPath};
+    const auto cpp_exists = artifact_provider.regular_file_exists(selected->value().relative_path);
+    if (!cpp_exists)
+        return std::unexpected(cpp_exists.error());
+    source_file.assembly_only = !*cpp_exists;
+    span.attribute("recode.source.masm.assembly_only", source_file.assembly_only);
     if (core::generated_source_file_generates_masm(selected->value())) {
         // Linkage metadata is committed with the generated file generation. MASM does not reopen or parse C++.
         span.attribute("recode.source.file.cpp_reparse", false);

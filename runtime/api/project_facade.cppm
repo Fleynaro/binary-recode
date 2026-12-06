@@ -666,6 +666,11 @@ public:
         return session_->start_full_source_regeneration(masm_only);
     }
 
+    /// Queues project-wide function `.asm` companion generation from persisted native artifacts only.
+    [[nodiscard]] core::Result<task_queue::EnqueueResult> regenerate_all_function_assembly() {
+        return session_->start_full_source_regeneration(false, true);
+    }
+
     /// Queues a bounded MASM-only refresh for selected generated `.asm`/`.inc` paths.
     [[nodiscard]] core::Result<task_queue::EnqueueResult>
     regenerate_masm_paths(std::span<const std::string> relative_paths) {
