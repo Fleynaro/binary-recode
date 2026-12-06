@@ -1280,25 +1280,54 @@ public:
             [](const auto& field) { return field.begin; },
             [](const auto& field) { return field.end; },
             [&](auto first, auto last, std::uint64_t) {
-                if (first->kind == FieldKind::relocation) {
-                    const auto& selected = *first->relocation;
-                    const auto equivalent = [&](const auto& field) {
-                        if (field.kind != FieldKind::relocation)
-                            return false;
-                        const auto& item = *field.relocation;
-                        return item.offset == selected.offset && item.width == selected.width &&
-                               item.encoding == selected.encoding && item.target_link_name == selected.target_link_name &&
-                               item.target_kind == selected.target_kind && item.addend == selected.addend;
+                const auto relocation = std::find_if(first, last, [](const auto& field) {
+                    return field.kind == FieldKind::relocation;
+                });
+                const auto import = std::find_if(first, last, [](const auto& field) {
+                    return field.kind == FieldKind::import_slot;
+                });
+                const auto& selected = relocation != last ? *relocation->relocation : Relocation{};
+                const auto equivalent_relocation = [&](const auto& field) {
+                    if (field.kind != FieldKind::relocation)
+                        return false;
+                    const auto& item = *field.relocation;
+                    return item.offset == selected.offset && item.width == selected.width &&
+                           item.encoding == selected.encoding && item.target_link_name == selected.target_link_name &&
+                           item.target_kind == selected.target_kind && item.addend == selected.addend;
+                };
+                if (relocation != last && import != last) {
+                    const auto& slot = *imports_at.at(import->begin);
+                    const auto import_is_same_pointer_storage = [&](const auto& field) {
+                        if (field.kind == FieldKind::import_slot)
+                            return field.begin == slot.offset && field.end - field.begin == slot.width;
+                        return field.kind == FieldKind::relocation && field.begin == slot.offset &&
+                               field.end - field.begin == slot.width &&
+                               field.relocation->encoding == RelocationEncoding::pointer &&
+                               equivalent_relocation(field);
                     };
-                    if (std::all_of(first, last, equivalent)) {
-                        // Equivalent evidence is one storage operation. Choose presentation deterministically.
-                        const auto best = std::min_element(first, last, [](const auto& left, const auto& right) {
-                            return std::tie(left.relocation->target_display_name, left.relocation->target_entity_id) <
-                                   std::tie(right.relocation->target_display_name, right.relocation->target_entity_id);
-                        });
-                        relocations_at.emplace(selected.offset, best->relocation);
+                    if (std::all_of(first, last, import_is_same_pointer_storage)) {
+                        // The import-table record identifies this exact pointer cell. Preserve its captured bytes;
+                        // emitting a second symbolic relocation would reinterpret the IAT storage.
                         return;
                     }
+                }
+                if (relocation != last && import == last &&
+                    std::ranges::all_of(first, last, [&](const auto& field) {
+                        if (field.kind == FieldKind::relocation)
+                            return equivalent_relocation(field);
+                        // A resolved field wholly owns its bytes. Smaller unresolved annotations inside it
+                        // cannot invalidate the proven relocation; partial overlaps remain conflicts below.
+                        return field.kind == FieldKind::unresolved && field.begin >= selected.offset &&
+                               field.end <= selected.offset + selected.width;
+                    })) {
+                    const auto best = std::min_element(first, last, [](const auto& left, const auto& right) {
+                        if (left.kind != FieldKind::relocation || right.kind != FieldKind::relocation)
+                            return left.kind == FieldKind::relocation;
+                        return std::tie(left.relocation->target_display_name, left.relocation->target_entity_id) <
+                               std::tie(right.relocation->target_display_name, right.relocation->target_entity_id);
+                    });
+                    relocations_at.emplace(selected.offset, best->relocation);
+                    return;
                 }
                 if (std::next(first) == last)
                     return;

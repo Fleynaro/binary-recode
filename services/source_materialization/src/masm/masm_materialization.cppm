@@ -290,7 +290,8 @@ first_two_masm_operands(std::string_view assembly) {
 /// Reads a proven unsigned index upper bound guarded before one indexed memory access.
 /// CMP index, N followed by JA gives N+1 entries; CMP index, N followed by JAE gives N entries.
 [[nodiscard]] inline std::optional<std::size_t> infer_guarded_index_count(
-    std::span<const Instruction> instructions, std::size_t load_index, std::string_view index_register) {
+    std::span<const Instruction> instructions, std::size_t load_index, std::string_view index_register,
+    std::span<const GprMask> zero_extended_before = {}) {
     constexpr std::size_t maximum_guard_distance{8U};
     constexpr std::uint64_t maximum_index_count{64U * 1024U};
     if (load_index >= instructions.size() || index_register.empty())
@@ -427,8 +428,15 @@ first_two_masm_operands(std::string_view assembly) {
         const auto index_width = register_width(index_register);
         if (index_base.empty() || index_width == 0U)
             continue;
+        bool zero_extension_proven{};
+        if (zero_extended_before.empty()) {
+            zero_extension_proven = proves_zero_extended_parent(compare_index, first_candidate, index_base);
+        } else if (compare_index < zero_extended_before.size()) {
+            if (const auto index_alias = gpr_alias(index_base))
+                zero_extension_proven = (zero_extended_before[compare_index] & index_alias->mask) != 0U;
+        }
         const bool zero_extended_narrow_index = compared_register == index_base && compared_width == 4U &&
-            index_width == 8U && proves_zero_extended_parent(compare_index, first_candidate, index_base);
+            index_width == 8U && zero_extension_proven;
         bool index_is_bounded = compared_register == index_base &&
                                 (compared_width == index_width || zero_extended_narrow_index);
         bool guard_register_valid{true};
@@ -531,6 +539,56 @@ first_two_masm_operands(std::string_view assembly) {
     return alias ? alias->mask : GprMask{};
 }
 
+inline constexpr std::array gpr_destination_write_operations{
+    std::string_view{"MOV"}, std::string_view{"MOVZX"}, std::string_view{"MOVSX"},
+    std::string_view{"MOVSXD"}, std::string_view{"LEA"}, std::string_view{"ADD"},
+    std::string_view{"SUB"}, std::string_view{"ADC"}, std::string_view{"SBB"},
+    std::string_view{"AND"}, std::string_view{"OR"}, std::string_view{"XOR"},
+    std::string_view{"INC"}, std::string_view{"DEC"}, std::string_view{"NEG"},
+    std::string_view{"NOT"}, std::string_view{"SHL"}, std::string_view{"SAL"},
+    std::string_view{"SHR"}, std::string_view{"SAR"}, std::string_view{"ROL"},
+    std::string_view{"ROR"}, std::string_view{"BSWAP"}, std::string_view{"BTS"},
+    std::string_view{"BTR"}, std::string_view{"BTC"}};
+
+/// Identifies an explicitly written vector/FPU register without confusing data-size words such as `XMMWORD` for a
+/// register. These register banks do not alias the integer GPRs tracked by image-base and index analyses.
+[[nodiscard]] inline bool is_vector_or_fpu_register_token(std::string_view token) {
+    const auto name = normalized_register_token(token);
+    if (name == "ST")
+        return true;
+    constexpr std::array prefixes{std::string_view{"XMM"}, std::string_view{"YMM"},
+                                  std::string_view{"ZMM"}, std::string_view{"MM"},
+                                  std::string_view{"K"}, std::string_view{"ST"},
+                                  std::string_view{"BND"}, std::string_view{"TMM"}};
+    for (const auto prefix : prefixes) {
+        if (!name.starts_with(prefix) || name.size() == prefix.size())
+            continue;
+        if (std::ranges::all_of(name.substr(prefix.size()), [](unsigned char value) {
+                return value >= '0' && value <= '9';
+            }))
+            return true;
+    }
+    return false;
+}
+
+/// Detects vector/FPU register operands across source and destination positions, including vector operations whose
+/// explicit destination is memory. Their explicit GPR destination, when present, remains available to the caller.
+[[nodiscard]] inline bool has_vector_or_fpu_register_operand(std::string_view assembly) {
+    assembly = assembly.substr(0U, assembly.find_first_of(";#"));
+    for (std::size_t cursor{}; cursor < assembly.size();) {
+        if (!std::isalnum(static_cast<unsigned char>(assembly[cursor]))) {
+            ++cursor;
+            continue;
+        }
+        const auto start = cursor++;
+        while (cursor < assembly.size() && std::isalnum(static_cast<unsigned char>(assembly[cursor])))
+            ++cursor;
+        if (is_vector_or_fpu_register_token(assembly.substr(start, cursor - start)))
+            return true;
+    }
+    return false;
+}
+
 /// Conservative architectural effects, evaluated once per instruction instead of once per tracked register.
 [[nodiscard]] inline GprMask gpr_write_mask(const Instruction& instruction) {
     const auto operation = normalized_instruction_mnemonic(instruction.assembly);
@@ -547,19 +605,68 @@ first_two_masm_operands(std::string_view assembly) {
         return operands ? static_cast<GprMask>(register_mask(operands->first) | register_mask(operands->second))
                         : all;
     }
-    static constexpr std::array destination_only{
-        std::string_view{"MOV"}, std::string_view{"MOVZX"}, std::string_view{"MOVSX"},
-        std::string_view{"MOVSXD"}, std::string_view{"LEA"}, std::string_view{"ADD"},
-        std::string_view{"SUB"}, std::string_view{"ADC"}, std::string_view{"SBB"},
-        std::string_view{"AND"}, std::string_view{"OR"}, std::string_view{"XOR"},
-        std::string_view{"INC"}, std::string_view{"DEC"}, std::string_view{"NEG"},
-        std::string_view{"NOT"}, std::string_view{"SHL"}, std::string_view{"SAL"},
-        std::string_view{"SHR"}, std::string_view{"SAR"}, std::string_view{"ROL"},
-        std::string_view{"ROR"}, std::string_view{"BSWAP"}};
-    if (std::ranges::contains(destination_only, operation) ||
+    // The accumulator sign-extension family has implicit architectural destinations. In particular, CDQE writes
+    // RAX while preserving an unrelated image-base register that may be live across a guarded RVA-table lookup.
+    if (operation == "CDQE" || operation == "CWDE" || operation == "CBW")
+        return register_mask("RAX");
+    if (operation == "CQO" || operation == "CDQ" || operation == "CWD")
+        return register_mask("RDX");
+    // IMUL's two/three-operand forms write their first explicit operand, while its one-operand form writes the
+    // implicit RDX:RAX result. MUL and DIV/IDIV also use implicit accumulator outputs, regardless of their source.
+    // Keeping those architectural effects explicit avoids discarding unrelated must-facts around ordinary compiler
+    // arithmetic, without assuming that an unrecognized instruction preserves registers.
+    if (operation == "IMUL") {
+        const auto operands = first_two_masm_operands(instruction.assembly);
+        if (operands) {
+            const auto destination = gpr_alias(operands->first);
+            return destination ? destination->mask : all;
+        }
+        return first_masm_operand(instruction.assembly).empty()
+            ? all
+            : static_cast<GprMask>(register_mask("RAX") | register_mask("RDX"));
+    }
+    if (operation == "MUL" || operation == "DIV" || operation == "IDIV")
+        return static_cast<GprMask>(register_mask("RAX") | register_mask("RDX"));
+    if (operation.starts_with("CALL")) {
+        // A returning call clobbers the Microsoft x86/x64 caller-saved registers. Those ABIs preserve RBX, RBP,
+        // RSI, RDI, RSP, and (on x64) R12-R15, so facts in those registers remain valid after the call.
+        return static_cast<GprMask>(register_mask("RAX") | register_mask("RCX") | register_mask("RDX") |
+                                    register_mask("R8") | register_mask("R9") | register_mask("R10") |
+                                    register_mask("R11"));
+    }
+    if (std::ranges::contains(gpr_destination_write_operations, operation) ||
         operation.starts_with("CMOV") || operation.starts_with("SET"))
         return register_mask(first_masm_operand(instruction.assembly));
+    // SIMD/FPU instructions can sit between a recovered base value and its use. Treating their vector destinations
+    // as unknown GPR writes destroys valid must-facts; only an explicitly named GPR destination can invalidate this
+    // analysis, as with extraction instructions such as PMOVMSKB or PEXTRD.
+    if (has_vector_or_fpu_register_operand(instruction.assembly))
+        return register_mask(first_masm_operand(instruction.assembly));
     return all; // Unknown effects and calls cannot preserve a proof.
+}
+
+/// Returns GPRs whose 32-bit destination write proves the upper half of the architectural register is zero.
+/// The write mask intentionally follows the same known-destination instruction set as gpr_write_mask; an unknown
+/// instruction still kills existing facts, but cannot create a new one from an assumed operand role.
+[[nodiscard]] inline GprMask zero_extended_gpr_write_mask(const Instruction& instruction) {
+    const auto operation = normalized_instruction_mnemonic(instruction.assembly);
+    const auto mask_for_32_bit_register = [](std::string_view operand) {
+        const auto alias = gpr_alias(operand);
+        return alias && alias->width == 4U ? alias->mask : GprMask{};
+    };
+    if (operation == "XCHG" || operation == "XADD") {
+        const auto operands = first_two_masm_operands(instruction.assembly);
+        return operands ? static_cast<GprMask>(mask_for_32_bit_register(operands->first) |
+                                               mask_for_32_bit_register(operands->second)) : 0U;
+    }
+    if (operation == "IMUL") {
+        const auto operands = first_two_masm_operands(instruction.assembly);
+        return operands ? mask_for_32_bit_register(operands->first) : 0U;
+    }
+    if (std::ranges::contains(gpr_destination_write_operations, operation) || operation.starts_with("CMOV") ||
+        operation.starts_with("SET"))
+        return mask_for_32_bit_register(first_masm_operand(instruction.assembly));
+    return 0U;
 }
 
 /// A validated DWORD load and its zero-extending destination, independent of the following instructions.
@@ -567,6 +674,55 @@ struct RvaTableLoad {
     SwitchTableBase table;
     GprMask destination;
 };
+
+/// Reconstructs an encoded image-relative displacement when Listing has already rendered it as a symbol.
+/// @param assembly Decoded instruction text containing a symbolic `IMAGEREL` displacement and scaled address terms.
+/// @param encoded_rva The four-byte displacement decoded from the instruction encoding.
+/// @return A copy with the symbolic displacement replaced by the encoded value, or no result when its effective-
+/// address terms or relocation syntax cannot be proven.
+/// @sideeffects None; the helper only creates a bounded temporary copy of the supplied instruction text.
+[[nodiscard]] inline std::optional<std::string> normalize_symbolic_image_relative_displacement(
+    std::string_view assembly, std::uint32_t encoded_rva) {
+    const auto open = assembly.find('[');
+    const auto close = open == std::string_view::npos ? std::string_view::npos : assembly.find(']', open + 1U);
+    if (close == std::string_view::npos)
+        return std::nullopt;
+
+    auto expression = assembly.substr(open + 1U, close - open - 1U);
+    std::string upper_expression{expression};
+    std::ranges::transform(upper_expression, upper_expression.begin(), [](unsigned char character) {
+        return static_cast<char>(std::toupper(character));
+    });
+    constexpr std::string_view modifier{"IMAGEREL"};
+    const auto modifier_position = upper_expression.find(modifier);
+    if (modifier_position == std::string::npos ||
+        upper_expression.find(modifier, modifier_position + modifier.size()) != std::string::npos ||
+        modifier_position + modifier.size() >= expression.size() ||
+        !std::isspace(static_cast<unsigned char>(expression[modifier_position + modifier.size()])))
+        return std::nullopt;
+
+    auto prefix = expression.substr(0U, modifier_position);
+    const auto prefix_end = prefix.find_last_not_of(" \t\r\n");
+    if (prefix_end == std::string_view::npos || prefix[prefix_end] != '+')
+        return std::nullopt;
+    prefix = prefix.substr(0U, prefix_end);
+    const auto register_terms = references::parse_address_expression(prefix);
+    if (!register_terms || register_terms->negative || register_terms->displacement ||
+        register_terms->base.empty() || register_terms->index.empty())
+        return std::nullopt;
+
+    auto symbolic_target = expression.substr(modifier_position + modifier.size());
+    const auto target_start = symbolic_target.find_first_not_of(" \t\r\n");
+    if (target_start == std::string_view::npos ||
+        symbolic_target.find_first_of("[];#") != std::string_view::npos)
+        return std::nullopt;
+
+    // The instruction bytes are authoritative for the linked displacement; symbol spelling is only presentation.
+    std::string normalized{assembly};
+    normalized.replace(open + 1U + modifier_position, close - open - 1U - modifier_position,
+                       std::format("{:x}h", encoded_rva));
+    return normalized;
+}
 
 [[nodiscard]] inline std::optional<RvaTableLoad> parse_rva_table_load(
     const Instruction& load, std::uint64_t image_base) {
@@ -583,7 +739,10 @@ struct RvaTableLoad {
         rva > std::numeric_limits<std::uint64_t>::max() - image_base)
         return std::nullopt;
     const core::Address address{load.address.space, image_base + rva};
-    const auto operand = memory_operand(load.assembly, address.offset, image_base);
+    auto operand = memory_operand(load.assembly, address.offset, image_base);
+    if (!operand)
+        if (const auto normalized = normalize_symbolic_image_relative_displacement(load.assembly, rva))
+            operand = memory_operand(*normalized, address.offset, image_base);
     if (!operand || !operand->image_relative || operand->width != sizeof(std::uint32_t) ||
         operand->operand_index != 1U || operand->index_scale != sizeof(std::uint32_t))
         return std::nullopt;
@@ -968,6 +1127,21 @@ struct SwitchTableDispatchCandidate final {
     std::optional<core::Address> dispatch; ///< Indirect transfer whose validated slots become CFG edges.
 };
 
+/// Aggregate counters for the bounded structural switch-discovery pass.
+struct SwitchTableDiscoveryStats final {
+    std::size_t image_base_anchor_count{};
+    std::size_t parsed_table_load_count{};
+    std::size_t load_without_image_base_count{};
+    std::size_t suffix_start_missing_count{};
+    std::size_t suffix_instruction_count{};
+    std::size_t suffix_control_flow_stop_count{};
+    std::size_t suffix_lost_value_stop_count{};
+    std::size_t suffix_path_end_count{};
+    std::size_t suffix_indirect_jump_count{};
+    std::size_t suffix_unmatched_jump_count{};
+    std::size_t candidate_count{};
+};
+
 using SwitchTableDispatchIdentity = std::tuple<std::size_t, core::Address, core::Address>;
 
 /// Validated DWORD destinations and any selected-function instructions still needed for a dispatch table.
@@ -1227,12 +1401,15 @@ public:
     /// @return Structural candidates; the caller still validates table bytes and destination ownership.
     [[nodiscard]] std::vector<SwitchTableDispatchCandidate>
     detect_switch_table_dispatches(const Input& input, const InstructionLocationIndex& instruction_locations,
-                                   const ReferenceAddressIndex& references_by_address) const {
+                                   const ReferenceAddressIndex& references_by_address,
+                                   SwitchTableDiscoveryStats* stats = nullptr) const {
         std::vector<SwitchTableDispatchCandidate> candidates;
         for (std::size_t function_index{}; function_index < input.functions.size(); ++function_index) {
             const auto& function = input.functions[function_index];
             const auto analysis = analyze_image_bases(function, input.preferred_image_base,
                 input.verified_dispatch_targets, &references_by_address, true);
+            if (stats)
+                stats->image_base_anchor_count += analysis.image_base_anchor_count;
             const auto next_instruction = [&](const Instruction& current) -> const Instruction* {
                 if (current.address.offset > std::numeric_limits<std::uint64_t>::max() - current.bytes.size())
                     return nullptr;
@@ -1254,34 +1431,58 @@ public:
             for (std::size_t load_index{}; load_index < function.instructions.size(); ++load_index) {
                 const auto& load = function.instructions[load_index];
                 const auto parsed = parse_rva_table_load(load, input.preferred_image_base);
-                if (!parsed || !(analysis.before[load_index] & register_mask(parsed->table.image_base_register)))
+                if (!parsed)
                     continue;
-                auto state = begin_rva_dispatch(*parsed, analysis.before[load_index]);
+                if (stats)
+                    ++stats->parsed_table_load_count;
+                if (!(analysis.entry_reachable_before[load_index] &
+                      register_mask(parsed->table.image_base_register))) {
+                    if (stats)
+                        ++stats->load_without_image_base_count;
+                    continue;
+                }
+                auto state = begin_rva_dispatch(*parsed, analysis.entry_reachable_before[load_index]);
                 const Instruction* jump{};
                 bool reloaded{};
                 auto* current = next_instruction(load);
+                if (!current && stats)
+                    ++stats->suffix_start_missing_count;
                 for (std::size_t remaining = capture_limits.dispatch_suffix_instructions;
                      current && remaining != 0U; --remaining) {
+                    if (stats)
+                        ++stats->suffix_instruction_count;
                     if (const auto target = indirect_jump_register(*current)) {
+                        if (stats)
+                            ++stats->suffix_indirect_jump_count;
                         if (state.destinations & target) {
                             jump = current;
                             reloaded = (state.reloaded_destinations & target) != 0U;
-                        }
+                        } else if (stats)
+                            ++stats->suffix_unmatched_jump_count;
                         break;
                     }
                     const auto operation = normalized_instruction_mnemonic(current->assembly);
                     if (current->branch_target || operation.starts_with('J') ||
-                        operation.starts_with("LOOP") || operation.starts_with("RET"))
+                        operation.starts_with("LOOP") || operation.starts_with("RET")) {
+                        if (stats)
+                            ++stats->suffix_control_flow_stop_count;
                         break;
+                    }
                     advance_rva_dispatch(state, *current, register_mask(image_base_anchor(*current)));
-                    if (!(state.rvas | state.destinations))
+                    if (!(state.rvas | state.destinations)) {
+                        if (stats)
+                            ++stats->suffix_lost_value_stop_count;
                         break;
+                    }
                     current = next_instruction(*current);
+                    if (!current && stats)
+                        ++stats->suffix_path_end_count;
                 }
                 if (!jump)
                     continue;
                 SwitchTableDispatchCandidate candidate{function_index, load.address, parsed->table.address, {},
-                    infer_guarded_index_count(function.instructions, load_index, parsed->table.index_register),
+                    infer_guarded_index_count(function.instructions, load_index, parsed->table.index_register,
+                                              analysis.zero_extended_before),
                     reloaded, jump->address};
                 if (const auto dispatch = references_by_address.find(jump->address);
                     dispatch != references_by_address.end())
@@ -1293,6 +1494,8 @@ public:
                 // instruction chain and image-base-relative table load identify the candidate; bounded table bytes
                 // and destination checks later validate it.
                 candidates.push_back(std::move(candidate));
+                if (stats)
+                    ++stats->candidate_count;
             }
         }
         return candidates;
@@ -1304,9 +1507,10 @@ public:
     [[nodiscard]] std::vector<SwitchTableDispatchCandidate> discover_unseen_switch_table_dispatches(
         const Input& input, const InstructionLocationIndex& instruction_locations,
         const ReferenceAddressIndex& references_by_address,
-        std::set<SwitchTableDispatchIdentity>& discovered) const {
+        std::set<SwitchTableDispatchIdentity>& discovered, SwitchTableDiscoveryStats* stats = nullptr) const {
         std::vector<SwitchTableDispatchCandidate> unseen;
-        for (auto& candidate : detect_switch_table_dispatches(input, instruction_locations, references_by_address)) {
+        for (auto& candidate : detect_switch_table_dispatches(input, instruction_locations,
+                                                               references_by_address, stats)) {
             if (discovered.emplace(candidate.function_index, candidate.load, candidate.table).second)
                 unseen.push_back(std::move(candidate));
         }
@@ -1956,6 +2160,9 @@ public:
                 }
                 instruction_runs.try_emplace(current.address, run);
             }
+            const auto preserve_local_short_branches = resolve_local_short_branch_layout(
+                function.instructions, instruction_addresses, instruction_runs, input.preferred_image_base,
+                input.relax_stack_alignment);
             std::size_t propagated_reference_count{};
             const auto propagated_references = infer_repeated_image_base_references(
                 function, input.preferred_image_base, input.verified_dispatch_targets, propagated_reference_count);
@@ -1973,14 +2180,7 @@ public:
                      << (remaining_instruction_labels.erase(instruction.address) != 0U ? "::\n" : ":\n");
                 const bool local_branch_target = instruction.branch_target &&
                     std::ranges::binary_search(instruction_addresses, *instruction.branch_target);
-                bool preserve_local_short{};
-                if (local_branch_target && instruction.bytes.size() == 2U &&
-                    instruction_runs.at(instruction.address) == instruction_runs.at(*instruction.branch_target) &&
-                    instruction.address.offset <= std::numeric_limits<std::uint64_t>::max() - 2U) {
-                    const auto next = instruction.address.offset + 2U;
-                    const auto target = instruction.branch_target->offset;
-                    preserve_local_short = target >= next ? target - next <= 127U : next - target <= 128U;
-                }
+                const bool preserve_local_short = preserve_local_short_branches[instruction_index] != 0U;
                 std::optional<Instruction> inferred_adjusted_instruction;
                 if (const auto inferred = propagated_references.find(instruction_index);
                     inferred != propagated_references.end() && !inferred->second.empty()) {
@@ -2364,7 +2564,10 @@ private:
 
     struct ImageBaseAnalysis {
         std::vector<GprMask> before;
+        std::vector<GprMask> entry_reachable_before;
+        std::vector<GprMask> zero_extended_before;
         std::vector<std::size_t> predecessors;
+        std::size_t image_base_anchor_count{};
     };
 
     /// A finite must-analysis over the captured CFG. A bit means every reached predecessor supplies ImageBase.
@@ -2375,7 +2578,8 @@ private:
         const std::map<core::Address, std::vector<core::Address>>& verified_dispatch_targets,
         const ReferenceAddressIndex* projected, bool allow_numeric_without_reference) {
         const auto count = function.instructions.size();
-        ImageBaseAnalysis result{std::vector<GprMask>(count), std::vector<std::size_t>(count)};
+        ImageBaseAnalysis result{std::vector<GprMask>(count), std::vector<GprMask>(count),
+                                 std::vector<GprMask>(count), std::vector<std::size_t>(count)};
         if (count == 0U || count > capture_limits.instructions || preferred_image_base == 0U)
             return result;
         std::map<core::Address, std::size_t> locations;
@@ -2386,6 +2590,7 @@ private:
         struct Transfer {
             GprMask kill{};
             GprMask establish{};
+            GprMask zero_extend{};
             GprMask copy_from{};
             GprMask copy_to{};
         };
@@ -2396,8 +2601,10 @@ private:
             const auto operation = normalized_register_token(mnemonic(instruction.assembly));
             auto& transfer = transfers[i];
             transfer.kill = gpr_write_mask(instruction);
+            transfer.zero_extend = zero_extended_gpr_write_mask(instruction);
             transfer.establish = register_mask(proven_image_base_anchor(
                 instruction, preferred_image_base, projected, allow_numeric_without_reference));
+            result.image_base_anchor_count += static_cast<std::size_t>(transfer.establish != 0U);
             if (operation == "MOV")
                 if (const auto operands = first_two_masm_operands(instruction.assembly)) {
                     const auto destination = gpr_alias(operands->first);
@@ -2437,13 +2644,21 @@ private:
                 ++result.predecessors[target];
         }
 
-        std::vector<std::optional<GprMask>> states(count);
+        struct RegisterFacts {
+            GprMask image_base{};
+            GprMask zero_extended{};
+        };
+        std::vector<std::optional<RegisterFacts>> states(count);
         std::vector<std::uint8_t> queued(count);
         std::vector<std::size_t> pending;
         pending.reserve(count);
-        const auto merge = [&](std::size_t i, GprMask incoming) {
-            const auto merged = states[i] ? static_cast<GprMask>(*states[i] & incoming) : incoming;
-            if (states[i] && *states[i] == merged)
+        const auto merge = [&](std::size_t i, RegisterFacts incoming) {
+            const auto merged = states[i]
+                ? RegisterFacts{static_cast<GprMask>(states[i]->image_base & incoming.image_base),
+                                static_cast<GprMask>(states[i]->zero_extended & incoming.zero_extended)}
+                : incoming;
+            if (states[i] && states[i]->image_base == merged.image_base &&
+                states[i]->zero_extended == merged.zero_extended)
                 return;
             states[i] = merged;
             if (!queued[i]) {
@@ -2451,24 +2666,68 @@ private:
                 pending.push_back(i);
             }
         };
-        // Disconnected captured ranges must not inherit state from an unrelated preceding address.
+        // Conservative facts account for every disconnected body root. They bound index guards and reference
+        // inference, where a path with unknown register state must invalidate a must-proof.
         for (std::size_t i{}; i < count; ++i)
             if (i == 0U || result.predecessors[i] == 0U)
-                merge(i, 0U);
+                merge(i, {});
         while (!pending.empty()) {
             const auto i = pending.back();
             pending.pop_back();
             queued[i] = 0U;
             const auto incoming = *states[i];
             const auto& transfer = transfers[i];
-            auto outgoing = static_cast<GprMask>((incoming & ~transfer.kill) | transfer.establish);
-            if (incoming & transfer.copy_from)
-                outgoing = static_cast<GprMask>(outgoing | transfer.copy_to);
+            auto outgoing = RegisterFacts{
+                static_cast<GprMask>((incoming.image_base & ~transfer.kill) | transfer.establish),
+                static_cast<GprMask>((incoming.zero_extended & ~transfer.kill) | transfer.zero_extend)};
+            if (incoming.image_base & transfer.copy_from)
+                outgoing.image_base = static_cast<GprMask>(outgoing.image_base | transfer.copy_to);
+            if (incoming.zero_extended & transfer.copy_from)
+                outgoing.zero_extended = static_cast<GprMask>(outgoing.zero_extended | transfer.copy_to);
             for (const auto target : successors[i])
                 merge(target, outgoing);
         }
         for (std::size_t i{}; i < count; ++i)
-            result.before[i] = states[i].value_or(0U);
+            if (states[i]) {
+                result.before[i] = states[i]->image_base;
+                result.zero_extended_before[i] = states[i]->zero_extended;
+            }
+
+        // Keep a second base-only view rooted at the function entry. Unresolved computed-jump cases appear as
+        // disconnected roots, and their empty initial state can otherwise feed a backedge into a dispatcher and
+        // erase the base value established on the real entry path. The conservative all-root facts above remain
+        // authoritative for guard bounds and repeated-reference inference.
+        std::vector<std::optional<GprMask>> entry_states(count);
+        std::vector<std::uint8_t> entry_queued(count);
+        std::vector<std::size_t> entry_pending;
+        entry_pending.reserve(count);
+        const auto merge_entry = [&](std::size_t i, GprMask incoming) {
+            const auto merged = entry_states[i]
+                ? static_cast<GprMask>(*entry_states[i] & incoming) : incoming;
+            if (entry_states[i] && *entry_states[i] == merged)
+                return;
+            entry_states[i] = merged;
+            if (!entry_queued[i]) {
+                entry_queued[i] = 1U;
+                entry_pending.push_back(i);
+            }
+        };
+        merge_entry(0U, {});
+        while (!entry_pending.empty()) {
+            const auto i = entry_pending.back();
+            entry_pending.pop_back();
+            entry_queued[i] = 0U;
+            const auto incoming = *entry_states[i];
+            const auto& transfer = transfers[i];
+            auto outgoing = static_cast<GprMask>((incoming & ~transfer.kill) | transfer.establish);
+            if (incoming & transfer.copy_from)
+                outgoing = static_cast<GprMask>(outgoing | transfer.copy_to);
+            for (const auto target : successors[i])
+                merge_entry(target, outgoing);
+        }
+        for (std::size_t i{}; i < count; ++i)
+            if (entry_states[i])
+                result.entry_reachable_before[i] = *entry_states[i];
         return result;
     }
 
@@ -2924,6 +3183,88 @@ private:
         if (mnemonic(result).empty())
             return std::nullopt;
         return result;
+    }
+
+    /// Relaxes local REL8 branches against the final emitted layout, including expansion of other branches.
+    /// Preserved instruction-length macros keep ordinary instruction widths fixed; only direct branches can grow.
+    [[nodiscard]] static std::vector<std::uint8_t> resolve_local_short_branch_layout(
+        std::span<const Instruction> instructions, std::span<const core::Address> sorted_instruction_addresses,
+        const std::map<core::Address, std::size_t>& instruction_runs, std::uint64_t preferred_image_base,
+        bool relax_stack_alignment) {
+        std::vector<std::uint8_t> preserve_short(instructions.size());
+        std::map<core::Address, std::size_t> emitted_instruction_indexes;
+        for (std::size_t i{}; i < instructions.size(); ++i)
+            emitted_instruction_indexes.try_emplace(instructions[i].address, i);
+
+        const auto is_local_target = [&](const Instruction& instruction) {
+            return instruction.branch_target &&
+                   std::ranges::binary_search(sorted_instruction_addresses, *instruction.branch_target);
+        };
+        for (std::size_t i{}; i < instructions.size(); ++i) {
+            const auto& instruction = instructions[i];
+            if (instruction.bytes.size() != 2U || !is_relative_branch_mnemonic(
+                    normalized_register_token(mnemonic(instruction.assembly))) || !is_local_target(instruction))
+                continue;
+            const auto& target = *instruction.branch_target;
+            if (instruction_runs.at(instruction.address) != instruction_runs.at(target) ||
+                instruction.address.offset > std::numeric_limits<std::uint64_t>::max() - 2U)
+                continue;
+            const auto next = instruction.address.offset + 2U;
+            preserve_short[i] = static_cast<std::uint8_t>(target.offset >= next
+                ? target.offset - next <= 127U : next - target.offset <= 128U);
+        }
+
+        const auto encoded_length = [&](std::size_t instruction_index) {
+            const auto& instruction = instructions[instruction_index];
+            const auto operation = normalized_register_token(mnemonic(instruction.assembly));
+            if (instruction.bytes.size() != 2U || !is_relative_branch_mnemonic(operation))
+                return instruction.bytes.size();
+
+            const bool local_target = is_local_target(instruction);
+            std::vector<std::string_view> ignored_symbols;
+            std::vector<std::uint64_t> ignored_relocated_targets;
+            const auto rendered = render_instruction(instruction, local_target, sorted_instruction_addresses,
+                                                       preferred_image_base, ignored_symbols,
+                                                       ignored_relocated_targets,
+                                                       preserve_short[instruction_index] != 0U,
+                                                       relax_stack_alignment);
+            if (!rendered || rendered->find(" NEAR PTR ") == std::string::npos)
+                return instruction.bytes.size();
+            return operation == "JMP" || operation == "JMPQ" ? std::size_t{5U} : std::size_t{6U};
+        };
+
+        // Widening an edge can push another REL8 edge across its range. Recompute the bounded per-function layout
+        // until every remaining SHORT branch fits; each pass widens at least one branch or terminates.
+        for (;;) {
+            std::vector<std::uint64_t> offsets(instructions.size());
+            std::uint64_t cursor{};
+            for (std::size_t i{}; i < instructions.size(); ++i) {
+                offsets[i] = cursor;
+                const auto length = encoded_length(i);
+                if (length > std::numeric_limits<std::uint64_t>::max() - cursor)
+                    cursor = std::numeric_limits<std::uint64_t>::max();
+                else
+                    cursor += length;
+            }
+
+            bool widened{};
+            for (std::size_t i{}; i < instructions.size(); ++i) {
+                if (preserve_short[i] == 0U || !instructions[i].branch_target)
+                    continue;
+                const auto target = emitted_instruction_indexes.find(*instructions[i].branch_target);
+                if (target == emitted_instruction_indexes.end() || offsets[i] >
+                    std::numeric_limits<std::uint64_t>::max() - 2U)
+                    continue;
+                const auto next = offsets[i] + 2U;
+                const auto target_offset = offsets[target->second];
+                if (target_offset >= next ? target_offset - next <= 127U : next - target_offset <= 128U)
+                    continue;
+                preserve_short[i] = 0U;
+                widened = true;
+            }
+            if (!widened)
+                return preserve_short;
+        }
     }
 
     /// Replaces an exact address token, leaving unrelated constants and register/memory syntax intact.

@@ -920,6 +920,26 @@ TEST(MasmDataSectionMaterialization, KeepsImportedIatBytesAndAddsConciseEnglishC
     EXPECT_NE(output->content.find("DB 90h,5h,6h,7h,8h,9h ; Address: 0x14004000A"), std::string::npos);
 }
 
+TEST(MasmDataSectionMaterialization, RejectsPartiallyOverlappingImportAndRelocationClaims) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140040000U};
+    input.original_bytes.resize(16U, 0xCCU);
+    input.import_slots.push_back({2U, 8U, {}, "GetTickCount", "ghidra-import-iat:GetTickCount"});
+    input.relocations.push_back({4U, 8U, data_sections::RelocationEncoding::pointer, "__imp_GetTickCount",
+                                 data_sections::SymbolKind::function, "GetTickCount", 0});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready); // Non-strict diagnostics remain comments.
+    EXPECT_TRUE(output->has_materialization_errors);
+    EXPECT_EQ(output->relocation_count, 0U);
+    EXPECT_EQ(output->raw_byte_count, input.original_bytes.size());
+    ASSERT_EQ(output->diagnostics.size(), 1U);
+    EXPECT_NE(output->diagnostics.front().find("Overlapping relocation or storage fields"), std::string::npos);
+}
+
 TEST(MasmDataSectionMaterialization, RetainsBytesAndReportsOverlappingRelocations) {
     data_sections::Input input;
     input.section_name = ".data";

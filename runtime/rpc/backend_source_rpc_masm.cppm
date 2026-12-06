@@ -208,7 +208,7 @@ core::Result<detail::AddressTakenCodeTargetListingCapture> detail::capture_addre
         if (decoded->length == 0U || decoded->length > probe.size() ||
             decoded->length != decoded->bytes.size() ||
             (decoded->assembly.empty() && decoded->mnemonic.empty()) ||
-            !std::ranges::equal(decoded->bytes.values(), probe.first(decoded->length))) {
+            !std::ranges::equal(decoded->bytes, probe.first(decoded->length))) {
             const auto reason = decoded->length == 0U ? "decoder_returned_zero_length"
                 : decoded->length > probe.size() ? "decoded_length_exceeds_probe"
                 : decoded->length != decoded->bytes.size() ? "decoded_byte_count_mismatch"
@@ -923,9 +923,11 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     // Switch recognition is materialization policy. Runtime supplies only the bounded captured instruction and
     // reference indexes used by the service to recognize exact x64 dispatch chains.
     std::set<masm::SwitchTableDispatchIdentity> discovered_switch_dispatches;
+    masm::SwitchTableDiscoveryStats switch_discovery_stats;
     std::vector<masm::SwitchTableDispatchCandidate> switch_candidates =
         materialization_service.discover_unseen_switch_table_dispatches(
-            input, instruction_locations, references_by_address, discovered_switch_dispatches);
+            input, instruction_locations, references_by_address, discovered_switch_dispatches,
+            &switch_discovery_stats);
     std::set<core::Address> switch_starts;
     std::map<core::Address, std::vector<core::Address>> switch_slots;
     std::map<core::Address, std::vector<core::Address>> switch_table_loads;
@@ -1414,7 +1416,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             materialization_service.order_captured_instructions(input, instruction_locations);
         ++switch_table_discovery_scan_count;
         auto nested_candidates = materialization_service.discover_unseen_switch_table_dispatches(
-            input, instruction_locations, references_by_address, discovered_switch_dispatches);
+            input, instruction_locations, references_by_address, discovered_switch_dispatches,
+            &switch_discovery_stats);
         std::vector<core::Address> nested_table_addresses;
         for (auto& nested : nested_candidates) {
             if (switch_candidates.size() >= masm::capture_limits.instructions)
@@ -1446,6 +1449,28 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                  static_cast<std::int64_t>(switch_table_discovery_scan_count));
     switch_table_span->attribute("recode.source.masm.recursive_candidate_count",
                                  static_cast<std::int64_t>(recursive_switch_table_candidate_count));
+    switch_table_span->attribute("recode.source.masm.discovery.image_base_anchor_count",
+                                 static_cast<std::int64_t>(switch_discovery_stats.image_base_anchor_count));
+    switch_table_span->attribute("recode.source.masm.discovery.parsed_table_load_count",
+                                 static_cast<std::int64_t>(switch_discovery_stats.parsed_table_load_count));
+    switch_table_span->attribute("recode.source.masm.discovery.load_without_image_base_count",
+                                 static_cast<std::int64_t>(switch_discovery_stats.load_without_image_base_count));
+    switch_table_span->attribute("recode.source.masm.discovery.suffix_start_missing_count",
+                                 static_cast<std::int64_t>(switch_discovery_stats.suffix_start_missing_count));
+    switch_table_span->attribute("recode.source.masm.discovery.suffix_instruction_count",
+                                 static_cast<std::int64_t>(switch_discovery_stats.suffix_instruction_count));
+    switch_table_span->attribute("recode.source.masm.discovery.suffix_control_flow_stop_count",
+                                 static_cast<std::int64_t>(switch_discovery_stats.suffix_control_flow_stop_count));
+    switch_table_span->attribute("recode.source.masm.discovery.suffix_lost_value_stop_count",
+                                 static_cast<std::int64_t>(switch_discovery_stats.suffix_lost_value_stop_count));
+    switch_table_span->attribute("recode.source.masm.discovery.suffix_path_end_count",
+                                 static_cast<std::int64_t>(switch_discovery_stats.suffix_path_end_count));
+    switch_table_span->attribute("recode.source.masm.discovery.suffix_indirect_jump_count",
+                                 static_cast<std::int64_t>(switch_discovery_stats.suffix_indirect_jump_count));
+    switch_table_span->attribute("recode.source.masm.discovery.suffix_unmatched_jump_count",
+                                 static_cast<std::int64_t>(switch_discovery_stats.suffix_unmatched_jump_count));
+    switch_table_span->attribute("recode.source.masm.discovery.candidate_count",
+                                 static_cast<std::int64_t>(switch_discovery_stats.candidate_count));
     switch_table_span->attribute("recode.source.masm.relocated_base_reload_count",
                                  static_cast<std::int64_t>(switch_table_relocated_base_reload_count));
     if (switch_table_relocated_base_reload_count != 0U)
