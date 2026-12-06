@@ -814,7 +814,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     std::size_t inline_switch_table_gap_probe_candidate_count{};
     std::size_t inline_switch_table_gap_probe_event_count{};
     std::set<std::pair<std::size_t, core::Address>> probed_instruction_addresses;
-    std::map<std::size_t, std::vector<std::pair<std::uint64_t, std::uint64_t>>> probed_instruction_ranges;
+    std::size_t probed_instruction_bytes{};
     std::set<core::Address> attempted_dispatch_target_probes;
     bool dispatch_target_gap_probe_pass_completed{};
     const auto fail_layout_recovery = [&](std::string message) -> void {
@@ -1033,63 +1033,65 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                         const auto& last = terminal_records.back().instruction;
                         const core::Address probe_end{target.space,
                             last.key.address.offset + last.length};
-                        if (!materialization_service.capture_function_instruction_gap(
-                                terminal_records, target, probe_end,
-                                input.functions[gap->function_index].entity_id,
-                                masm::local_function_link_name(target, "switch-gap-probe")))
+                        auto validated_probe = materialization_service.capture_function_instruction_gap(
+                            terminal_records, target, probe_end,
+                            input.functions[gap->function_index].entity_id,
+                            masm::local_function_link_name(target, "switch-gap-probe"));
+                        if (!validated_probe)
                             continue;
 
-                        bool overlaps_captured{};
-                        for (const auto& row : terminal_records) {
-                            const auto& decoded = row.instruction;
-                            const auto row_end = decoded.key.address.offset + decoded.length;
-                            const bool overlaps = std::ranges::any_of(
-                                input.functions[gap->function_index].instructions, [&](const auto& current) {
-                                    if (current.address.space != decoded.key.address.space || current.bytes.empty() ||
-                                        current.address.offset > std::numeric_limits<std::uint64_t>::max() -
-                                                                     current.bytes.size())
-                                        return false;
-                                    const auto current_end = current.address.offset + current.bytes.size();
-                                    return current.address.offset < row_end && decoded.key.address.offset < current_end;
-                                });
-                            const auto& probed_ranges = probed_instruction_ranges[gap->function_index];
-                            if (overlaps || std::ranges::any_of(probed_ranges, [&](const auto& range) {
-                                    return range.first < row_end && decoded.key.address.offset < range.second;
-                                })) {
-                                overlaps_captured = true;
-                                break;
-                            }
-                        }
+                        // The validated prefix is one contiguous interval. Check it once against
+                        // existing instructions (including earlier probes), rather than comparing
+                        // every decoded row against every instruction in the function.
+                        auto& probe_owner = input.functions[gap->function_index];
+                        const bool overlaps_captured = std::ranges::any_of(
+                            probe_owner.instructions, [&](const auto& current) {
+                                if (current.address.space != target.space || current.bytes.empty() ||
+                                    current.address.offset > std::numeric_limits<std::uint64_t>::max() -
+                                                                 current.bytes.size())
+                                    return false;
+                                const auto current_end = current.address.offset + current.bytes.size();
+                                return current.address.offset < probe_end.offset && target.offset < current_end;
+                            });
                         if (overlaps_captured)
                             continue;
 
+                        // Probes are temporary, but still participate in CFG analysis and memory
+                        // consumption. Keep them within the same aggregate capture budget as
+                        // actual instructions. Exhausting a speculative budget does not prove
+                        // that the ordinary gap recovery will fail.
+                        const auto available_instructions = masm::capture_limits.instructions -
+                            std::min(instruction_count, masm::capture_limits.instructions);
+                        const auto available_bytes = masm::capture_limits.instruction_bytes -
+                            std::min(instruction_bytes, masm::capture_limits.instruction_bytes);
+                        const auto probe_bytes = static_cast<std::size_t>(probe_end.offset - target.offset);
+                        if (validated_probe->function.instructions.size() > available_instructions -
+                                std::min(inline_switch_table_gap_probe_instruction_count, available_instructions) ||
+                            probe_bytes > available_bytes - std::min(probed_instruction_bytes, available_bytes))
+                            continue;
+                        probed_instruction_bytes += probe_bytes;
+
+                        // Reuse the validated conversion, including its direct-flow classification.
+                        // An indirect JMP/CALL may carry a decoded memory operand address; that is
+                        // not an executable CFG destination and must not become branch_target.
                         const auto& owner = functions[gap->function_index];
-                        for (const auto& row : terminal_records) {
-                            masm::Instruction converted;
-                            converted.address = row.instruction.key.address;
-                            converted.bytes = row.instruction.bytes.values();
-                            const auto instruction_text = masm::masm_instruction_text(row.instruction);
-                            if (!instruction_text)
-                                break;
-                            converted.assembly = *instruction_text;
-                            if (row.instruction.flow.target) {
-                                const auto& branch_target = *row.instruction.flow.target;
+                        for (auto& converted : validated_probe->function.instructions) {
+                            if (converted.branch_target) {
+                                const auto& branch_target = *converted.branch_target;
                                 const bool in_runtime_interval = std::ranges::any_of(
-                                    input.functions[gap->function_index].runtime_code_intervals,
+                                    probe_owner.runtime_code_intervals,
                                     [&](const auto& interval) {
                                         return interval.begin.space == branch_target.space &&
                                                interval.end_exclusive.space == branch_target.space &&
                                                interval.begin.offset <= branch_target.offset &&
                                                branch_target.offset < interval.end_exclusive.offset;
                                     });
-                                if (owner.body.contains(branch_target) ||
-                                    instruction_locations.contains(branch_target) || in_runtime_interval)
-                                    converted.branch_target = branch_target;
+                                if (!owner.body.contains(branch_target) &&
+                                    !instruction_locations.contains(branch_target) && !in_runtime_interval)
+                                    converted.branch_target.reset();
                             }
                             probed_instruction_addresses.emplace(gap->function_index, converted.address);
-                            probed_instruction_ranges[gap->function_index].emplace_back(
-                                converted.address.offset, converted.address.offset + converted.bytes.size());
-                            input.functions[gap->function_index].instructions.push_back(std::move(converted));
+                            probe_owner.instructions.push_back(std::move(converted));
                             ++inline_switch_table_gap_probe_instruction_count;
                             ++newly_probed_instruction_count;
                         }
@@ -1125,10 +1127,12 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         }
 
         if (!probed_instruction_addresses.empty()) {
-            for (const auto& [function_index, address] : probed_instruction_addresses) {
+            // Remove all speculative rows in one pass per function, preserving the
+            // original captured rows even when many probe destinations share an owner.
+            for (std::size_t function_index{}; function_index < input.functions.size(); ++function_index) {
                 auto& instructions = input.functions[function_index].instructions;
                 std::erase_if(instructions, [&](const auto& instruction) {
-                    return instruction.address == address;
+                    return probed_instruction_addresses.contains({function_index, instruction.address});
                 });
             }
             materialization_service.order_captured_instructions(input, instruction_locations);

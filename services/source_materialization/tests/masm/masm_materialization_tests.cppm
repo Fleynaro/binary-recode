@@ -4051,6 +4051,16 @@ TEST(MasmMaterializationService, CapturesIndirectTerminalBranchWithAddressOperan
     EXPECT_EQ(captured->function.instructions.back().assembly, "JMP qword ptr [140030000h]");
     EXPECT_TRUE(captured->control_references.empty());
     EXPECT_TRUE(service.address_taken_code_target_transfer_targets(*captured).empty());
+
+    // Inline switch-gap probes use this exact bounded capture as well. The indirect
+    // memory operand is not a direct CFG edge in either recovery mode.
+    const auto gap = service.capture_function_instruction_gap(
+        records, first, {first.space, first.offset + 7U}, "masm.switch_gap_probe",
+        masm::local_function_link_name(first, "switch-gap-probe"));
+    ASSERT_TRUE(gap);
+    ASSERT_EQ(gap->function.instructions.size(), 2U);
+    EXPECT_FALSE(gap->function.instructions.back().branch_target);
+    EXPECT_TRUE(gap->control_references.empty());
 }
 
 TEST(MasmMaterializationService, FindsUniqueDirectTransfersOutsideCapturedAddressTakenBody) {
