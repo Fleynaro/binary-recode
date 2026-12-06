@@ -465,9 +465,9 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
         "search/global", object({{"query", "Pl"}, {"filter", "types"}, {"typePicker", true},
                                  {"limit", std::int64_t{2}}, {"requestId", "rpc-type-picker-limited"}}));
     ASSERT_LE(limited_picker_search.at("results").array().size(), 2U);
-    EXPECT_THROW(service().handle(
+    EXPECT_THROW(static_cast<void>(service().handle(
                      "search/global", object({{"query", "Pl"}, {"filter", "types"}, {"typePicker", true},
-                                              {"pageCategory", "struct"}, {"requestId", "rpc-invalid-picker"}})),
+                                              {"pageCategory", "struct"}, {"requestId", "rpc-invalid-picker"}}))),
                  RpcError);
     const auto& player_result = *std::ranges::find_if(type_search.at("results").array(), [](const auto& result) {
         return result.at("kind").string() == "types" && result.at("name").string() == "Player";

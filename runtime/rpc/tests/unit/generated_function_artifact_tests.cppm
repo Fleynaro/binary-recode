@@ -249,6 +249,68 @@ TEST(RuntimeRpcRecoveredSignatureSource, NeverParsesGeneratedPresentationForSign
     EXPECT_FALSE(empty_native_source);
 }
 
+/// Keeps queued cache invalidation from pinning the project state mutex while source publication is busy.
+TEST(RuntimeRpcGeneratedFunctionInvalidation, ReleasesProjectStateWhileWaitingForPublicationMutex) {
+    ScopedRpcProject project;
+    rpc_service::BackendProjectState project_state;
+    project_state.facade = project.facade();
+    rpc_service::BackendQueryState query_state;
+    rpc_service::BackendListingState listing_state;
+    rpc_service::BackendSourceState source_state;
+    std::jthread generation_worker;
+    std::shared_mutex state_mutex;
+    std::atomic_uint32_t queued_task_waiters{};
+    std::shared_mutex source_publication_mutex;
+    std::atomic_uint32_t invalidated_function_count{};
+    const auto materialization_service =
+        std::make_shared<const recode::services::source_materialization::SourceMaterializationService>();
+    rpc_service::BackendSourceRpcContext context{
+        .project_state = project_state,
+        .query_state = query_state,
+        .listing_state = listing_state,
+        .source_state = source_state,
+        .materialization_service = materialization_service,
+        .generation_worker = generation_worker,
+        .state_mutex = state_mutex,
+        .queued_task_waiters = queued_task_waiters,
+        .source_publication_mutex = source_publication_mutex,
+        .invalidate_function_source_artifacts = [&](std::string_view) {
+            invalidated_function_count.fetch_add(1U, std::memory_order_relaxed);
+        },
+    };
+    rpc_service::BackendSourceRpcService source_rpc{std::move(context)};
+
+    std::unique_lock publication_lock{source_publication_mutex};
+    std::atomic_bool invalidation_started{};
+    const std::array function_ids{std::string{"function-1"}};
+    std::jthread invalidator([&] {
+        invalidation_started.store(true, std::memory_order_release);
+        source_rpc.invalidate_queued_function_sources(function_ids);
+    });
+    while (!invalidation_started.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds{20});
+
+    bool state_mutex_available_while_publication_is_held{};
+    const auto state_probe_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{250};
+    while (std::chrono::steady_clock::now() < state_probe_deadline) {
+        {
+            std::unique_lock state_probe{state_mutex, std::try_to_lock};
+            if (state_probe.owns_lock()) {
+                state_mutex_available_while_publication_is_held = true;
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+
+    publication_lock.unlock();
+    invalidator.join();
+
+    EXPECT_TRUE(state_mutex_available_while_publication_is_held);
+    EXPECT_EQ(invalidated_function_count.load(std::memory_order_relaxed), 1U);
+}
+
 /// Keeps sibling artifacts produced after a coordinator run starts out of that run's signature inputs.
 TEST(RuntimeRpcRecoveredSignatureSource, ExcludesArtifactsAtOrAfterCoordinatorRunWatermark) {
     using rpc_service::BackendSourceRpcService;

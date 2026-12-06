@@ -62,8 +62,6 @@ target_link_libraries(recode_runtime_rpc_tests PRIVATE
     ReCode::RuntimeRpc
     ReCode::PatchTestRuntime
     ReCode::TestReportSnapshots
-    analyzer_pdb_universal
-    analyzer_demangler_microsoft
     GTest::gtest_main
 )
 target_compile_features(recode_runtime_rpc_tests PRIVATE cxx_std_23)

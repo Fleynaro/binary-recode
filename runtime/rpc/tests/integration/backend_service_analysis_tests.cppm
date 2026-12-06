@@ -43,7 +43,7 @@ namespace {
 /// Verifies the real analyzer catalog, selection validation, lifecycle events, and projected revision.
 TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
     const auto catalog = service().handle("analysis/catalog", object({}));
-    ASSERT_EQ(catalog.array().size(), 30U);
+    ASSERT_EQ(catalog.array().size(), 31U);
     EXPECT_TRUE(std::ranges::none_of(catalog.array(), [](const auto& analyzer) {
         return analyzer.at("id").string() == "pe-load" || analyzer.at("id").string() == "native-analysis";
     }));

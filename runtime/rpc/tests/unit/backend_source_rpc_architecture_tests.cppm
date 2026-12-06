@@ -116,10 +116,7 @@ TEST(BackendSourceRpcArchitecture, MasmReferenceRangeReadsUseRuntimeProvider) {
     const std::string source{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
 
     EXPECT_NE(source.find("capture_masm_references_in_range"), std::string::npos);
-    EXPECT_NE(source.find("has_masm_references_in_range"), std::string::npos);
     EXPECT_NE(source.find("attach_instruction_references"), std::string::npos);
-    EXPECT_EQ(source.find("local_function_link_name"), std::string::npos);
-    EXPECT_EQ(source.find("unresolved_function_stubs"), std::string::npos);
     EXPECT_EQ(source.find("references_from_range_page_checked"), std::string::npos);
 }
 

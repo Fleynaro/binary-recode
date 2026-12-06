@@ -1918,6 +1918,24 @@ BackendSourceRpcService::regenerate_masm_data_section(
     std::vector<std::string> part_type_roots;
     part_type_roots.reserve(input.symbols.size() + input.data_objects.size());
     add_dependency(core::SourceDependencyEntityKind::memory_region, region.id.value());
+    for (const auto& [id, global] : globals_by_id) {
+        static_cast<void>(id);
+        if (global.space != region.range.start.space.name() ||
+            global.address < region.range.start.offset)
+            continue;
+        const auto section_offset = global.address - region.range.start.offset;
+        if (section_offset < part_begin || section_offset >= part_end)
+            continue;
+        // The data-section symbol inventory and the source declaration can resolve different partial type facts.
+        // Preserve the canonical symbol type as a direct reverse dependency even if descriptor closure is incomplete.
+        auto source_type_id = global.type_id.empty() ? GlobalSymbolPolicy::primitive_type_id(global.size)
+                                                      : global.type_id;
+        // Generated global headers use uint1 even when an imported untyped symbol has no known extent.
+        // Keep the MASM section's reverse dependency aligned with that declaration fallback.
+        if (source_type_id.empty())
+            source_type_id = "type.uint1";
+        add_dependency(core::SourceDependencyEntityKind::data_type, source_type_id);
+    }
     for (const auto& symbol : input.symbols) {
         if (symbol.offset < part_begin || symbol.offset >= part_end)
             continue;
@@ -1958,6 +1976,9 @@ BackendSourceRpcService::regenerate_masm_data_section(
         part_type_roots.pop_back();
         if (type_id.empty() || !part_visited_type_ids.emplace(type_id).second)
             continue;
+        // Keep the direct source dependency even when a built-in or partially imported descriptor is unavailable.
+        // Coverage remains marked partial below, but reverse lookups must still find the section that names the type.
+        add_dependency(core::SourceDependencyEntityKind::data_type, type_id);
         const auto found = types_by_id.find(type_id);
         if (found == types_by_id.end()) {
             dependency_coverage = core::SourceDependencyCoverage::partial;

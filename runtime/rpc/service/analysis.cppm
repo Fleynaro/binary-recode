@@ -3,6 +3,8 @@
 export module recode.runtime.rpc.service.analysis;
 
 import analyzer;
+// The analyzer types re-export PE-loader values; this explicit import makes that BMI edge visible to MSVC's scanner.
+import pe_loader;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.observability.telemetry;

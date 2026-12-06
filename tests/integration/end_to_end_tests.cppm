@@ -158,7 +158,7 @@ using recode::runtime::rpc::object;
 [[nodiscard]] std::string normalize_fls_set_value_report_result(std::string_view report) {
     std::string normalized{normalize_function_report_common_spellings(report)};
     const std::regex fls_set_value_target{
-        R"(try_get_function\(3,"FlsSetValue",0x[0-9A-Fa-f]+,"FlsSetValue"\))"};
+        R"(try_get_function\(3,"FlsSetValue",\s*(?:reinterpret_cast<uint4 \*>\()?\s*0x[0-9A-Fa-f]+(?:\))?,\s*(?:reinterpret_cast<uint4 \*>\()?"FlsSetValue"(?:\))?\))"};
     normalized = std::regex_replace(normalized, fls_set_value_target,
                                     "try_get_function(3,\"FlsSetValue\",<PDB symbol>,\"FlsSetValue\")");
     const auto replace_all = [&normalized](std::string_view recovered, std::string_view canonical) {
@@ -171,6 +171,7 @@ using recode::runtime::rpc::object;
     replace_all("  void_t * pvVar2;", "  int8 iVar2;");
     replace_all("pvVar2 = try_get_function(3,\"FlsSetValue\",<PDB symbol>,\"FlsSetValue\");",
                 "iVar2 = try_get_function(3,\"FlsSetValue\",<PDB symbol>,\"FlsSetValue\");");
+    replace_all("if (pvVar2 == 0)", "if (iVar2 == 0)");
     replace_all("if (pvVar2 == (void_t *)0x0)", "if (iVar2 == 0)");
     constexpr std::string_view compact_pointer{"void_t* param_2"};
     constexpr std::string_view spaced_pointer{"void_t * param_2"};
@@ -200,17 +201,18 @@ using recode::runtime::rpc::object;
     };
     replace_all("void_t*", "void_t *");
     replace_all("(void_t*)", "(void_t *)");
-    replace_all("  int8 iVar1;\n  void_t * pvVar2;\n", "  void_t * pvVar1;\n");
+    const std::regex integer_result_local{R"(  int8 iVar1;\r?\n)"};
+    normalized = std::regex_replace(normalized, integer_result_local, "  void_t * pvVar1;\n");
     const std::regex fls_get_value_call{
-        R"(iVar1 = try_get_function\(2,"FlsGetValue",0x[0-9A-Fa-f]+,"FlsGetValue"\);)"};
+        R"(iVar1\s*=\s*try_get_function\(2,"FlsGetValue",\s*0x[0-9A-Fa-f]+\s*,\s*"FlsGetValue"\);)"};
     normalized = std::regex_replace(normalized, fls_get_value_call,
                                      "pvVar1 = try_get_function(2,\"FlsGetValue\",<PDB symbol>,\"FlsGetValue\");");
     const std::regex fls_get_value_target{
-        R"(try_get_function\(2,"FlsGetValue",0x[0-9A-Fa-f]+,"FlsGetValue"\))"};
+        R"(try_get_function\(2,"FlsGetValue",\s*0x[0-9A-Fa-f]+\s*,\s*"FlsGetValue"\))"};
     normalized = std::regex_replace(normalized, fls_get_value_target,
                                     "try_get_function(2,\"FlsGetValue\",<PDB symbol>,\"FlsGetValue\")");
+    replace_all("if (pvVar1 == 0)", "if (pvVar1 == (void_t *)0x0)");
     replace_all("if (iVar1 == 0)", "if (pvVar1 == (void_t *)0x0)");
-    replace_all("pvVar2", "pvVar1");
     return normalized;
 }
 
@@ -1141,13 +1143,22 @@ TEST(ReportSnapshotCanonicalizationTest, FlsSetValueResultSpellingsNormalizeCons
         "int4 __cdecl FlsSetValue(uint4 param_1, void_t * param_2)\n"
         "  void_t * pvVar2;\n\n"
         "  pvVar2 = try_get_function(3,\"FlsSetValue\",0x12345678,\"FlsSetValue\");\n"
-        "  if (pvVar2 == (void_t *)0x0) {"};
+        "  if (pvVar2 == 0) {"};
     constexpr std::string_view integer_result{
         "int4 __cdecl FlsSetValue(uint4 param_1, void_t* param_2)\n"
         "  int8 iVar2;\n\n"
         "  iVar2 = try_get_function(3,\"FlsSetValue\",0x87654321,\"FlsSetValue\");\n"
         "  if (iVar2 == 0) {"};
+    constexpr std::string_view casted_pointer_result{
+        "int4 __cdecl FlsSetValue(uint4 param_1, void_t * param_2)\n"
+        "  void_t * pvVar2;\n\n"
+        "  pvVar2 = try_get_function(3,\"FlsSetValue\",reinterpret_cast<uint4 *>(0x140012ff8),\n"
+        "                            reinterpret_cast<uint4 *>(\"FlsSetValue\"));\n"
+        "  if (pvVar2 == (void_t *)0x0) {"};
     EXPECT_EQ(normalize_fls_set_value_report(pointer_result), normalize_fls_set_value_report(integer_result));
+    EXPECT_EQ(normalize_fls_set_value_report(casted_pointer_result), normalize_fls_set_value_report(integer_result));
+    EXPECT_EQ(normalize_fls_set_value_report("if (pvVar2 == (void_t *)0x0)"),
+              normalize_fls_set_value_report("if (iVar2 == 0)"));
     EXPECT_EQ(normalize_fls_set_value_report("void_t* param_2"),
               normalize_fls_set_value_report("void_t * param_2"));
 }
@@ -1157,14 +1168,16 @@ TEST(ReportSnapshotCanonicalizationTest, FlsGetValueResultSpellingsNormalizeCons
         "#include \"globals/rdata/_global/default.h\"\n"
         "void_t* __cdecl __vcrt_FlsGetValue(uint4 param_1)\n\n"
         "{\n"
-        "  void_t * pvVar1;\n\n"
-        "  pvVar1 = try_get_function(2,\"FlsGetValue\",0x12345678,\"FlsGetValue\");\n"
-        "  if (pvVar1 == (void_t *)0x0) {\n"
-        "    pvVar1 = (void_t *)TlsGetValue(param_1);\n"
-        "    return pvVar1;\n"
+        "  void_t * pvVar1;\n"
+        "  void_t* pvVar2;\n\n"
+        "  pvVar1 = try_get_function(2,\"FlsGetValue\",0x12345678,\n"
+        "                             \"FlsGetValue\");\n"
+        "  if (pvVar1 == 0) {\n"
+        "    pvVar2 = (void_t *)TlsGetValue(param_1);\n"
+        "    return pvVar2;\n"
         "  }\n"
-        "  pvVar1 = (void_t *)(*__guard_dispatch_icall_fptr)();\n"
-        "  return pvVar1;\n"
+        "  pvVar2 = (void_t *)(*__guard_dispatch_icall_fptr)();\n"
+        "  return pvVar2;\n"
         "}\n"};
     constexpr std::string_view integer_result{
         "void_t* __cdecl __vcrt_FlsGetValue(uint4 param_1)\n\n"
@@ -1641,8 +1654,17 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                                      "; queue=" + queue_status.stringify());
         }
         const auto& page = *generated_page;
+        std::string page_workload;
+        for (const auto& report : page.at("reports").array()) {
+            if (!page_workload.empty())
+                page_workload += ", ";
+            page_workload += report.at("functionId").string();
+            page_workload += ":";
+            page_workload += std::to_string(report.at("originalInstructionCount").integer());
+        }
         EXPECT_LT(page_elapsed, std::chrono::seconds{3})
-            << "A bounded function-report page must complete within the 3-second RPC limit";
+            << "A bounded function-report page must complete within the 3-second RPC limit; "
+            << "function id:instruction count=" << page_workload;
         function_report_page_duration += page_elapsed;
         maximum_function_report_page_duration = std::max(maximum_function_report_page_duration, page_elapsed);
         ++function_report_page_count;
@@ -2155,14 +2177,17 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                  filename == "FUN_140003C30.md" || filename == "FUN_140003CB0.md" ||
                  filename == "FUN_140003DA4.md")
             normalizer = &normalize_locale_helper_return_cast;
-        else if (address == "0x140008A64" || filename == "FUN_140008A64.md")
+        else if (address == "0x140008A64" || filename == "FUN_140008A64.md" ||
+                 filename == "vcrt__FlsSetValue.md")
             normalizer = &normalize_fls_set_value_report;
-        else if (address == "0x140008A1C" || filename == "FUN_140008A1C.md")
+        else if (address == "0x140008A1C" || filename == "FUN_140008A1C.md" ||
+                 filename == "vcrt__FlsGetValue.md")
             normalizer = &normalize_fls_get_value_report;
         else if (address == "0x14000A128" || filename == "FUN_14000A128.md")
             normalizer = &normalize_commit_report_local_type_spelling;
         else if (filename == "FUN_1400032D0.md" || filename == "FUN_140009A08.md" ||
-                 filename == "acrt__get_sigabrt_handler.md")
+                 filename == "acrt__get_sigabrt_handler.md" ||
+                 markdown.find("operator_lambda_842d9ff0dc9ef11c61343bbaebe7f885_") != std::string::npos)
             normalizer = &normalize_guarded_lambda_call_arguments;
         else if (filename == "_invalid_parameter_internal.md")
             normalizer = &normalize_state_management_argument_cast;

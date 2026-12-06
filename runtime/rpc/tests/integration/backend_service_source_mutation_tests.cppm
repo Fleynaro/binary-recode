@@ -1439,6 +1439,43 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         ASSERT_NE(materialized_source, materialized_tree.at("files").array().end());
         ASSERT_TRUE(materialized_source->at("materialized").boolean()) << materialized_source->stringify();
     }
+    auto indexing_status = service().handle("taskQueue/status", object({}));
+    const auto indexing_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while ((!indexing_status.at("backfill").at("enumerationComplete").boolean() ||
+            !indexing_status.at("decompilationWork").at("ready").boolean()) &&
+           std::chrono::steady_clock::now() < indexing_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        indexing_status = service().handle("taskQueue/status", object({}));
+    }
+    ASSERT_TRUE(indexing_status.at("backfill").at("enumerationComplete").boolean())
+        << "The indexed function inventory must be ready before full MASM regeneration";
+    ASSERT_TRUE(indexing_status.at("decompilationWork").at("ready").boolean())
+        << "Function coverage must be reconciled before full MASM regeneration";
+    const auto assembly_generation =
+        service().handle("taskQueue/regenerateAllSources", object({{"masmOnly", true}}));
+    const auto assembly_task_id = assembly_generation.at("taskId").integer();
+    ASSERT_GT(assembly_task_id, 0);
+    JsonValue assembly_runs{nullptr};
+    std::string assembly_run_status;
+    const auto assembly_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+    while (std::chrono::steady_clock::now() < assembly_deadline) {
+        assembly_runs = service().handle(
+            "taskQueue/runs", object({{"taskId", assembly_task_id}, {"limit", std::int64_t{20}}}));
+        if (!assembly_runs.at("runs").array().empty()) {
+            const auto& run = assembly_runs.at("runs").array().front();
+            assembly_run_status = run.at("status").string();
+            if (assembly_run_status == "completed")
+                break;
+            if (assembly_run_status == "failed" || assembly_run_status == "cancelled" ||
+                assembly_run_status == "superseded") {
+                FAIL() << "Full MASM regeneration ended as " << assembly_run_status << ": " << run.stringify();
+                return;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    }
+    ASSERT_EQ(assembly_run_status, "completed")
+        << "Full MASM regeneration did not finish: " << assembly_runs.stringify();
     const auto function_id = function_id_for_export("filler_engine_a");
     const auto engine_state_symbol_id = global_id_for_export("engine_state");
     const auto source_tree = service().handle("source/tree", object({}));
@@ -1600,12 +1637,12 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     EXPECT_EQ(source_dependents.at("pendingSourceFiles").integer(), 0);
     const auto section_function_dependents = service().handle(
         "source/dependents",
-        object({{"entityKind", "function"}, {"entityId", function_id_for_export("filler_engine_a")},
+        object({{"entityKind", "function"}, {"entityId", function_id_for_export("callback_add")},
                 {"limit", std::int64_t{100}}}));
     EXPECT_TRUE(std::ranges::any_of(section_function_dependents.at("sourceFiles").array(), [](const auto& file) {
         return file.at("relativePath").string().starts_with("asm/");
     })) << "Function entities used by a section must resolve to its indexed part: "
-        << section_function_dependents.stringify();
+        << section_function_dependents.stringify() << "; full MASM regeneration runs: " << assembly_runs.stringify();
     std::ifstream initial_global_header(global_file->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(initial_global_header);
     const std::string initial_global_contents((std::istreambuf_iterator<char>(initial_global_header)),
@@ -1635,7 +1672,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         object({{"entityKind", "dataType"}, {"entityId", original_type_id}, {"limit", std::int64_t{100}}}));
     EXPECT_TRUE(std::ranges::any_of(section_type_dependents.at("sourceFiles").array(), [](const auto& file) {
         return file.at("relativePath").string().starts_with("asm/");
-    })) << "Data types used by a section must resolve to its indexed part: " << section_type_dependents.stringify();
+    })) << "Data types used by a section must resolve to its indexed part: " << section_type_dependents.stringify()
+        << "; full MASM regeneration runs: " << assembly_runs.stringify();
     const auto name_range = global_name_entry->at("range");
     const auto resolved_global_name =
         service().handle("source/resolveSymbol", object({{"documentPath", global_header_path},

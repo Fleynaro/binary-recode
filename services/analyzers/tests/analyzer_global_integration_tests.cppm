@@ -435,7 +435,7 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
         progress_snapshots.push_back(progress);
     });
 
-    ASSERT_EQ(manager.registry().analyzers().size(), 37U);
+    ASSERT_EQ(manager.registry().analyzers().size(), 38U);
     const auto first = manager.analyze();
     ASSERT_TRUE(first.completed) << std::accumulate(
         first.errors.begin(), first.errors.end(), std::string{},

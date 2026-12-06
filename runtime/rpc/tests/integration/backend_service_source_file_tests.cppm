@@ -34,6 +34,13 @@ namespace {
 namespace telemetry = recode::observability::telemetry;
 
 TEST_F(BackendServiceIntegrationTest, GenericSourceFileSharesTypeFunctionAndGlobalMembers) {
+    // Other integration cases share this backend process and can leave project symbols or analysis state behind.
+    // Run this membership test against a fresh root so its global lookup comes from its own fixture analysis.
+    const auto closed = service().handle("project/close", object({}));
+    ASSERT_EQ(closed.at("state").string(), "closed");
+    reopen_after_close();
+    ASSERT_TRUE(setup_error_.empty()) << setup_error_;
+
     JsonValue::Array analyzer_ids;
     for (const auto& analyzer : service().handle("analysis/catalog", object({})).array()) {
         const auto& analyzer_id = analyzer.at("id").string();

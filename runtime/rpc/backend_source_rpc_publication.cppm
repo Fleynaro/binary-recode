@@ -639,10 +639,24 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
     span.attribute("recode.source.task_invalidate.function_count", static_cast<std::int64_t>(function_ids.size()));
     const auto state_lock_started = std::chrono::steady_clock::now();
     std::unique_lock state_lock{context_.state_mutex, std::defer_lock};
-    while (!state_lock.try_lock()) {
-        // A request that awaits queue work cannot make progress until the queued publisher releases this lane.
-        if (context_.queued_task_waiters.load(std::memory_order_acquire) != 0U)
+    std::unique_lock publication_lock{context_.source_publication_mutex, std::defer_lock};
+    auto publication_lock_started = std::chrono::steady_clock::time_point{};
+    for (;;) {
+        if (!state_lock.try_lock()) {
+            // A request that awaits queue work cannot make progress until the queued publisher releases this lane.
+            if (context_.queued_task_waiters.load(std::memory_order_acquire) != 0U)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            continue;
+        }
+        if (publication_lock.try_lock())
             break;
+
+        // Source tree/file publication can be a long operation. Do not block every RPC behind the project-state
+        // mutex while waiting for it; retry the ordered state-then-publication lock pair after yielding the state.
+        if (publication_lock_started == std::chrono::steady_clock::time_point{})
+            publication_lock_started = std::chrono::steady_clock::now();
+        state_lock.unlock();
         std::this_thread::sleep_for(std::chrono::milliseconds{1});
     }
     span.attribute("recode.source.task_invalidate.state_mutex_wait_us",
@@ -652,12 +666,19 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
     span.attribute("recode.source.task_invalidate.state_mutex_acquired", state_lock.owns_lock());
     span.attribute("recode.source.task_invalidate.queued_waiters",
                    static_cast<std::int64_t>(context_.queued_task_waiters.load(std::memory_order_acquire)));
-    const auto publication_lock_started = std::chrono::steady_clock::now();
-    std::scoped_lock publication_lock{context_.source_publication_mutex};
-    span.attribute("recode.source.task_invalidate.publication_mutex_wait_us",
-                   std::chrono::duration_cast<std::chrono::microseconds>(
-                       std::chrono::steady_clock::now() - publication_lock_started)
-                       .count());
+    if (!publication_lock.owns_lock()) {
+        if (publication_lock_started == std::chrono::steady_clock::time_point{})
+            publication_lock_started = std::chrono::steady_clock::now();
+        while (!publication_lock.try_lock())
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    span.attribute(
+        "recode.source.task_invalidate.publication_mutex_wait_us",
+        publication_lock_started == std::chrono::steady_clock::time_point{}
+            ? 0
+            : std::chrono::duration_cast<std::chrono::microseconds>(
+                  std::chrono::steady_clock::now() - publication_lock_started)
+                  .count());
     std::int64_t invalidated_count{};
     const auto invalidation_started = std::chrono::steady_clock::now();
     for (const auto& function_id : function_ids) {

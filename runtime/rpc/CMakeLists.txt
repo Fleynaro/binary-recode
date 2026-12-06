@@ -78,7 +78,9 @@ target_sources(recode_runtime_rpc PUBLIC
         backend_source_rpc_mutations.cppm
 )
 add_library(ReCode::RuntimeRpc ALIAS recode_runtime_rpc)
+# RPC modules call the analyzer API directly, so its implementation target belongs in this target's link interface.
 target_link_libraries(recode_runtime_rpc PUBLIC
+    ReCode::Analyzer
     ReCode::SourceMaterialization
     ReCode::RuntimeProject
     ReCode::PcodeEmulator

@@ -115,6 +115,8 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"taskQueue/list"},
         std::string_view{"taskQueue/runs"},
         std::string_view{"taskQueue/startDecompileAll"},
+        std::string_view{"taskQueue/regenerateAllSources"},
+        std::string_view{"taskQueue/regenerateAllFunctionAssembly"},
         std::string_view{"taskQueue/status"},
         std::string_view{"source/map"},
         std::string_view{"source/refreshEntity"},

@@ -8,7 +8,7 @@
 - **Limits:** functions=50, decompilations=10, instructions=1000, sqlite_instructions=200, text_chars=100
 - **Load revision:** 102
 - **Analysis revision:** 104
-- **Analyzer profile:** full (35 registered)
+- **Analyzer profile:** full (36 registered)
 - **Entity profile:** complete
 - **SQLite checkpoint:** 104
 
@@ -31,6 +31,7 @@
 - `Create Address Tables`
 - `Create Thunks Early`
 - `Data Reference`
+- `Data Referenced Function Discovery`
 - `Decompiler Parameter ID`
 - `Decompiler Switch Analysis`
 - `Demangler Microsoft`

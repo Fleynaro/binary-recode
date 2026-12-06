@@ -75,6 +75,7 @@ using recode::runtime::rpc::service::TraceAnalysisTaskQueue;
 using recode::runtime::rpc::service::AnalysisRpcService;
 using recode::runtime::rpc::service::EventsRpcService;
 using recode::runtime::rpc::service::FunctionRpcContext;
+using recode::runtime::rpc::service::FunctionReportMetadata;
 using recode::runtime::rpc::service::FunctionRpcService;
 using recode::runtime::rpc::service::GeneratedFunctionSourceArtifact;
 using recode::runtime::rpc::service::listing_row_address;
@@ -2062,7 +2063,8 @@ private:
     [[nodiscard]] JsonValue function_metadata(
         const core::FunctionSnapshot& function,
         std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
-        std::span<const core::Instruction> report_instructions = {}) const {
+        std::span<const core::Instruction> report_instructions = {},
+        source::GeneratedArtifactHandle* report_artifact = nullptr) const {
         telemetry::Span span{"rpc.function.metadata", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "rpc"};
         auto result = function_summary(function).object();
@@ -2087,6 +2089,8 @@ private:
             const auto artifact = source_rpc_.generated_function_artifact(
                 function, nullptr, nullptr, project_query, nullptr, false, false,
                 source::GeneratedFunctionArtifactBuildMode::source_text, report_instructions);
+            if (report_artifact != nullptr)
+                *report_artifact = artifact;
             has_hidden_return_parameter = artifact && artifact->has_hidden_return_parameter;
         }
         span.attribute("recode.function.signature_status",
@@ -4324,6 +4328,17 @@ private:
                     return function_metadata(function, report_query ? std::move(report_query) : project_query,
                                              report_instructions);
                 },
+            .function_report_metadata =
+                [this, project_query](
+                    const core::FunctionSnapshot& function,
+                    std::shared_ptr<const core::contracts::IProjectQuery> report_query,
+                    std::span<const core::Instruction> report_instructions) {
+                    source::GeneratedArtifactHandle artifact;
+                    auto metadata = function_metadata(
+                        function, report_query ? std::move(report_query) : project_query,
+                        report_instructions, std::addressof(artifact));
+                    return FunctionReportMetadata{std::move(metadata), std::move(artifact)};
+                },
             .instruction_dto = [this](const core::Instruction& instruction) { return instruction_dto(instruction); },
             .low_pcode_operations =
                 [this](const core::Instruction& instruction) {
@@ -4363,7 +4378,7 @@ private:
                     const auto artifact = source_rpc_.generated_function_artifact(
                         function, nullptr, &cache_hit,
                         report_query ? std::move(report_query) : project_query, nullptr, true, false,
-                        source::GeneratedFunctionArtifactBuildMode::source_text, report_instructions);
+                        source::GeneratedFunctionArtifactBuildMode::source_text, report_instructions, true);
                     if (!artifact)
                         throw RpcError{-32001, "Generated function artifact could not be pinned for source output"};
                     return GeneratedFunctionSourceArtifact{artifact->source, artifact->signature};

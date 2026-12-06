@@ -156,7 +156,9 @@ protected:
             test_name.starts_with("SnapshotCreation") || test_name.starts_with("SnapshotLocalTypeAssignment") ||
             test_name.starts_with("GeneratedLocalArray") || test_name.starts_with("FunctionReportGeneration") ||
             test_name.starts_with("GeneratedSourceMaps") || test_name.starts_with("SourceBreakpointMapping") ||
-            test_name.starts_with("PdbUniversal") || test_name.starts_with("ListingMaterializesDenseInstructions") ||
+            test_name.starts_with("PdbUniversal") ||
+            test_name == "GeneratedGlobalRenamePropagatesAcrossFunctions" ||
+            test_name.starts_with("ListingMaterializesDenseInstructions") ||
             test_name.starts_with("DependentLookup") ||
             test_name == "NamespaceRenamePersistsAcrossNestedAndAncestorSourceRefreshes" ||
             test_name == "GeneratedCallInstructionMapsToCallExpression" ||
@@ -1204,8 +1206,12 @@ protected:
             // project while preserving this process-wide fixture, so confirm that the live backend still reports
             // analysis readiness before reusing the cached result.
             const auto status = service().handle("project/status", object({}));
-            if (status.at("state").string() == "open" && status.at("analysisStatus").string() == "ready")
+            if (status.at("state").string() == "open" && status.at("analysisStatus").string() == "ready") {
+                // Readiness can precede the last queued snapshot publication. Drain background commits before
+                // consumers compare the pinned software model with the SQLite listing revision.
+                wait_for_background_decompilation_to_drain();
                 return analysis_error_.empty();
+            }
             analyzed_ = false;
         }
         analysis_error_.clear();

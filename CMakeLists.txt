@@ -193,9 +193,10 @@ add_subdirectory(tests)
 add_subdirectory(bindings)
 
 add_executable(recode_app src/main.cpp)
+# The analyzer aggregate already brings in the decompiler module provider; a second direct path conflicts in Ninja's
+# BMI map.
 target_link_libraries(recode_app PRIVATE
     hello_service
-    ReCode::DecompilerFrontend
     ReCode::Analyzer
 )
 

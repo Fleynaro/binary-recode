@@ -36,6 +36,12 @@ struct GeneratedFunctionSourceArtifact final {
     std::optional<core::FunctionSignature> signature;
 };
 
+/// Pairs report metadata with the generated artifact already inspected for hidden-return information.
+struct FunctionReportMetadata final {
+    JsonValue metadata;
+    GeneratedArtifactHandle artifact;
+};
+
 /// Provides function snapshots and narrow DTO, lookup, and address conversion callbacks.
 /// Snapshot references and mutable state are borrowed from BackendService and require its request lock to remain held
 /// for the lifetime of the per-request service; the project facade keeps shared ownership of the active project.
@@ -67,6 +73,11 @@ struct FunctionRpcContext final {
                             std::shared_ptr<const core::contracts::IProjectQuery>,
                             std::span<const core::Instruction>)>
         function_metadata;
+    /// Callback that returns report metadata and the artifact used to derive its hidden-return state.
+    std::function<FunctionReportMetadata(const core::FunctionSnapshot&,
+                                        std::shared_ptr<const core::contracts::IProjectQuery>,
+                                        std::span<const core::Instruction>)>
+        function_report_metadata;
     /// Callback that converts an instruction into its RPC data-transfer object.
     std::function<JsonValue(const core::Instruction&)> instruction_dto;
     /// Callback that returns the instruction's low P-Code, decoding it on demand when its snapshot omitted it.
@@ -2394,9 +2405,18 @@ private:
             generated_source_instructions.push_back(*instruction);
 
         // The metadata path and source callback share the same bounded instruction view, allowing a source artifact
-        // built for hidden-return metadata to be reused by report rendering without a second listing lookup.
+        // built for hidden-return metadata to be reused by report rendering without a second listing or artifact read.
         const auto report_instruction_span = std::span<const core::Instruction>{generated_source_instructions};
-        const auto metadata = context_.function_metadata(function, listing_snapshot, report_instruction_span);
+        JsonValue metadata;
+        GeneratedArtifactHandle metadata_artifact;
+        if (context_.function_report_metadata) {
+            auto report_metadata = context_.function_report_metadata(function, listing_snapshot,
+                                                                     report_instruction_span);
+            metadata = std::move(report_metadata.metadata);
+            metadata_artifact = std::move(report_metadata.artifact);
+        } else {
+            metadata = context_.function_metadata(function, listing_snapshot, report_instruction_span);
+        }
         const auto* signature_value = metadata.find("signature");
         std::string signature = signature_value != nullptr && signature_value->is_string()
                                     ? signature_value->string()
@@ -2408,25 +2428,36 @@ private:
         const auto namespace_name = namespace_path.empty() ? std::string{"Global"} : namespace_path;
         const auto qualified_name = report_qualified_name(namespace_path, rendered.name);
 
-        std::string decompiled_source;
+        std::string decompiled_source_storage;
+        std::string_view decompiled_source;
         std::optional<core::FunctionSignature> generated_signature;
         try {
-            if (!context_.generated_source)
-                throw std::runtime_error("generated source callback is unavailable");
-            bool cache_hit{};
-            // Source-map construction uses the same function body rows as the report's low-P-Code section. Keep the
-            // bounded owning buffer alive through the callback so source generation does not deserialize that body
-            // from SQLite a second time.
-            auto generated_artifact = context_.generated_source(
-                function, cache_hit, std::span<const core::Instruction>{generated_source_instructions},
-                listing_snapshot);
-            decompiled_source = std::move(generated_artifact.source);
-            generated_signature = std::move(generated_artifact.signature);
+            if (metadata_artifact) {
+                // Metadata already queried this immutable artifact for hidden-return information. Keep the shared
+                // handle alive through Markdown rendering and avoid a second durable-artifact lookup for the page.
+                decompiled_source = metadata_artifact->source;
+                generated_signature = metadata_artifact->signature;
+            } else {
+                if (!context_.generated_source)
+                    throw std::runtime_error("generated source callback is unavailable");
+                bool cache_hit{};
+                // Source-map construction uses the same function body rows as the report's low-P-Code section. Keep
+                // the bounded owning buffer alive through the callback so source generation does not deserialize
+                // that body from SQLite a second time.
+                auto generated_artifact = context_.generated_source(
+                    function, cache_hit, std::span<const core::Instruction>{generated_source_instructions},
+                    listing_snapshot);
+                decompiled_source_storage = std::move(generated_artifact.source);
+                decompiled_source = decompiled_source_storage;
+                generated_signature = std::move(generated_artifact.signature);
+            }
         } catch (const std::exception& error) {
             // Preserve useful address and P-Code evidence when source generation fails for one function.
-            decompiled_source = "<decompilation failed: " + std::string{error.what()} + ">";
+            decompiled_source_storage = "<decompilation failed: " + std::string{error.what()} + ">";
+            decompiled_source = decompiled_source_storage;
         } catch (...) {
-            decompiled_source = "<decompilation failed: unknown error>";
+            decompiled_source_storage = "<decompilation failed: unknown error>";
+            decompiled_source = decompiled_source_storage;
         }
         if (signature.find('(') == std::string::npos && generated_signature &&
             context_.report_signature_from_artifact) {

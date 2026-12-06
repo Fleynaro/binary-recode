@@ -10141,11 +10141,16 @@ public:
 
             std::map<core::GeneratedSourceFileMember, std::string> owners_by_member;
             if (!additions.empty()) {
-                const auto owners = projection_->generated_source_member_owners(additions);
-                if (!owners)
-                    return std::unexpected(owners.error());
-                for (const auto& owner : *owners)
-                    owners_by_member.emplace(owner.member, owner.file_id);
+                constexpr auto owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
+                for (std::size_t offset{}; offset < additions.size(); offset += owner_batch_size) {
+                    const auto count = std::min(owner_batch_size, additions.size() - offset);
+                    const auto owners = projection_->generated_source_member_owners(
+                        std::span<const core::GeneratedSourceFileMember>{additions}.subspan(offset, count));
+                    if (!owners)
+                        return std::unexpected(owners.error());
+                    for (const auto& owner : *owners)
+                        owners_by_member.emplace(owner.member, owner.file_id);
+                }
             }
             for (const auto& member : additions) {
                 const auto owner = owners_by_member.find(member);

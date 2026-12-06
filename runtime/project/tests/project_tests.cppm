@@ -1436,6 +1436,12 @@ TEST(ProjectRuntimeTest, LegacyAnalyzerEntitiesArePromotedAndStable) {
         << (reference_data_before_partial ? "" : reference_data_before_partial.error().message);
     ASSERT_FALSE(reference_data_before_partial->empty())
         << "The complete profile should persist Reference-owned data for the partial-run preservation check";
+    const auto event_history_before_partial = read_project_event_history(config);
+    ASSERT_TRUE(event_history_before_partial)
+        << (event_history_before_partial ? "" : event_history_before_partial.error().message);
+    const auto last_event_sequence_before_partial = event_history_before_partial->empty()
+                                                        ? std::uint64_t{}
+                                                        : event_history_before_partial->back().global_sequence;
     std::set<std::string> reference_data_ids_before_partial;
     for (const auto& data : *reference_data_before_partial)
         reference_data_ids_before_partial.insert(data.id.value());
@@ -1468,7 +1474,8 @@ TEST(ProjectRuntimeTest, LegacyAnalyzerEntitiesArePromotedAndStable) {
         EXPECT_TRUE(reference_data_ids_after_partial.contains(data_id))
             << "A selected profile must preserve omitted durable Reference data: " << data_id;
         EXPECT_FALSE(std::ranges::any_of(*partial_event_history, [&](const auto& event) {
-            return event.event_type == "DataObjectRemoved" && event.aggregate_id == data_id;
+            return event.global_sequence > last_event_sequence_before_partial &&
+                   event.event_type == "DataObjectRemoved" && event.aggregate_id == data_id;
         })) << "A partial analyzer context cannot prove that an omitted Reference output was deleted: " << data_id;
     }
     for (const auto& symbol_id : legacy_symbol_ids_before_partial) {
