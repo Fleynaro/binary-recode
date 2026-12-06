@@ -460,13 +460,30 @@ struct DataSectionFunctionTarget final {
 
 /// The snapshot must own the whole runtime-function interval within one contiguous body range.
 /// A neighbouring function at EndAddress is not an owner of that interval.
-[[nodiscard]] inline bool owns_runtime_function_end(const core::FunctionSnapshot& function,
-                                                     const core::Address& begin, const core::Address& end) {
-    if (begin.space != end.space || begin.offset >= end.offset)
+[[nodiscard]] inline bool owns_runtime_function_interval(const core::FunctionSnapshot& function,
+                                                          const core::Address& begin, const core::Address& end) {
+    if (begin.space != end.space || begin.space != function.key.entry.space || begin.offset >= end.offset)
         return false;
+    const core::Address final_byte{end.space, end.offset - 1U};
     return std::ranges::any_of(function.body.ranges(), [&](const core::AddressRange& range) {
-        return range.contains(begin) && range.end.space == end.space && range.end.offset == end.offset - 1U;
+        return range.contains(begin) && range.contains(final_byte);
     });
+}
+
+/// PE can describe a strict subinterval of a Listing function. Its ownership is proven
+/// by the complete interval, not by equality with Listing's start/end. Code capture
+/// must independently verify the requested boundary is an actual instruction boundary.
+[[nodiscard]] inline std::optional<ResolvedReference> resolve_runtime_function_boundary(
+    const core::FunctionSnapshot& function, const core::Address& begin, const core::Address& end,
+    bool exclusive_end, std::string_view function_link_name) {
+    if (function_link_name.empty() || !owns_runtime_function_interval(function, begin, end))
+        return std::nullopt;
+    const auto& target = exclusive_end ? end : begin;
+    return ResolvedReference{target, ReferenceKind::function,
+        std::format("AMD64 runtime-function {} of {} at 0x{:X}",
+            exclusive_end ? "end" : "start", function.name, target.offset),
+        exclusive_end ? function_code_end_link_name(function_link_name, target)
+                      : function_code_start_link_name(function_link_name, target), 0U};
 }
 
 /// Build a relocation to an exclusive body boundary rather than to entry + original byte count.

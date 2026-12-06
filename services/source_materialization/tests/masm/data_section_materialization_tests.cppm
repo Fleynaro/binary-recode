@@ -170,6 +170,22 @@ TEST(MasmDataSectionMaterialization, FindsRuntimeFunctionByExactStartWithBounded
         directory.size(), 0x10000U, 0x1801U, reader, probes);
     ASSERT_TRUE(absent);
     EXPECT_FALSE(*absent);
+
+    // One Listing range can include several consecutive runtime-function intervals.
+    const auto interior = data_sections::runtime_function_records_in_range(
+        directory.size(), 0x10000U, 0x17FCU, 0x1830U, reader, probes);
+    ASSERT_TRUE(interior);
+    ASSERT_EQ(interior->size(), 3U);
+    EXPECT_EQ(interior->front().begin, 0x1800U);
+    EXPECT_EQ(interior->back().end, 0x182CU);
+    const auto empty = data_sections::runtime_function_records_in_range(
+        directory.size(), 0x10000U, 0x180CU, 0x1810U, reader, probes);
+    ASSERT_TRUE(empty);
+    EXPECT_TRUE(empty->empty());
+    EXPECT_FALSE(data_sections::runtime_function_records_in_range(
+        directory.size(), 0x10000U, 0x1801U, 0x1830U, reader, probes));
+    EXPECT_FALSE(data_sections::runtime_function_records_in_range(
+        directory.size(), 0x10000U, 0x1800U, 0x1821U, reader, probes));
 }
 
 TEST(MasmDataSectionMaterialization, CapturesUnwindHandlerAfterAlignedSlotArrayAndFollowsChains) {

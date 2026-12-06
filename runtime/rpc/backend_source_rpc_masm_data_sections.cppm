@@ -616,8 +616,8 @@ core::Result<void> detail::capture_masm_unwind_layout_constraints(
     if (metadata->exception_directory_size == 0U)
         return {};
 
-    // Indexed exact-start lookups avoid a full .pdata/.xdata traversal for every companion.
-    // The existing range-symbol contract accepts only owned range starts and ends.
+    // Listing body ownership and PE runtime intervals are independent partitions. Query
+    // each owned range once and attach its contained PE records, including interior ones.
     std::map<std::uint32_t, std::vector<std::pair<std::size_t, std::uint32_t>>> owners;
     for (std::size_t i{}; i < std::min(functions.size(), input.functions.size()); ++i)
         for (const auto& range : functions[i].body.ranges()) {
@@ -646,40 +646,62 @@ core::Result<void> detail::capture_masm_unwind_layout_constraints(
         return read_image(static_cast<std::uint64_t>(metadata->exception_directory_rva) + offset, destination);
     };
     std::map<std::uint64_t, data_sections::RuntimeFunctionRecord> probes;
-    std::vector<data_sections::RuntimeFunctionRecord> pending;
-    for (const auto& [begin, ranges] : owners) {
-        static_cast<void>(ranges);
-        const auto found = data_sections::find_runtime_function_record(
-            metadata->exception_directory_size, metadata->image_size, begin, read_directory, probes);
-        if (!found)
-            return std::unexpected(found.error());
-        if (*found)
-            pending.push_back(**found);
-    }
-    std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>> visited;
-    for (std::size_t next{}; next < pending.size(); ++next) {
-        const auto record = pending[next];
-        if (!visited.emplace(record.begin, record.end, record.unwind).second)
-            continue;
-        const auto owner = owners.find(record.begin);
-        if (owner == owners.end())
-            continue;
-        const auto facts = data_sections::capture_unwind_layout_facts(record, metadata->image_size, read_image);
-        if (!facts)
-            return std::unexpected(facts.error());
-        for (const auto& [index, end] : owner->second) {
-            if (record.end > end)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
-                    "Captured function does not contain its AMD64 runtime-function interval"));
-            const auto protected_end = facts->preserve_entire_range
-                ? record.end : record.begin + facts->prolog_size;
-            if (protected_end != record.begin || !facts->operation_end_offsets.empty())
-                input.functions[index].unwind_layout_constraints.push_back({
-                    {image_space, image_base + record.begin},
-                    {image_space, image_base + protected_end}, facts->operation_end_offsets});
+    using RecordKey = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>;
+    struct WorkItem final {
+        std::size_t function_index{};
+        std::uint32_t owner_begin{};
+        std::uint32_t owner_end{};
+        data_sections::RuntimeFunctionRecord record;
+    };
+    std::vector<WorkItem> pending;
+    for (const auto& [begin, ranges] : owners)
+        for (const auto& [index, end] : ranges) {
+            const auto found = data_sections::runtime_function_records_in_range(
+                metadata->exception_directory_size, metadata->image_size, begin, end, read_directory, probes);
+            if (!found)
+                return std::unexpected(found.error());
+            for (const auto& record : *found)
+                pending.push_back({index, begin, end, record});
         }
-        if (facts->chained_record && owners.contains(facts->chained_record->begin))
-            pending.push_back(*facts->chained_record);
+    // Cache layout facts by runtime record rather than source function. Chained records
+    // may be reached from several secondary records but should be decoded only once.
+    std::map<RecordKey, data_sections::UnwindLayoutFacts> layout_facts;
+    std::set<std::pair<std::size_t, RecordKey>> visited;
+    for (std::size_t next{}; next < pending.size(); ++next) {
+        const auto item = pending[next];
+        const auto& record = item.record;
+        const RecordKey key{record.begin, record.end, record.unwind};
+        if (!visited.emplace(item.function_index, key).second)
+            continue;
+        auto found = layout_facts.find(key);
+        if (found == layout_facts.end()) {
+            const auto facts = data_sections::capture_unwind_layout_facts(record, metadata->image_size, read_image);
+            if (!facts)
+                return std::unexpected(facts.error());
+            found = layout_facts.emplace(key, *facts).first;
+        }
+        const auto& facts = found->second;
+        auto& function = input.functions[item.function_index];
+        const core::Address begin{image_space, image_base + record.begin};
+        const core::Address end{image_space, image_base + record.end};
+        // These extra labels use the same identity as the data-side resolver. They
+        // are validated against actual captured instruction starts/ends by the renderer.
+        function.code_start_boundaries.push_back(begin);
+        function.code_end_boundaries.push_back(end);
+        const auto protected_end = facts.preserve_entire_range
+            ? record.end : record.begin + facts.prolog_size;
+        if (protected_end != record.begin || !facts.operation_end_offsets.empty())
+            function.unwind_layout_constraints.push_back({
+                begin, {image_space, image_base + protected_end}, facts.operation_end_offsets});
+        if (facts.chained_record) {
+            const auto& chain = *facts.chained_record;
+            // Look for the primary interval in all selected owners, not just the
+            // secondary interval. A cold fragment may belong to another body range.
+            for (auto owner = owners.begin(); owner != owners.end() && owner->first <= chain.begin; ++owner)
+                for (const auto& [index, owner_end] : owner->second)
+                    if (chain.end <= owner_end)
+                        pending.push_back({index, owner->first, owner_end, chain});
+        }
         if (pending.size() > data_sections::maximum_reference_candidates)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                 "Unwind layout closure exceeds its record budget"));
@@ -1218,12 +1240,11 @@ BackendSourceRpcService::regenerate_masm_data_section(
             if (owner.address_index >= batch.size() || owner.function.external)
                 continue;
             const auto target = function_end_target_by_predecessor.find(batch[owner.address_index]);
-            if (target == function_end_target_by_predecessor.end() ||
-                !masm::is_function_body_end_boundary(owner.function, target->second))
+            if (target == function_end_target_by_predecessor.end())
                 continue;
             if (const auto fields = runtime_boundary_fields.find(target->second); fields != runtime_boundary_fields.end())
                 for (const auto& [source_offset, begin] : fields->second) {
-                    if (!masm::owns_runtime_function_end(owner.function, begin, target->second))
+                    if (!masm::owns_runtime_function_interval(owner.function, begin, target->second))
                         continue;
                     auto& candidates = runtime_boundary_owners[source_offset];
                     if (std::ranges::none_of(candidates, [&](const auto& candidate) {
@@ -1233,7 +1254,8 @@ BackendSourceRpcService::regenerate_masm_data_section(
                 }
             // Ordinary pointers retain exact-entry precedence; only an EndAddress field may
             // refer to the preceding range when that address is also a function entry.
-            if (!ordinary_end_targets.contains(target->second))
+            if (!ordinary_end_targets.contains(target->second) ||
+                !masm::is_function_body_end_boundary(owner.function, target->second))
                 continue;
             auto& candidates = containing_functions_by_target[target->second];
             if (std::ranges::none_of(candidates, [&](const auto& candidate) {
@@ -1732,9 +1754,10 @@ BackendSourceRpcService::regenerate_masm_data_section(
         const auto linkage = interior_function_linkages.find(owner.key.entity.value());
         if (linkage == interior_function_linkages.end())
             continue;
-        const auto boundary = candidate.runtime_function_begin
-            ? masm::resolve_function_body_end_reference(owner, *candidate.target, linkage->second.link_name)
-            : masm::resolve_function_body_start_reference(owner, *candidate.target, linkage->second.link_name);
+        const auto boundary = masm::resolve_runtime_function_boundary(owner,
+            candidate.runtime_function_begin.value_or(*candidate.target),
+            candidate.runtime_function_end.value_or(*candidate.target),
+            candidate.runtime_function_begin.has_value(), linkage->second.link_name);
         if (boundary)
             runtime_boundary_targets.emplace(candidate.source_offset, masm::DataSectionFunctionTarget{
                 *candidate.target, false, owner.namespace_name, boundary->link_name,

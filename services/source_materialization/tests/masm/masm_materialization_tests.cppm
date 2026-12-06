@@ -4132,8 +4132,8 @@ TEST(MasmReferenceResolver, ResolvesExclusiveBodyRangeEndsWithoutEntryRelativeOf
     const core::Address cold_end{entry.space, cold_begin.offset + 0x20U};
     function.body.add({cold_begin, {entry.space, cold_end.offset - 1U}});
     EXPECT_TRUE(masm::is_function_body_end_boundary(function, cold_end));
-    EXPECT_TRUE(masm::owns_runtime_function_end(function, cold_begin, cold_end));
-    EXPECT_FALSE(masm::owns_runtime_function_end(function, cold_begin, boundary));
+    EXPECT_TRUE(masm::owns_runtime_function_interval(function, cold_begin, cold_end));
+    EXPECT_FALSE(masm::owns_runtime_function_interval(function, cold_begin, boundary));
     const auto cold = masm::resolve_function_body_end_reference(function, cold_end, "?fn@@YAXXZ");
     ASSERT_TRUE(cold);
     const auto cold_start = masm::resolve_function_body_start_reference(function, cold_begin, "?fn@@YAXXZ");
@@ -4627,7 +4627,7 @@ TEST(MasmReferenceResolver, ResolvesRuntimeFunctionEndSeparatelyFromAdjacentFunc
     owner.key.entry = begin;
     owner.key.entity = core::EntityId{"fn.first"};
     owner.body.add({begin, {begin.space, end.offset - 1U}});
-    ASSERT_TRUE(masm::owns_runtime_function_end(owner, begin, end));
+    ASSERT_TRUE(masm::owns_runtime_function_interval(owner, begin, end));
     const auto boundary = masm::resolve_function_body_end_reference(owner, end, "?first@@YAXXZ");
     ASSERT_TRUE(boundary);
     const ds::ReferenceFieldEncoding rva{4U, ds::RelocationEncoding::image_relative};
@@ -4659,6 +4659,30 @@ TEST(MasmReferenceResolver, ResolvesRuntimeFunctionEndSeparatelyFromAdjacentFunc
     ASSERT_EQ(missing->unresolved_fields.size(), 1U);
     EXPECT_TRUE(missing->unresolved_fields.front().mandatory);
     EXPECT_EQ(missing->unresolved_fields.front().offset, 0U);
+}
+
+TEST(MasmReferenceResolver, ResolvesPeSubintervalsWithoutChangingOrdinaryBodyBoundaryPolicy) {
+    const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const auto at = [&](std::uint64_t offset) { return core::Address{entry.space, entry.offset + offset}; };
+    core::FunctionSnapshot function;
+    function.key.entry = entry;
+    function.body.add({entry, at(0x7FU)});
+    function.body.add({at(0x100U), at(0x11FU)});
+    ASSERT_TRUE(masm::owns_runtime_function_interval(function, at(0x10U), at(0x30U)));
+    EXPECT_FALSE(masm::owns_runtime_function_interval(function, at(0x70U), at(0x110U)));
+    EXPECT_FALSE(masm::owns_runtime_function_interval(function, at(0x70U), at(0x81U)));
+    EXPECT_FALSE(masm::resolve_function_body_start_reference(function, at(0x10U), "?fn@@YAXXZ"));
+    EXPECT_FALSE(masm::resolve_function_body_end_reference(function, at(0x30U), "?fn@@YAXXZ"));
+    const auto start = masm::resolve_runtime_function_boundary(function, at(0x10U), at(0x30U),
+                                                               false, "?fn@@YAXXZ");
+    const auto end = masm::resolve_runtime_function_boundary(function, at(0x10U), at(0x30U),
+                                                             true, "?fn@@YAXXZ");
+    ASSERT_TRUE(start);
+    ASSERT_TRUE(end);
+    EXPECT_EQ(start->link_name, masm::function_code_start_link_name("?fn@@YAXXZ", at(0x10U)));
+    EXPECT_EQ(end->link_name, masm::function_code_end_link_name("?fn@@YAXXZ", at(0x30U)));
+    EXPECT_EQ(start->addend, 0U);
+    EXPECT_EQ(end->addend, 0U);
 }
 
 TEST(MasmReferenceResolver, RuntimeFunctionBeginRequiresAnEmittedRangeStartNotAnInteriorAddend) {

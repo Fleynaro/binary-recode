@@ -663,38 +663,104 @@ template <typename Visitor>
     return {};
 }
 
-/// Locate a runtime-function entry by its exact start, using the PE-specified ordering by
-/// BeginAddress. Share a probe cache across lookups for one companion; do not walk the complete
-/// exception directory for each function. Zero-filled trailing entries sort after real entries.
-[[nodiscard]] inline core::Result<std::optional<RuntimeFunctionRecord>> find_runtime_function_record(
-    std::uint64_t directory_size, std::uint32_t image_size, std::uint32_t begin,
+/// Ordered directory access shared by exact and interval lookups. The cache belongs to
+/// a single pinned image, and the directory is ordered by BeginAddress as required by PE.
+[[nodiscard]] inline core::Result<RuntimeFunctionRecord> probe_runtime_function_record(
+    std::uint64_t index, std::uint64_t directory_size, std::uint32_t image_size,
     const ByteReader& read_directory, std::map<std::uint64_t, RuntimeFunctionRecord>& probes) {
     constexpr std::uint64_t record_size{12U};
-    if (directory_size % record_size != 0U || directory_size > maximum_section_bytes || !read_directory)
+    if (index >= directory_size / record_size)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+            "AMD64 exception directory probe exceeds its extent"));
+    if (const auto found = probes.find(index); found != probes.end())
+        return found->second;
+    std::array<std::uint8_t, record_size> bytes{};
+    if (const auto read = read_directory(index * record_size, bytes); !read)
+        return std::unexpected(read.error());
+    const auto record = decode_runtime_function_record(bytes, image_size, true);
+    if (!record)
+        return std::unexpected(record.error());
+    probes.emplace(index, *record);
+    return *record;
+}
+
+[[nodiscard]] inline core::Result<std::uint64_t> lower_bound_runtime_function_record(
+    std::uint64_t directory_size, std::uint32_t image_size, std::uint32_t begin,
+    const ByteReader& read_directory, std::map<std::uint64_t, RuntimeFunctionRecord>& probes) {
+    if (directory_size % 12U != 0U || directory_size > maximum_section_bytes || !read_directory)
         return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
             "Invalid AMD64 exception directory for ordered lookup"));
-    std::uint64_t first{}, last = directory_size / record_size;
+    std::uint64_t first{}, last = directory_size / 12U;
     while (first < last) {
         const auto middle = first + (last - first) / 2U;
-        auto found = probes.find(middle);
-        if (found == probes.end()) {
-            std::array<std::uint8_t, record_size> bytes{};
-            if (const auto read = read_directory(middle * record_size, bytes); !read)
-                return std::unexpected(read.error());
-            const auto record = decode_runtime_function_record(bytes, image_size, true);
-            if (!record)
-                return std::unexpected(record.error());
-            found = probes.emplace(middle, *record).first;
-        }
-        const auto& record = found->second;
-        if (!record.padding() && record.begin == begin)
-            return std::optional<RuntimeFunctionRecord>{record};
-        if (!record.padding() && record.begin < begin)
+        const auto record = probe_runtime_function_record(middle, directory_size, image_size, read_directory, probes);
+        if (!record)
+            return std::unexpected(record.error());
+        if (!record->padding() && record->begin < begin)
             first = middle + 1U;
         else
             last = middle;
     }
+    return first;
+}
+
+[[nodiscard]] inline core::Result<std::optional<RuntimeFunctionRecord>> find_runtime_function_record(
+    std::uint64_t directory_size, std::uint32_t image_size, std::uint32_t begin,
+    const ByteReader& read_directory, std::map<std::uint64_t, RuntimeFunctionRecord>& probes) {
+    const auto index = lower_bound_runtime_function_record(directory_size, image_size, begin, read_directory, probes);
+    if (!index)
+        return std::unexpected(index.error());
+    if (*index == directory_size / 12U)
+        return std::optional<RuntimeFunctionRecord>{};
+    const auto record = probe_runtime_function_record(*index, directory_size, image_size, read_directory, probes);
+    if (!record)
+        return std::unexpected(record.error());
+    if (!record->padding() && record->begin == begin)
+        return std::optional<RuntimeFunctionRecord>{*record};
     return std::optional<RuntimeFunctionRecord>{};
+}
+
+/// Enumerate the runtime intervals wholly contained in a contiguous owned code range.
+/// The preceding record is checked too: a partially captured interval is not a leaf
+/// function and must not silently escape the unwind-layout checks. Complexity is
+/// logarithmic in the directory size plus the number of intersecting records.
+[[nodiscard]] inline core::Result<std::vector<RuntimeFunctionRecord>> runtime_function_records_in_range(
+    std::uint64_t directory_size, std::uint32_t image_size, std::uint32_t begin, std::uint32_t end,
+    const ByteReader& read_directory, std::map<std::uint64_t, RuntimeFunctionRecord>& probes) {
+    if (begin >= end || end > image_size)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+            "Invalid owned code interval for AMD64 exception lookup"));
+    const auto first = lower_bound_runtime_function_record(directory_size, image_size, begin, read_directory, probes);
+    if (!first)
+        return std::unexpected(first.error());
+    const auto partial = [] {
+        return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+            "AMD64 runtime-function interval only partially belongs to captured code"));
+    };
+    if (*first != 0U) {
+        const auto previous = probe_runtime_function_record(*first - 1U, directory_size, image_size,
+                                                            read_directory, probes);
+        if (!previous)
+            return std::unexpected(previous.error());
+        if (!previous->padding() && previous->end > begin)
+            return partial();
+    }
+    std::vector<RuntimeFunctionRecord> records;
+    for (auto index = *first; index < directory_size / 12U; ++index) {
+        const auto record = probe_runtime_function_record(index, directory_size, image_size, read_directory, probes);
+        if (!record)
+            return std::unexpected(record.error());
+        if (record->padding() || record->begin >= end)
+            break;
+        if (record->begin < begin || record->end > end ||
+            (!records.empty() && record->begin < records.back().end))
+            return partial();
+        if (records.size() >= maximum_reference_candidates)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                "AMD64 runtime-function interval lookup exceeds its record budget"));
+        records.push_back(*record);
+    }
+    return records;
 }
 
 /// Append an indivisible RVA field only if it belongs to the requested output chunk.
