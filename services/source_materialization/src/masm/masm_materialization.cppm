@@ -33,6 +33,13 @@ struct InstructionGap final {
     core::Address end_exclusive;
 };
 
+/// A complete original PE runtime interval. Both endpoints are independent symbols, but
+/// their existence alone does not prove that all intervening machine code was captured.
+struct RuntimeCodeInterval final {
+    core::Address begin;
+    core::Address end_exclusive;
+};
+
 /// An original runtime-function prefix whose instruction boundaries are part of the copied
 /// unwind metadata. End is exclusive. V2 may protect the complete interval for epilog offsets.
 struct UnwindLayoutConstraint final {
@@ -59,6 +66,8 @@ struct Function final {
     /// even if the main procedure symbol happens to be emitted at another fragment.
     std::vector<core::Address> code_start_boundaries;
     std::vector<UnwindLayoutConstraint> unwind_layout_constraints;
+    /// Full interval coverage is required even when UNWIND_INFO has no prolog operations.
+    std::vector<RuntimeCodeInterval> runtime_code_intervals;
 };
 
 /// One source-owned global whose definition must be present in an assembly-only build.
@@ -2157,40 +2166,66 @@ public:
                 }
                 instruction_runs.try_emplace(current.address, run);
             }
-            // Copied UNWIND_INFO records still contain the original byte offsets. Validate
-            // coverage in emission order, then forbid length changes (including NOP padding
-            // after a shorter stack operation) inside each protected interval.
+            // A single emission-order traversal validates both full PE code intervals and
+            // the prefixes whose exact instruction lengths are encoded in UNWIND_INFO.
+            // An address-only set would accept a hole or an out-of-order instruction between
+            // two valid boundary labels. Do not protect ordinary body instruction lengths
+            // just because their interval has an exception-directory entry.
             std::vector<std::uint8_t> exact_unwind_lengths(function.instructions.size());
+            std::vector<std::uint8_t> runtime_code(function.instructions.size());
+            std::map<core::Address, std::size_t> unwind_instruction_indexes;
+            if (!function.runtime_code_intervals.empty() || !function.unwind_layout_constraints.empty())
+                for (std::size_t index{}; index < function.instructions.size(); ++index)
+                    unwind_instruction_indexes.try_emplace(function.instructions[index].address, index);
+
+            const auto report_unwind_layout_error = [&](std::string message) {
+                output.diagnostics.push_back(message);
+                output.has_materialization_errors = true;
+                output.has_unwind_layout_errors = true;
+                code << assembler_error_directive(message, false);
+            };
+            // The visitor is invoked only for complete original instructions. It receives
+            // their emission index and exclusive end offset relative to the interval start.
+            const auto visit_interval = [&](const core::Address& begin, const core::Address& end, auto visit) {
+                if (begin.space != end.space || begin.offset > end.offset)
+                    return false;
+                const auto first = unwind_instruction_indexes.find(begin);
+                if (first == unwind_instruction_indexes.end())
+                    return false;
+                auto cursor = begin;
+                auto index = first->second;
+                while (cursor.offset < end.offset) {
+                    if (index >= function.instructions.size())
+                        return false;
+                    const auto& instruction = function.instructions[index];
+                    if (instruction.address != cursor || instruction.bytes.empty() ||
+                        instruction.bytes.size() > end.offset - cursor.offset)
+                        return false;
+                    cursor.offset += instruction.bytes.size();
+                    visit(index, cursor.offset - begin.offset);
+                    ++index;
+                }
+                return cursor == end;
+            };
+            for (const auto& interval : function.runtime_code_intervals) {
+                if (interval.begin == interval.end_exclusive ||
+                    !visit_interval(interval.begin, interval.end_exclusive,
+                        [&](std::size_t index, std::uint64_t) { runtime_code[index] = 1U; }))
+                    report_unwind_layout_error("Runtime-function interval is not completely captured at " +
+                                               address_text(interval.begin));
+            }
             for (const auto& constraint : function.unwind_layout_constraints) {
-                const auto first = std::ranges::find(function.instructions, constraint.begin, &Instruction::address);
-                auto cursor = constraint.begin;
                 std::set<std::uint64_t> boundaries{0U};
-                bool valid = constraint.begin.space == constraint.end_exclusive.space &&
-                             constraint.begin.offset <= constraint.end_exclusive.offset &&
-                             first != function.instructions.end();
-                for (auto position = first; valid && cursor.offset < constraint.end_exclusive.offset; ++position) {
-                    if (position == function.instructions.end() || position->address != cursor ||
-                        position->bytes.empty() || position->bytes.size() > constraint.end_exclusive.offset - cursor.offset) {
-                        valid = false;
-                        break;
-                    }
-                    exact_unwind_lengths[static_cast<std::size_t>(position - function.instructions.begin())] = 1U;
-                    cursor.offset += position->bytes.size();
-                    boundaries.emplace(cursor.offset - constraint.begin.offset);
-                }
-                if (valid)
-                    valid = cursor == constraint.end_exclusive &&
-                        std::ranges::all_of(constraint.operation_end_offsets, [&](auto offset) {
-                            return boundaries.contains(offset);
-                        });
-                if (!valid) {
-                    const auto diagnostic = "Unwind layout does not match captured instruction boundaries at " +
-                                            address_text(constraint.begin);
-                    output.diagnostics.push_back(diagnostic);
-                    output.has_materialization_errors = true;
-                    output.has_unwind_layout_errors = true;
-                    code << assembler_error_directive(diagnostic, false);
-                }
+                const auto valid = visit_interval(constraint.begin, constraint.end_exclusive,
+                    [&](std::size_t index, std::uint64_t end_offset) {
+                        exact_unwind_lengths[index] = 1U;
+                        boundaries.emplace(end_offset);
+                    });
+                if (!valid || !std::ranges::all_of(constraint.operation_end_offsets, [&](auto offset) {
+                        return boundaries.contains(offset);
+                    }))
+                    report_unwind_layout_error("Unwind layout does not match captured instruction boundaries at " +
+                                               address_text(constraint.begin));
             }
             const auto preserve_local_short_branches = resolve_local_short_branch_layout(
                 function.instructions, instruction_addresses, instruction_runs, input.preferred_image_base,
@@ -2335,9 +2370,9 @@ public:
                     output.diagnostics.push_back("Missing decoded instruction text at " +
                                                  address_text(instruction.address) + " in " + function.entity_id +
                                                  "; emitted an assembler error.");
-                    if (exact_unwind_lengths[instruction_index]) {
+                    if (exact_unwind_lengths[instruction_index] || runtime_code[instruction_index]) {
                         output.has_unwind_layout_errors = true;
-                        code << assembler_error_directive("Missing instruction in protected unwind range", false);
+                        code << assembler_error_directive("Missing instruction in runtime-function interval", false);
                     }
                 } else {
                     // COFF cannot relocate REL8 to a separate object. Preserve diagnostic source, but

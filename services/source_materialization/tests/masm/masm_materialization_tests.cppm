@@ -317,6 +317,46 @@ TEST(MasmMaterializationService, PreservesExactUnwindOperationBoundariesWithoutP
     EXPECT_NE(bad_offset->content.find(".ERR <Unwind layout does not match"), std::string::npos);
 }
 
+TEST(MasmMaterializationService, RequiresCompleteRuntimeIntervalEvenWithoutUnwindOperations) {
+    const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const auto at = [&](std::uint64_t delta) { return core::Address{entry.space, entry.offset + delta}; };
+    masm::Input input;
+    input.implementation_relative_path = "functions/runtime_interval.cpp";
+    masm::Function function;
+    function.entity_id = "fn.interval";
+    function.display_name = "interval";
+    function.msvc_link_name = "?interval@@YAXXZ";
+    // The PE interval starts inside the Listing function and ends before its last instruction.
+    // Both boundary labels are representable even when the middle instruction is absent.
+    function.instructions = {
+        {at(0U), {0x90U}, "NOP", {}, {}},
+        {at(1U), {0x90U}, "NOP", {}, {}},
+        {at(2U), {0x90U}, "NOP", {}, {}},
+        {at(3U), {0x90U}, "NOP", {}, {}},
+        {at(4U), {0xC3U}, "RET", {}, {}}};
+    function.code_start_boundaries = {at(1U)};
+    function.code_end_boundaries = {at(4U)};
+    function.runtime_code_intervals = {{at(1U), at(4U)}};
+    input.functions.push_back(function);
+
+    const auto complete = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(complete);
+    EXPECT_TRUE(complete->compile_ready);
+    EXPECT_FALSE(complete->has_unwind_layout_errors);
+    EXPECT_NE(complete->content.find(masm::function_code_start_link_name(
+        function.msvc_link_name, at(1U)) + "::\n"), std::string::npos);
+    EXPECT_NE(complete->content.find(masm::function_code_end_link_name(
+        function.msvc_link_name, at(4U)) + "::\n"), std::string::npos);
+    EXPECT_EQ(complete->content.find(".ERRNZ ($ - L_ram_140001002) - 1"), std::string::npos);
+
+    input.functions.front().instructions.erase(input.functions.front().instructions.begin() + 2U);
+    const auto incomplete = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(incomplete);
+    EXPECT_TRUE(incomplete->has_unwind_layout_errors);
+    EXPECT_FALSE(incomplete->compile_ready);
+    EXPECT_NE(incomplete->content.find(".ERR <Runtime-function interval is not completely captured"), std::string::npos);
+}
+
 TEST(MasmMaterializationService, RejectsBranchGrowthInsideProtectedUnwindRangeEvenInNonStrictMode) {
     const core::Address start{core::AddressSpaceId{"ram"}, 0x140001000U};
     const core::Address target{start.space, 0x140002000U};

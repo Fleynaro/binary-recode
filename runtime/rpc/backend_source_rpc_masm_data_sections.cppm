@@ -688,6 +688,9 @@ core::Result<void> detail::capture_masm_unwind_layout_constraints(
         // are validated against actual captured instruction starts/ends by the renderer.
         function.code_start_boundaries.push_back(begin);
         function.code_end_boundaries.push_back(end);
+        // Keep full interval coverage separate from exact unwind offset constraints.
+        // A zero-length prolog does not make it safe to omit bytes from the body.
+        function.runtime_code_intervals.push_back({begin, end});
         const auto protected_end = facts.preserve_entire_range
             ? record.end : record.begin + facts.prolog_size;
         if (protected_end != record.begin || !facts.operation_end_offsets.empty())
