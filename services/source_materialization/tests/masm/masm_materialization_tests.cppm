@@ -286,6 +286,50 @@ TEST(MasmMaterializationService, WidensShortBranchesToSeparatelyLinkedSymbols) {
               std::string::npos);
 }
 
+TEST(MasmMaterializationService, ExportsExclusiveCodeEndAfterRelaxedInstructionBeforeNextProcedure) {
+    const core::AddressSpaceId ram{"ram"};
+    const core::Address start{ram, 0x140001000U};
+    const core::Address end{ram, start.offset + 2U};
+    const core::Address external{ram, 0x140002000U};
+    masm::Input input;
+    input.implementation_relative_path = "functions/code_boundaries.cpp";
+    masm::Function first;
+    first.entity_id = "fn.first";
+    first.display_name = "first";
+    first.msvc_link_name = "?first@@YAXXZ";
+    first.instructions = {{start, {0xEBU, 0U}, "JMP 140002000h", {},
+        {{external, masm::ReferenceKind::function, "external", "?external@@YAXXZ"}}}};
+    first.code_end_boundaries = {end};
+    masm::Function second;
+    second.entity_id = "fn.second";
+    second.display_name = "second";
+    second.msvc_link_name = "?second@@YAXXZ";
+    second.instructions = {{end, {0xC3U}, "RET", {}, {}}};
+    input.functions = {first, second};
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output);
+    const auto name = masm::function_code_end_link_name(first.msvc_link_name, end);
+    EXPECT_NE(output->content.find("PUBLIC " + name + "\n"), std::string::npos);
+    const auto jump = output->content.find("JMP NEAR PTR ?external@@YAXXZ\n");
+    const auto label = output->content.find(name + "::\n");
+    const auto next = output->content.find("?second@@YAXXZ PROC");
+    ASSERT_NE(jump, std::string::npos);
+    ASSERT_NE(label, std::string::npos);
+    ASSERT_NE(next, std::string::npos);
+    EXPECT_LT(jump, label);
+    EXPECT_LT(label, next);
+    EXPECT_EQ(output->widened_branch_count, 1U);
+
+    // No actual instruction ends at an interior byte. Do not manufacture a public label.
+    input.functions.front().code_end_boundaries = {{ram, start.offset + 1U}};
+    const auto missing = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(missing);
+    EXPECT_TRUE(missing->has_materialization_errors);
+    EXPECT_EQ(missing->content.find("PUBLIC " + masm::function_code_end_link_name(
+        first.msvc_link_name, input.functions.front().code_end_boundaries.front())), std::string::npos);
+}
+
 TEST(MasmMaterializationService, RelaxesLocalShortBranchesAfterInterveningBranchGrowth) {
     const core::AddressSpaceId ram{"ram"};
     const auto make_nop = [&](std::uint64_t address) {
@@ -4015,6 +4059,13 @@ TEST(MasmReferenceResolver, ResolvesExactlyOnePastFunctionBodyAsAnEntryRelativeA
     EXPECT_FALSE(masm::function_body_end_boundary_addend(function, {entry.space, body_end.offset + 2U}));
     EXPECT_FALSE(masm::function_body_end_boundary_addend(
         function, {core::AddressSpaceId{"other"}, body_end.offset + 1U}));
+    const core::Address boundary{entry.space, body_end.offset + 1U};
+    const auto resolved = masm::resolve_function_body_end_reference(function, boundary, "?fn@@YAXXZ");
+    ASSERT_TRUE(resolved);
+    EXPECT_EQ(resolved->addend, 0U);
+    EXPECT_EQ(resolved->link_name, masm::function_code_end_link_name("?fn@@YAXXZ", boundary));
+    EXPECT_NE(resolved->link_name, masm::function_code_end_link_name("?other@@YAXXZ", boundary));
+    EXPECT_FALSE(masm::resolve_function_body_end_reference(function, body_end, "?fn@@YAXXZ"));
 }
 
 TEST(MasmMaterializationService, RejectsAddressTakenCodeWithoutAContiguousTerminalBody) {

@@ -423,6 +423,27 @@ struct DataSectionFunctionTarget final {
     return target.offset - function.key.entry.offset;
 }
 
+/// A code-end symbol belongs to a particular emitted function, not to a numerical address alone.
+/// Two adjacent functions can share an original address (A's exclusive end and B's entry), but
+/// after assembly and linker alignment they need not share an address anymore. Use the function
+/// linker identity as the namespace. The same naming policy is used by the data and code renderers.
+[[nodiscard]] inline std::string function_code_end_link_name(std::string_view function_link_name,
+                                                             const core::Address& boundary) {
+    return section_materializer::assembler_link_name(
+        std::format("?__recode_code_end_{}_{:x}", function_link_name, boundary.offset));
+}
+
+/// Build a relocation to an exclusive body boundary rather than to entry + original byte count.
+/// The renderer defines the symbol immediately after the last instruction of that owned range.
+[[nodiscard]] inline std::optional<ResolvedReference> resolve_function_body_end_reference(
+    const core::FunctionSnapshot& function, const core::Address& target, std::string_view function_link_name) {
+    if (function_link_name.empty() || !function_body_end_boundary_addend(function, target))
+        return std::nullopt;
+    return ResolvedReference{target, ReferenceKind::function,
+        std::format("Exclusive code end of {} at 0x{:X}", function.name, target.offset),
+        function_code_end_link_name(function_link_name, target), 0U};
+}
+
 /// Indexed symbol facts used to construct an import slot for a data-section reference.
 struct DataSectionExternalTarget final {
     std::string entity_id;

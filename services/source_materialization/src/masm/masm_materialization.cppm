@@ -43,6 +43,10 @@ struct Function final {
     bool public_definition{true};
     /// Emits this private body even when no captured operand references it (for function-only assembly artifacts).
     bool emit_private_definition{};
+    /// Exclusive boundaries of original owned body ranges. These are source-address identities,
+    /// not offsets to add to a relocated procedure. The renderer exports zero-size labels only at
+    /// actual emitted instruction ends; it must never invent a boundary in an undecoded byte range.
+    std::vector<core::Address> code_end_boundaries;
 };
 
 /// One source-owned global whose definition must be present in an assembly-only build.
@@ -2056,7 +2060,38 @@ public:
                     core::DiagnosticCode::conflict,
                     "Multiple definitions resolve to the same MSVC decorated name: " + function.msvc_link_name));
 
+            // Validate all requested end boundaries against the captured instruction stream before
+            // declaring any PUBLIC symbol. An end can be adjacent to another procedure's entry,
+            // but its label must remain on this side of any subsequent ALIGN or procedure padding.
+            std::set<core::Address> remaining_code_ends(function.code_end_boundaries.begin(),
+                                                        function.code_end_boundaries.end());
+            std::set<core::Address> emitted_code_ends;
+            if (!remaining_code_ends.empty())
+                for (const auto& instruction : function.instructions) {
+                    if (instruction.bytes.empty() ||
+                        instruction.bytes.size() > std::numeric_limits<std::uint64_t>::max() - instruction.address.offset)
+                        continue;
+                    const core::Address end{instruction.address.space,
+                                            instruction.address.offset + instruction.bytes.size()};
+                    if (remaining_code_ends.erase(end))
+                        emitted_code_ends.emplace(end);
+                }
+            for (const auto& boundary : remaining_code_ends) {
+                const auto message = "Missing decoded code-end boundary at " + address_text(boundary) +
+                                     " for " + function.entity_id;
+                output.diagnostics.push_back(message);
+                output.has_materialization_errors = true;
+                code << assembler_error_directive(message, input.non_strict_errors);
+            }
+
             code << "ALIGN 16\n";
+            for (const auto& boundary : emitted_code_ends) {
+                const auto name = function_code_end_link_name(function.msvc_link_name, boundary);
+                if (!public_names.emplace(name).second)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                        "Duplicate MASM code-end linker symbol: " + name));
+                code << "PUBLIC " << name << '\n';
+            }
             if (function.public_definition)
                 code << "PUBLIC " << assembler_link_name << '\n';
             code << assembler_link_name << " PROC";
@@ -2267,6 +2302,16 @@ public:
                     if (!valid_symbol(reference.link_name) ||
                         std::ranges::contains(operand_symbols, std::string_view{reference.link_name}))
                         add_external(reference, external_names, output.diagnostics, output.has_materialization_errors);
+                }
+                // Emit the exclusive end after the instruction AND its length-preservation macro.
+                // A widened branch or assembler padding now moves the boundary symbol naturally.
+                // Double colon makes the label visible outside PROC; PUBLIC above exposes it to COFF.
+                if (!emitted_code_ends.empty() &&
+                    instruction.bytes.size() <= std::numeric_limits<std::uint64_t>::max() - instruction.address.offset) {
+                    const core::Address end{instruction.address.space,
+                                            instruction.address.offset + instruction.bytes.size()};
+                    if (emitted_code_ends.erase(end))
+                        code << function_code_end_link_name(function.msvc_link_name, end) << "::\n";
                 }
                 code << '\n';
                 ++output.instruction_count;

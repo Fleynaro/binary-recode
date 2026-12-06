@@ -632,6 +632,11 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         masm::Function masm_function;
         masm_function.entity_id = function.key.entity.value();
         masm_function.display_name = function_name(function);
+        // Snapshot ranges are inclusive. Preserve each exclusive end identity separately so cold
+        // or split code ranges never inherit a stale offset from the hot function entry.
+        for (const auto& range : function.body.ranges())
+            if (range.end.offset != std::numeric_limits<std::uint64_t>::max())
+                masm_function.code_end_boundaries.push_back({range.end.space, range.end.offset + 1U});
         input.functions.push_back(std::move(masm_function));
     }
 

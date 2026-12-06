@@ -1440,9 +1440,17 @@ BackendSourceRpcService::regenerate_masm_data_section(
         if (linkage == interior_function_linkages.end() || target.space != owner.key.entry.space ||
             target.offset < owner.key.entry.offset)
             continue;
-        function_targets.push_back({target, false, owner.namespace_name, linkage->second.link_name,
-                                    linkage->second.qualified_name, target.offset - owner.key.entry.offset,
-                                    owner.key.entity.value()});
+        // An exclusive code end is an independent linker symbol. Using the old entry-relative
+        // length here would corrupt runtime-function ranges when MASM relaxes a branch.
+        if (const auto boundary = masm::resolve_function_body_end_reference(
+                owner, target, linkage->second.link_name)) {
+            function_targets.push_back({target, false, owner.namespace_name, boundary->link_name,
+                                        boundary->display_name, 0U, owner.key.entity.value()});
+        } else {
+            function_targets.push_back({target, false, owner.namespace_name, linkage->second.link_name,
+                                        linkage->second.qualified_name, target.offset - owner.key.entry.offset,
+                                        owner.key.entity.value()});
+        }
     }
     for (const auto& code_target : captured_code_targets)
         function_targets.push_back({code_target.address, false, {}, code_target.link_name,
@@ -1678,10 +1686,15 @@ BackendSourceRpcService::regenerate_masm_data_section(
                     const auto& owner = owners->second.front();
                     const auto linkage = interior_function_linkages.find(owner.key.entity.value());
                     if (linkage != interior_function_linkages.end()) {
-                        resolved.kind = masm::ReferenceKind::function;
-                        resolved.link_name = linkage->second.link_name;
-                        resolved.display_name = linkage->second.qualified_name;
-                        resolved.addend = target.offset - owner.key.entry.offset;
+                        if (const auto boundary = masm::resolve_function_body_end_reference(
+                                owner, target, linkage->second.link_name)) {
+                            resolved = *boundary;
+                        } else if (target.space == owner.key.entry.space && target.offset >= owner.key.entry.offset) {
+                            resolved.kind = masm::ReferenceKind::function;
+                            resolved.link_name = linkage->second.link_name;
+                            resolved.display_name = linkage->second.qualified_name;
+                            resolved.addend = target.offset - owner.key.entry.offset;
+                        }
                     }
                 } else if (reference.target_entity &&
                            external_symbols.contains(reference.target_entity->value())) {
