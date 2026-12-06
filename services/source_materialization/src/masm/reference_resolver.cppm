@@ -403,6 +403,16 @@ struct DataSectionReferenceCandidate final {
     [[nodiscard]] bool is_runtime_function_boundary() const noexcept {
         return runtime_function_begin.has_value() || runtime_function_end.has_value();
     }
+
+    /// BeginAddress carries its paired exclusive end, while EndAddress carries its begin.
+    [[nodiscard]] bool is_runtime_function_begin() const noexcept {
+        return runtime_function_end.has_value() && !runtime_function_begin.has_value();
+    }
+
+    /// EndAddress carries its paired begin, and never its own paired end.
+    [[nodiscard]] bool is_runtime_function_end() const noexcept {
+        return runtime_function_begin.has_value() && !runtime_function_end.has_value();
+    }
 };
 
 /// Function facts needed to select a generated relocation target without querying project state.
@@ -416,6 +426,40 @@ struct DataSectionFunctionTarget final {
     /// Stable project function identity used for the source impact edge.
     std::string entity_id;
 };
+
+/// Function ownership policy for a referenced executable address. An exclusive end boundary
+/// can also be the start of an unindexed runtime function, so it is only reusable as a code body
+/// when the PE runtime-function table independently marks it as BeginAddress.
+enum class AddressTakenCodeTargetOwner : std::uint8_t {
+    none,
+    exact_function_entry,
+    function_body,
+    exclusive_function_end,
+    ambiguous
+};
+
+[[nodiscard]] inline AddressTakenCodeTargetOwner classify_address_taken_code_target_owner(
+    bool exact_function_entry, std::size_t containing_function_count, bool function_body_end_boundary,
+    bool is_runtime_function_end, bool is_runtime_function_begin) noexcept {
+    if (exact_function_entry)
+        return AddressTakenCodeTargetOwner::exact_function_entry;
+    // Runtime EndAddress is an exclusive data boundary even when padding makes it fall
+    // after the Listing body's final instruction. A shared BeginAddress remains eligible.
+    if (is_runtime_function_end && !is_runtime_function_begin)
+        return AddressTakenCodeTargetOwner::exclusive_function_end;
+    if (containing_function_count > 1U)
+        return AddressTakenCodeTargetOwner::ambiguous;
+    if (containing_function_count == 1U)
+        return function_body_end_boundary ? AddressTakenCodeTargetOwner::exclusive_function_end
+                                          : AddressTakenCodeTargetOwner::function_body;
+    return AddressTakenCodeTargetOwner::none;
+}
+
+[[nodiscard]] inline bool should_capture_address_taken_code_target(
+    AddressTakenCodeTargetOwner owner, bool is_runtime_function_begin) noexcept {
+    return owner == AddressTakenCodeTargetOwner::none ||
+           (owner == AddressTakenCodeTargetOwner::exclusive_function_end && is_runtime_function_begin);
+}
 
 /// Exclusive ends are properties of owned ranges, not of the position of the function entry.
 /// A cold range can precede the entry in the original image. Do not subtract the entry here.

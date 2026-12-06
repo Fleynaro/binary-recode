@@ -7,10 +7,64 @@ export module recode.services.source_materialization.tests.masm_data_sections;
 
 import recode.core;
 import recode.source_materialization.masm.data_sections;
+import recode.source_materialization.masm.reference_resolver;
 import std;
 
 namespace recode::services::source_materialization::tests {
+namespace masm = recode::source_materialization::masm;
 namespace data_sections = recode::source_materialization::masm::data_sections;
+
+TEST(MasmDataSectionMaterialization, CapturesRuntimeStartsThatShareAnOwnedExclusiveEnd) {
+    EXPECT_TRUE(masm::should_capture_address_taken_code_target(
+        masm::AddressTakenCodeTargetOwner::exclusive_function_end, true));
+    EXPECT_FALSE(masm::should_capture_address_taken_code_target(
+        masm::AddressTakenCodeTargetOwner::exclusive_function_end, false));
+}
+
+TEST(MasmDataSectionMaterialization, IdentifiesRuntimeBeginAndEndFieldsByTheirPairedBoundary) {
+    const core::Address begin{core::AddressSpaceId{"ram"}, 0x1000U};
+    const core::Address end{core::AddressSpaceId{"ram"}, 0x1010U};
+    masm::DataSectionReferenceCandidate begin_field;
+    begin_field.target = begin;
+    begin_field.runtime_function_end = end;
+    EXPECT_TRUE(begin_field.is_runtime_function_begin());
+    EXPECT_FALSE(begin_field.is_runtime_function_end());
+    EXPECT_TRUE(begin_field.is_runtime_function_boundary());
+
+    masm::DataSectionReferenceCandidate end_field;
+    end_field.target = end;
+    end_field.runtime_function_begin = begin;
+    EXPECT_FALSE(end_field.is_runtime_function_begin());
+    EXPECT_TRUE(end_field.is_runtime_function_end());
+    EXPECT_TRUE(end_field.is_runtime_function_boundary());
+
+    masm::DataSectionReferenceCandidate unrelated_field;
+    unrelated_field.target = begin;
+    EXPECT_FALSE(unrelated_field.is_runtime_function_begin());
+    EXPECT_FALSE(unrelated_field.is_runtime_function_boundary());
+}
+
+TEST(MasmDataSectionMaterialization, TreatsRuntimeEndFieldsAsExclusiveEvenAfterInstructionPadding) {
+    const auto runtime_end = masm::classify_address_taken_code_target_owner(false, 0U, false, true, false);
+    EXPECT_EQ(runtime_end, masm::AddressTakenCodeTargetOwner::exclusive_function_end);
+    EXPECT_FALSE(masm::should_capture_address_taken_code_target(runtime_end, false));
+
+    const auto shared_begin_and_end =
+        masm::classify_address_taken_code_target_owner(false, 0U, false, true, true);
+    EXPECT_EQ(shared_begin_and_end, masm::AddressTakenCodeTargetOwner::none);
+    EXPECT_TRUE(masm::should_capture_address_taken_code_target(shared_begin_and_end, true));
+}
+
+TEST(MasmDataSectionMaterialization, DoesNotDuplicateCodeAlreadyOwnedByAFunction) {
+    EXPECT_FALSE(masm::should_capture_address_taken_code_target(
+        masm::AddressTakenCodeTargetOwner::exact_function_entry, true));
+    EXPECT_FALSE(masm::should_capture_address_taken_code_target(
+        masm::AddressTakenCodeTargetOwner::function_body, true));
+    EXPECT_FALSE(masm::should_capture_address_taken_code_target(
+        masm::AddressTakenCodeTargetOwner::ambiguous, true));
+    EXPECT_TRUE(masm::should_capture_address_taken_code_target(
+        masm::AddressTakenCodeTargetOwner::none, false));
+}
 
 TEST(MasmDataSectionMaterialization, BoundedFieldReaderNeverClipsFieldsAtWindowBoundaries) {
     std::vector<std::uint8_t> source(80U);
@@ -188,6 +242,47 @@ TEST(MasmDataSectionMaterialization, FindsRuntimeFunctionByExactStartWithBounded
         directory.size(), 0x10000U, 0x1800U, 0x1821U, reader, probes));
 }
 
+TEST(MasmDataSectionMaterialization, IncludesOwnedRuntimeRecordsThatExtendPastListingRange) {
+    std::vector<std::uint8_t> directory(24U);
+    const auto write = [&](std::size_t offset, std::uint32_t value) {
+        for (std::size_t i{}; i < 4U; ++i)
+            directory[offset + i] = static_cast<std::uint8_t>(value >> (8U * i));
+    };
+    write(0U, 0x1000U);
+    write(4U, 0x1010U);
+    write(8U, 0x3000U);
+    write(12U, 0x1020U);
+    write(16U, 0x1030U);
+    write(20U, 0x3010U);
+    const data_sections::ByteReader reader = [&](std::uint64_t offset, std::span<std::uint8_t> out)
+        -> core::Result<void> {
+        if (offset + out.size() > directory.size())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                "Test read exceeds exception directory"));
+        std::ranges::copy(std::span{directory}.subspan(static_cast<std::size_t>(offset), out.size()), out.begin());
+        return {};
+    };
+    std::map<std::uint64_t, data_sections::RuntimeFunctionRecord> probes;
+
+    // The Listing range ends within the second PE interval. Its owner starts at the
+    // preceding interval, so both intervals remain part of this owner's unwind layout.
+    const auto owned = data_sections::runtime_function_records_owned_by_range(
+        directory.size(), 0x5000U, 0x1008U, 0x1028U, 0x1000U, reader, probes);
+    ASSERT_TRUE(owned);
+    ASSERT_EQ(owned->size(), 2U);
+    EXPECT_EQ((*owned)[0].begin, 0x1000U);
+    EXPECT_EQ((*owned)[1].begin, 0x1020U);
+    EXPECT_EQ((*owned)[1].end, 0x1030U);
+
+    // An unrelated preceding interval that overlaps the same captured range is not
+    // claimed unless its BeginAddress identifies the owning function entry.
+    const auto unrelated = data_sections::runtime_function_records_owned_by_range(
+        directory.size(), 0x5000U, 0x1008U, 0x1028U, 0x1004U, reader, probes);
+    ASSERT_TRUE(unrelated);
+    ASSERT_EQ(unrelated->size(), 1U);
+    EXPECT_EQ(unrelated->front().begin, 0x1020U);
+}
+
 TEST(MasmDataSectionMaterialization, CapturesUnwindHandlerAfterAlignedSlotArrayAndFollowsChains) {
     // The top-level record points to a chained unwind record. Its primary unwind
     // information is not a top-level directory root, and has an odd slot count.
@@ -360,10 +455,16 @@ TEST(MasmDataSectionMaterialization, RejectsActiveSupportingCodeErrorsButAllowsC
     ASSERT_FALSE(rejected_error.has_value());
     EXPECT_NE(rejected_error.error().message.find("active assembler error directive"), std::string::npos);
 
-    active_error.supporting_code_definitions = "  .ERRNZ 1\n";
+    active_error.supporting_code_definitions = "  .ERRE 1\n";
     const auto rejected_conditional_error = data_sections::MaterializationService{}.materialize(active_error);
     ASSERT_FALSE(rejected_conditional_error.has_value());
     EXPECT_NE(rejected_conditional_error.error().message.find("active assembler error directive"), std::string::npos);
+
+    active_error.supporting_code_definitions = "  .ERRNZ (($ - base_label) - expected_offset)\n";
+    const auto accepted_offset_assertion = data_sections::MaterializationService{}.materialize(active_error);
+    ASSERT_TRUE(accepted_offset_assertion.has_value()) << accepted_offset_assertion.error().message;
+    EXPECT_NE(accepted_offset_assertion->content.find(".ERRNZ (($ - base_label) - expected_offset)\n"),
+              std::string::npos);
 
     auto embedded_terminator = make_input();
     embedded_terminator.supporting_code_definitions = ".code\n\tend ; this must terminate the containing module\n";

@@ -763,6 +763,47 @@ template <typename Visitor>
     return records;
 }
 
+/// Enumerates PE runtime intervals owned by code beginning in a captured Listing range.
+/// A record may extend beyond the Listing body's last instruction because PE intervals can
+/// include executable alignment bytes. Such intervals are returned whole so the caller can
+/// capture and validate the uncovered bytes before emitting the matching boundary symbols.
+/// A preceding interval is included only when its BeginAddress is the owning function entry;
+/// otherwise it belongs to another owner that happens to overlap this Listing range.
+[[nodiscard]] inline core::Result<std::vector<RuntimeFunctionRecord>> runtime_function_records_owned_by_range(
+    std::uint64_t directory_size, std::uint32_t image_size, std::uint32_t begin, std::uint32_t end,
+    std::optional<std::uint32_t> function_entry, const ByteReader& read_directory,
+    std::map<std::uint64_t, RuntimeFunctionRecord>& probes) {
+    if (begin >= end || end > image_size)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+            "Invalid owned code interval for AMD64 exception lookup"));
+    const auto first = lower_bound_runtime_function_record(directory_size, image_size, begin, read_directory, probes);
+    if (!first)
+        return std::unexpected(first.error());
+
+    std::vector<RuntimeFunctionRecord> records;
+    if (*first != 0U && function_entry) {
+        const auto previous = probe_runtime_function_record(*first - 1U, directory_size, image_size,
+                                                            read_directory, probes);
+        if (!previous)
+            return std::unexpected(previous.error());
+        if (!previous->padding() && previous->begin == *function_entry && previous->end > begin)
+            records.push_back(*previous);
+    }
+    for (auto index = *first; index < directory_size / 12U; ++index) {
+        const auto record = probe_runtime_function_record(index, directory_size, image_size, read_directory, probes);
+        if (!record)
+            return std::unexpected(record.error());
+        if (record->padding() || record->begin >= end)
+            break;
+        if ((!records.empty() && record->begin < records.back().end) ||
+            records.size() >= maximum_reference_candidates)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                "Overlapping or excessive AMD64 runtime-function intervals in an owned code range"));
+        records.push_back(*record);
+    }
+    return records;
+}
+
 /// Append an indivisible RVA field only if it belongs to the requested output chunk.
 [[nodiscard]] inline core::Result<void> append_runtime_function_field(
     std::vector<RuntimeFunctionRvaField>& fields, const RuntimeFunctionRvaField& field,
@@ -2379,9 +2420,9 @@ private:
 
     /// Recognizes MASM's active compile-time error directives while ignoring comment-only markers.
     [[nodiscard]] static bool contains_active_masm_error_directive(std::string_view text) noexcept {
-        constexpr std::array<std::string_view, 11U> directives{
+        constexpr std::array<std::string_view, 10U> directives{
             ".ERR",   ".ERRB",   ".ERRDEF", ".ERRDIF", ".ERRDIFI", ".ERRE",
-            ".ERRIDN", ".ERRIDNI", ".ERRNB",  ".ERRNDEF", ".ERRNZ"};
+            ".ERRIDN", ".ERRIDNI", ".ERRNB",  ".ERRNDEF"};
         for (const auto directive : directives)
             if (contains_masm_directive(text, directive))
                 return true;

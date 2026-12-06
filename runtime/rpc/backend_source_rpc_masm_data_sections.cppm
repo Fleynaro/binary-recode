@@ -649,19 +649,23 @@ core::Result<void> detail::capture_masm_unwind_layout_constraints(
     using RecordKey = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>;
     struct WorkItem final {
         std::size_t function_index{};
-        std::uint32_t owner_begin{};
-        std::uint32_t owner_end{};
         data_sections::RuntimeFunctionRecord record;
     };
     std::vector<WorkItem> pending;
     for (const auto& [begin, ranges] : owners)
         for (const auto& [index, end] : ranges) {
-            const auto found = data_sections::runtime_function_records_in_range(
-                metadata->exception_directory_size, metadata->image_size, begin, end, read_directory, probes);
+            std::optional<std::uint32_t> function_entry;
+            const auto entry = functions[index].key.entry;
+            if (entry.space == image_space && entry.offset >= image_base &&
+                entry.offset - image_base < metadata->image_size)
+                function_entry = static_cast<std::uint32_t>(entry.offset - image_base);
+            const auto found = data_sections::runtime_function_records_owned_by_range(
+                metadata->exception_directory_size, metadata->image_size, begin, end,
+                function_entry, read_directory, probes);
             if (!found)
                 return std::unexpected(found.error());
             for (const auto& record : *found)
-                pending.push_back({index, begin, end, record});
+                pending.push_back({index, record});
         }
     // Cache layout facts by runtime record rather than source function. Chained records
     // may be reached from several secondary records but should be decoded only once.
@@ -698,12 +702,18 @@ core::Result<void> detail::capture_masm_unwind_layout_constraints(
                 begin, {image_space, image_base + protected_end}, facts.operation_end_offsets});
         if (facts.chained_record) {
             const auto& chain = *facts.chained_record;
-            // Look for the primary interval in all selected owners, not just the
-            // secondary interval. A cold fragment may belong to another body range.
+            // A chained primary interval can extend beyond its Listing owner because
+            // the runtime interval may include trailing executable alignment bytes.
+            // Assign it by BeginAddress ownership, then let bounded gap capture verify
+            // the bytes before the renderer accepts the complete interval.
             for (auto owner = owners.begin(); owner != owners.end() && owner->first <= chain.begin; ++owner)
-                for (const auto& [index, owner_end] : owner->second)
-                    if (chain.end <= owner_end)
-                        pending.push_back({index, owner->first, owner_end, chain});
+                for (const auto& [index, owner_end] : owner->second) {
+                    const auto entry = functions[index].key.entry;
+                    const bool entry_owns_interval = entry.space == image_space && entry.offset >= image_base &&
+                        entry.offset - image_base == chain.begin;
+                    if (chain.begin < owner_end || entry_owns_interval)
+                        pending.push_back({index, chain});
+                }
         }
         if (pending.size() > data_sections::maximum_reference_candidates)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
@@ -1212,6 +1222,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
     // ordinary address lookup and use the preceding byte plus BeginAddress to identify it.
     std::map<core::Address, std::vector<std::pair<std::uint64_t, core::Address>>> runtime_boundary_fields;
     std::map<std::uint64_t, std::vector<core::FunctionSnapshot>> runtime_boundary_owners;
+    std::set<core::Address> function_end_boundary_targets;
     // Resolve both fields through the same interval owner lookup, including when the
     // companion field is outside the current section chunk.
     for (const auto& candidate : *exception_candidates) {
@@ -1267,6 +1278,10 @@ BackendSourceRpcService::regenerate_masm_data_section(
                 candidates.push_back(owner.function);
                 ++function_end_boundary_owner_count;
             }
+            if (candidates.size() == 1U)
+                function_end_boundary_targets.emplace(target->second);
+            else
+                function_end_boundary_targets.erase(target->second);
         }
     }
 
@@ -1280,6 +1295,20 @@ BackendSourceRpcService::regenerate_masm_data_section(
         std::vector<core::Reference> references;
     };
     std::set<core::Address> address_taken_code_candidates;
+    std::set<core::Address> runtime_function_entry_targets;
+    std::set<core::Address> runtime_function_end_targets;
+    for (const auto& candidate : *exception_candidates)
+        if (candidate.target) {
+            if (candidate.is_runtime_function_begin())
+                runtime_function_entry_targets.emplace(*candidate.target);
+            if (candidate.is_runtime_function_end())
+                runtime_function_end_targets.emplace(*candidate.target);
+        }
+    std::size_t rejected_code_target_owner_count{};
+    std::set<core::Address> recovered_runtime_function_end_targets;
+    std::array<std::size_t, 5U> runtime_function_entry_owner_counts{};
+    std::size_t runtime_function_entry_encoding_match_count{};
+    std::size_t runtime_function_entry_executable_count{};
     std::vector<std::uint8_t> field_byte_window;
     std::uint64_t field_window_start{std::numeric_limits<std::uint64_t>::max()};
     const auto reference_field_matches_target = [&](const masm::DataSectionReferenceCandidate& candidate) {
@@ -1311,14 +1340,37 @@ BackendSourceRpcService::regenerate_masm_data_section(
             .has_value();
     };
     for (const auto& candidate : reference_candidates) {
-        if (!candidate.target || candidate.external || functions_by_entry.contains(*candidate.target) ||
-            containing_functions_by_target.contains(*candidate.target) ||
-            !reference_field_matches_target(candidate))
+        if (!candidate.target || candidate.external)
+            continue;
+        const bool runtime_function_entry = runtime_function_entry_targets.contains(*candidate.target);
+        const auto containing = containing_functions_by_target.find(*candidate.target);
+        const auto owner = masm::classify_address_taken_code_target_owner(
+            functions_by_entry.contains(*candidate.target),
+            containing == containing_functions_by_target.end() ? 0U : containing->second.size(),
+            function_end_boundary_targets.contains(*candidate.target),
+            runtime_function_end_targets.contains(*candidate.target), runtime_function_entry);
+        if (runtime_function_entry) {
+            ++runtime_function_entry_owner_counts[std::to_underlying(owner)];
+            if (reference_field_matches_target(candidate))
+                ++runtime_function_entry_encoding_match_count;
+            const auto target_region = target_memory_regions.find(*candidate.target);
+            if (target_region != target_memory_regions.end() && target_region->second.initialized &&
+                target_region->second.permissions.executable)
+                ++runtime_function_entry_executable_count;
+        }
+        if (!masm::should_capture_address_taken_code_target(owner, runtime_function_entry)) {
+            ++rejected_code_target_owner_count;
+            continue;
+        }
+        if (!reference_field_matches_target(candidate))
             continue;
         const auto target_region = target_memory_regions.find(*candidate.target);
         if (target_region != target_memory_regions.end() && target_region->second.initialized &&
-            target_region->second.permissions.executable)
+            target_region->second.permissions.executable) {
             address_taken_code_candidates.emplace(*candidate.target);
+            if (runtime_function_entry && owner == masm::AddressTakenCodeTargetOwner::exclusive_function_end)
+                recovered_runtime_function_end_targets.emplace(*candidate.target);
+        }
     }
     telemetry::Span code_target_span{"source.masm_data_section.address_taken_code_targets",
                                      telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
@@ -1326,8 +1378,42 @@ BackendSourceRpcService::regenerate_masm_data_section(
                                static_cast<std::int64_t>(address_taken_code_candidates.size()));
     code_target_span.attribute("recode.source.masm.section.function_end_boundary_owner_count",
                                static_cast<std::int64_t>(function_end_boundary_owner_count));
+    code_target_span.attribute("recode.source.masm.section.runtime_function_entry_target_count",
+                               static_cast<std::int64_t>(runtime_function_entry_targets.size()));
+    code_target_span.attribute("recode.source.masm.section.runtime_entry_owner.none",
+                               static_cast<std::int64_t>(runtime_function_entry_owner_counts[0U]));
+    code_target_span.attribute("recode.source.masm.section.runtime_entry_owner.exact_function_entry",
+                               static_cast<std::int64_t>(runtime_function_entry_owner_counts[1U]));
+    code_target_span.attribute("recode.source.masm.section.runtime_entry_owner.function_body",
+                               static_cast<std::int64_t>(runtime_function_entry_owner_counts[2U]));
+    code_target_span.attribute("recode.source.masm.section.runtime_entry_owner.exclusive_function_end",
+                               static_cast<std::int64_t>(runtime_function_entry_owner_counts[3U]));
+    code_target_span.attribute("recode.source.masm.section.runtime_entry_owner.ambiguous",
+                               static_cast<std::int64_t>(runtime_function_entry_owner_counts[4U]));
+    code_target_span.attribute("recode.source.masm.section.runtime_entry_encoding_match_count",
+                               static_cast<std::int64_t>(runtime_function_entry_encoding_match_count));
+    code_target_span.attribute("recode.source.masm.section.runtime_entry_executable_count",
+                               static_cast<std::int64_t>(runtime_function_entry_executable_count));
+    code_target_span.attribute("recode.source.masm.section.rejected_code_target_owner_count",
+                               static_cast<std::int64_t>(rejected_code_target_owner_count));
+    code_target_span.attribute("recode.source.masm.section.recovered_runtime_function_end_target_count",
+                               static_cast<std::int64_t>(recovered_runtime_function_end_targets.size()));
+    std::string recovered_runtime_function_end_target_sample;
+    for (const auto& target : recovered_runtime_function_end_targets) {
+        if (std::ranges::count(recovered_runtime_function_end_target_sample, ',') >= 11)
+            break;
+        if (!recovered_runtime_function_end_target_sample.empty())
+            recovered_runtime_function_end_target_sample.push_back(',');
+        recovered_runtime_function_end_target_sample +=
+            target.space.name() + ":" + std::format("{:x}", target.offset);
+    }
+    if (!recovered_runtime_function_end_target_sample.empty())
+        code_target_span.attribute("recode.source.masm.section.recovered_runtime_function_end_target_sample",
+                                   std::move(recovered_runtime_function_end_target_sample));
     std::vector<core::Address> pending_code_targets{address_taken_code_candidates.begin(),
                                                     address_taken_code_candidates.end()};
+    code_target_span.attribute("recode.source.masm.section.pending_target_count",
+                               static_cast<std::int64_t>(pending_code_targets.size()));
     std::set<core::Address> scheduled_code_targets{address_taken_code_candidates};
     std::vector<CapturedSectionCodeTarget> captured_code_targets;
     captured_code_targets.reserve(address_taken_code_candidates.size());
@@ -1338,6 +1424,8 @@ BackendSourceRpcService::regenerate_masm_data_section(
     std::size_t rejected_code_target_capture_count{};
     std::size_t transitive_code_target_count{};
     std::string rejected_code_target_sample;
+    std::string captured_code_target_sample;
+    std::string transitive_code_target_sample;
     std::set<core::Address> captured_code_instruction_addresses;
     if (pending_code_targets.size() > masm::capture_limits.functions)
         return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
@@ -1379,6 +1467,11 @@ BackendSourceRpcService::regenerate_masm_data_section(
                     std::format("{:x}", address.offset) + ":rows=" + std::to_string(listing->records.size()) +
                     ":missing=" + (listing->missing_listing_start ? "1" : "0") +
                     ":decoded=" + (listing->decoded ? "1" : "0");
+                if (listing->decode_failure_address)
+                    rejected_code_target_sample += ":failure=" + listing->decode_failure_address->space.name() + ":" +
+                        std::format("{:x}", listing->decode_failure_address->offset);
+                if (!listing->decode_failure_reason.empty())
+                    rejected_code_target_sample += ":reason=" + listing->decode_failure_reason;
                 std::size_t flow_sample_count{};
                 for (const auto& row : listing->records) {
                     if (flow_sample_count++ >= 6U)
@@ -1432,6 +1525,12 @@ BackendSourceRpcService::regenerate_masm_data_section(
         captured_code_targets.push_back({address, code_entity_id, code_link_name,
                                          captured->function.display_name, target_region->second.id.value(),
                                          std::move(*captured), std::move(code_references)});
+        if (captured_code_target_sample.empty() ||
+            std::ranges::count(captured_code_target_sample, ',') + 1U < 12U) {
+            if (!captured_code_target_sample.empty())
+                captured_code_target_sample.push_back(',');
+            captured_code_target_sample += address.space.name() + ":" + std::format("{:x}", address.offset);
+        }
         const auto& captured_target = captured_code_targets.back();
         for (const auto& instruction : captured_target.capture.function.instructions)
             captured_code_instruction_addresses.emplace(instruction.address);
@@ -1448,6 +1547,14 @@ BackendSourceRpcService::regenerate_masm_data_section(
         std::ranges::sort(discovered_targets);
         discovered_targets.erase(std::unique(discovered_targets.begin(), discovered_targets.end()),
                                  discovered_targets.end());
+        for (const auto& target : discovered_targets) {
+            if (transitive_code_target_sample.empty() ||
+                std::ranges::count(transitive_code_target_sample, ',') + 1U < 12U) {
+                if (!transitive_code_target_sample.empty())
+                    transitive_code_target_sample.push_back(',');
+                transitive_code_target_sample += target.space.name() + ":" + std::format("{:x}", target.offset);
+            }
+        }
         if (!discovered_targets.empty()) {
             if (discovered_targets.size() > masm::capture_limits.functions - pending_code_targets.size())
                 return fail(core::Error::make(
@@ -1483,6 +1590,10 @@ BackendSourceRpcService::regenerate_masm_data_section(
                                static_cast<std::int64_t>(rejected_decoded_code_target_count));
     code_target_span.attribute("recode.source.masm.section.rejected_target_sample",
                                std::move(rejected_code_target_sample));
+    code_target_span.attribute("recode.source.masm.section.captured_target_sample",
+                               std::move(captured_code_target_sample));
+    code_target_span.attribute("recode.source.masm.section.transitive_target_sample",
+                               std::move(transitive_code_target_sample));
     code_target_span.result("address_taken_targets_captured");
 
     std::ranges::sort(reference_targets);
@@ -1942,6 +2053,8 @@ BackendSourceRpcService::regenerate_masm_data_section(
         };
         std::vector<masm::InstructionReferenceBinding> code_reference_bindings;
         std::size_t captured_code_reference_count{};
+        std::size_t unresolved_direct_code_reference_count{};
+        std::string unresolved_direct_code_reference_sample;
         for (const auto& code_target : captured_code_targets) {
             for (const auto& reference : code_target.references) {
                 if (reference.source_reference ||
@@ -2037,6 +2150,20 @@ BackendSourceRpcService::regenerate_masm_data_section(
                 }
                 if (resolved.display_name.empty())
                     resolved.display_name = reference.location_name;
+                if (masm::is_function_reference(reference.kind) && resolved.link_name.empty()) {
+                    ++unresolved_direct_code_reference_count;
+                    if (unresolved_direct_code_reference_sample.empty() ||
+                        std::ranges::count(unresolved_direct_code_reference_sample, ',') + 1U < 12U) {
+                        if (!unresolved_direct_code_reference_sample.empty())
+                            unresolved_direct_code_reference_sample.push_back(',');
+                        unresolved_direct_code_reference_sample +=
+                            reference.source.space.name() + ":" + std::format("{:x}", reference.source.offset) +
+                            "->" + target.space.name() + ":" + std::format("{:x}", target.offset) +
+                            ":captured=" + (code_instruction_owners.contains(target) ? "1" : "0") +
+                            ":scheduled=" + (scheduled_code_targets.contains(target) ? "1" : "0") +
+                            ":region=" + (target_memory_regions.contains(target) ? "1" : "0");
+                    }
+                }
                 code_reference_bindings.push_back({reference.source, std::move(resolved), local_branch});
                 ++captured_code_reference_count;
             }
@@ -2114,6 +2241,12 @@ BackendSourceRpcService::regenerate_masm_data_section(
                                             static_cast<std::int64_t>(captured_code_targets.size()));
         code_materialization_span.attribute("recode.source.masm.section.reference_count",
                                             static_cast<std::int64_t>(captured_code_reference_count));
+        code_materialization_span.attribute("recode.source.masm.section.unresolved_direct_reference_count",
+                                            static_cast<std::int64_t>(unresolved_direct_code_reference_count));
+        if (!unresolved_direct_code_reference_sample.empty())
+            code_materialization_span.attribute(
+                "recode.source.masm.section.unresolved_direct_reference_sample",
+                std::move(unresolved_direct_code_reference_sample));
         code_materialization_span.attribute(
             "recode.source.masm.section.attached_reference_count",
             static_cast<std::int64_t>(attached_code_references->attached_reference_count));
