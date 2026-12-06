@@ -591,84 +591,85 @@ inline constexpr std::array gpr_destination_write_operations{
     return false;
 }
 
-/// Conservative architectural effects, evaluated once per instruction instead of once per tracked register.
-[[nodiscard]] inline GprMask gpr_write_mask(const Instruction& instruction) {
+/// One architectural effect summary: every established zero-extension is also a possible write.
+/// Unknown effects invalidate facts but never establish them.
+struct GprEffects final {
+    GprMask writes{};
+    GprMask zero_extends{};
+};
+
+[[nodiscard]] inline GprEffects gpr_effects(const Instruction& instruction) {
     const auto operation = normalized_instruction_mnemonic(instruction.assembly);
     constexpr auto all = std::numeric_limits<GprMask>::max();
+    const auto explicit_destination = [](std::string_view operand) -> GprEffects {
+        const auto alias = gpr_alias(operand);
+        return alias ? GprEffects{alias->mask, alias->width == 4U ? alias->mask : GprMask{}}
+                     : GprEffects{};
+    };
+    const auto combine = [](GprEffects left, GprEffects right) -> GprEffects {
+        return {static_cast<GprMask>(left.writes | right.writes),
+                static_cast<GprMask>(left.zero_extends | right.zero_extends)};
+    };
+    const auto accumulator = register_mask("RAX");
+    const auto data = register_mask("RDX");
+    const auto stack = register_mask("RSP");
     if (operation.starts_with("LOOP"))
-        return register_mask("RCX");
+        return {register_mask("RCX"), 0U};
     if (operation == "PUSH" || operation == "PUSHF" || operation == "PUSHFD" || operation == "PUSHFQ")
-        return register_mask("RSP");
+        return {stack, 0U};
+    if (operation == "POP")
+        return combine({stack, 0U}, explicit_destination(first_masm_operand(instruction.assembly)));
+    if (operation == "POPF" || operation == "POPFD" || operation == "POPFQ")
+        return {stack, 0U};
     if (operation.starts_with('J') || operation.starts_with("RET") || operation == "CMP" ||
-        operation == "TEST" || operation == "BT" || operation == "NOP" || operation == "PAUSE")
-        return 0U;
+        operation == "TEST" || operation == "BT" || operation == "NOP" || operation == "PAUSE" ||
+        operation == "VZEROUPPER" || operation == "VZEROALL")
+        return {};
     if (operation == "XCHG" || operation == "XADD") {
         const auto operands = first_two_masm_operands(instruction.assembly);
-        return operands ? static_cast<GprMask>(register_mask(operands->first) | register_mask(operands->second))
-                        : all;
+        return operands ? combine(explicit_destination(operands->first), explicit_destination(operands->second))
+                        : GprEffects{all, 0U};
     }
-    // The accumulator sign-extension family has implicit architectural destinations. In particular, CDQE writes
-    // RAX while preserving an unrelated image-base register that may be live across a guarded RVA-table lookup.
-    if (operation == "CDQE" || operation == "CWDE" || operation == "CBW")
-        return register_mask("RAX");
-    if (operation == "CQO" || operation == "CDQ" || operation == "CWD")
-        return register_mask("RDX");
-    // IMUL's two/three-operand forms write their first explicit operand, while its one-operand form writes the
-    // implicit RDX:RAX result. MUL and DIV/IDIV also use implicit accumulator outputs, regardless of their source.
-    // Keeping those architectural effects explicit avoids discarding unrelated must-facts around ordinary compiler
-    // arithmetic, without assuming that an unrecognized instruction preserves registers.
+    if (operation == "CDQE" || operation == "CBW")
+        return {accumulator, 0U};
+    if (operation == "CWDE")
+        return {accumulator, accumulator};
+    if (operation == "CQO" || operation == "CWD")
+        return {data, 0U};
+    if (operation == "CDQ")
+        return {data, data};
     if (operation == "IMUL") {
-        const auto operands = first_two_masm_operands(instruction.assembly);
-        if (operands) {
-            const auto destination = gpr_alias(operands->first);
-            return destination ? destination->mask : all;
+        if (const auto operands = first_two_masm_operands(instruction.assembly)) {
+            const auto destination = explicit_destination(operands->first);
+            return destination.writes ? destination : GprEffects{all, 0U};
         }
-        return first_masm_operand(instruction.assembly).empty()
-            ? all
-            : static_cast<GprMask>(register_mask("RAX") | register_mask("RDX"));
+        if (first_masm_operand(instruction.assembly).empty())
+            return {all, 0U};
+        return {static_cast<GprMask>(accumulator | data), 0U};
     }
     if (operation == "MUL" || operation == "DIV" || operation == "IDIV")
-        return static_cast<GprMask>(register_mask("RAX") | register_mask("RDX"));
-    if (operation.starts_with("CALL")) {
-        // A returning call clobbers the Microsoft x86/x64 caller-saved registers. Those ABIs preserve RBX, RBP,
-        // RSI, RDI, RSP, and (on x64) R12-R15, so facts in those registers remain valid after the call.
-        return static_cast<GprMask>(register_mask("RAX") | register_mask("RCX") | register_mask("RDX") |
-                                    register_mask("R8") | register_mask("R9") | register_mask("R10") |
-                                    register_mask("R11"));
-    }
+        return {static_cast<GprMask>(accumulator | data), 0U};
+    if (operation == "CALL" || operation == "CALLQ")
+        // Returning Microsoft x64 calls preserve the ABI nonvolatile registers.
+        return {static_cast<GprMask>(accumulator | register_mask("RCX") | data |
+                                     register_mask("R8") | register_mask("R9") |
+                                     register_mask("R10") | register_mask("R11")), 0U};
     if (std::ranges::contains(gpr_destination_write_operations, operation) ||
         operation.starts_with("CMOV") || operation.starts_with("SET"))
-        return register_mask(first_masm_operand(instruction.assembly));
-    // SIMD/FPU instructions can sit between a recovered base value and its use. Treating their vector destinations
-    // as unknown GPR writes destroys valid must-facts; only an explicitly named GPR destination can invalidate this
-    // analysis, as with extraction instructions such as PMOVMSKB or PEXTRD.
+        return explicit_destination(first_masm_operand(instruction.assembly));
+    // Vector/FPU operands cannot alias GPRs. Keep the existing conservative destination-only
+    // policy for Listing SIMD instructions; do not infer zero-extension from an unclassified opcode.
     if (has_vector_or_fpu_register_operand(instruction.assembly))
-        return register_mask(first_masm_operand(instruction.assembly));
-    return all; // Unknown effects and calls cannot preserve a proof.
+        return {register_mask(first_masm_operand(instruction.assembly)), 0U};
+    return {all, 0U};
 }
 
-/// Returns GPRs whose 32-bit destination write proves the upper half of the architectural register is zero.
-/// The write mask intentionally follows the same known-destination instruction set as gpr_write_mask; an unknown
-/// instruction still kills existing facts, but cannot create a new one from an assumed operand role.
+[[nodiscard]] inline GprMask gpr_write_mask(const Instruction& instruction) {
+    return gpr_effects(instruction).writes;
+}
+
 [[nodiscard]] inline GprMask zero_extended_gpr_write_mask(const Instruction& instruction) {
-    const auto operation = normalized_instruction_mnemonic(instruction.assembly);
-    const auto mask_for_32_bit_register = [](std::string_view operand) {
-        const auto alias = gpr_alias(operand);
-        return alias && alias->width == 4U ? alias->mask : GprMask{};
-    };
-    if (operation == "XCHG" || operation == "XADD") {
-        const auto operands = first_two_masm_operands(instruction.assembly);
-        return operands ? static_cast<GprMask>(mask_for_32_bit_register(operands->first) |
-                                               mask_for_32_bit_register(operands->second)) : 0U;
-    }
-    if (operation == "IMUL") {
-        const auto operands = first_two_masm_operands(instruction.assembly);
-        return operands ? mask_for_32_bit_register(operands->first) : 0U;
-    }
-    if (std::ranges::contains(gpr_destination_write_operations, operation) || operation.starts_with("CMOV") ||
-        operation.starts_with("SET"))
-        return mask_for_32_bit_register(first_masm_operand(instruction.assembly));
-    return 0U;
+    return gpr_effects(instruction).zero_extends;
 }
 
 /// A validated DWORD load and its zero-extending destination, independent of the following instructions.
@@ -2605,8 +2606,9 @@ private:
             const auto& instruction = function.instructions[i];
             const auto operation = normalized_register_token(mnemonic(instruction.assembly));
             auto& transfer = transfers[i];
-            transfer.kill = gpr_write_mask(instruction);
-            transfer.zero_extend = zero_extended_gpr_write_mask(instruction);
+            const auto effects = gpr_effects(instruction);
+            transfer.kill = effects.writes;
+            transfer.zero_extend = effects.zero_extends;
             transfer.establish = register_mask(proven_image_base_anchor(
                 instruction, preferred_image_base, projected, allow_numeric_without_reference));
             result.image_base_anchor_count += static_cast<std::size_t>(transfer.establish != 0U);
@@ -2652,87 +2654,64 @@ private:
         struct RegisterFacts {
             GprMask image_base{};
             GprMask zero_extended{};
+            bool operator==(const RegisterFacts&) const = default;
         };
-        std::vector<std::optional<RegisterFacts>> states(count);
-        std::vector<std::uint8_t> queued(count);
-        std::vector<std::size_t> pending;
-        pending.reserve(count);
-        const auto merge = [&](std::size_t i, RegisterFacts incoming) {
-            const auto merged = states[i]
-                ? RegisterFacts{static_cast<GprMask>(states[i]->image_base & incoming.image_base),
-                                static_cast<GprMask>(states[i]->zero_extended & incoming.zero_extended)}
-                : incoming;
-            if (states[i] && states[i]->image_base == merged.image_base &&
-                states[i]->zero_extended == merged.zero_extended)
-                return;
-            states[i] = merged;
-            if (!queued[i]) {
-                queued[i] = 1U;
-                pending.push_back(i);
+        // The two analyses differ only in their roots, never in transfer or merge semantics.
+        // Keep one solver so newly supported instructions cannot diverge between discovery and rendering.
+        const auto solve = [&](bool all_roots) {
+            std::vector<std::optional<RegisterFacts>> states(count);
+            std::vector<std::uint8_t> queued(count);
+            std::vector<std::size_t> pending;
+            pending.reserve(count);
+            const auto merge = [&](std::size_t i, RegisterFacts incoming) {
+                const auto merged = states[i]
+                    ? RegisterFacts{static_cast<GprMask>(states[i]->image_base & incoming.image_base),
+                                    static_cast<GprMask>(states[i]->zero_extended & incoming.zero_extended)}
+                    : incoming;
+                if (states[i] && *states[i] == merged)
+                    return;
+                states[i] = merged;
+                if (!queued[i]) {
+                    queued[i] = 1U;
+                    pending.push_back(i);
+                }
+            };
+            merge(0U, {});
+            if (all_roots)
+                for (std::size_t i{1U}; i < count; ++i)
+                    if (result.predecessors[i] == 0U)
+                        merge(i, {});
+            while (!pending.empty()) {
+                const auto i = pending.back();
+                pending.pop_back();
+                queued[i] = 0U;
+                const auto incoming = *states[i];
+                const auto& transfer = transfers[i];
+                auto outgoing = RegisterFacts{
+                    static_cast<GprMask>((incoming.image_base & ~transfer.kill) | transfer.establish),
+                    static_cast<GprMask>((incoming.zero_extended & ~transfer.kill) | transfer.zero_extend)};
+                if (incoming.image_base & transfer.copy_from)
+                    outgoing.image_base = static_cast<GprMask>(outgoing.image_base | transfer.copy_to);
+                if (incoming.zero_extended & transfer.copy_from)
+                    outgoing.zero_extended = static_cast<GprMask>(outgoing.zero_extended | transfer.copy_to);
+                for (const auto target : successors[i])
+                    merge(target, outgoing);
             }
+            return states;
         };
-        // Conservative facts account for every disconnected body root. They bound index guards and reference
-        // inference, where a path with unknown register state must invalidate a must-proof.
-        for (std::size_t i{}; i < count; ++i)
-            if (i == 0U || result.predecessors[i] == 0U)
-                merge(i, {});
-        while (!pending.empty()) {
-            const auto i = pending.back();
-            pending.pop_back();
-            queued[i] = 0U;
-            const auto incoming = *states[i];
-            const auto& transfer = transfers[i];
-            auto outgoing = RegisterFacts{
-                static_cast<GprMask>((incoming.image_base & ~transfer.kill) | transfer.establish),
-                static_cast<GprMask>((incoming.zero_extended & ~transfer.kill) | transfer.zero_extend)};
-            if (incoming.image_base & transfer.copy_from)
-                outgoing.image_base = static_cast<GprMask>(outgoing.image_base | transfer.copy_to);
-            if (incoming.zero_extended & transfer.copy_from)
-                outgoing.zero_extended = static_cast<GprMask>(outgoing.zero_extended | transfer.copy_to);
-            for (const auto target : successors[i])
-                merge(target, outgoing);
-        }
-        for (std::size_t i{}; i < count; ++i)
-            if (states[i]) {
-                result.before[i] = states[i]->image_base;
-                result.zero_extended_before[i] = states[i]->zero_extended;
-            }
 
-        // Keep a second base-only view rooted at the function entry. Unresolved computed-jump cases appear as
-        // disconnected roots, and their empty initial state can otherwise feed a backedge into a dispatcher and
-        // erase the base value established on the real entry path. The conservative all-root facts above remain
-        // authoritative for guard bounds and repeated-reference inference.
-        std::vector<std::optional<GprMask>> entry_states(count);
-        std::vector<std::uint8_t> entry_queued(count);
-        std::vector<std::size_t> entry_pending;
-        entry_pending.reserve(count);
-        const auto merge_entry = [&](std::size_t i, GprMask incoming) {
-            const auto merged = entry_states[i]
-                ? static_cast<GprMask>(*entry_states[i] & incoming) : incoming;
-            if (entry_states[i] && *entry_states[i] == merged)
-                return;
-            entry_states[i] = merged;
-            if (!entry_queued[i]) {
-                entry_queued[i] = 1U;
-                entry_pending.push_back(i);
+        // All-root facts are authoritative for relocation inference and guard bounds. Entry-only facts
+        // are a discovery hint while unresolved computed-jump edges can leave case roots disconnected.
+        const auto conservative = solve(true);
+        const auto entry = solve(false);
+        for (std::size_t i{}; i < count; ++i) {
+            if (conservative[i]) {
+                result.before[i] = conservative[i]->image_base;
+                result.zero_extended_before[i] = conservative[i]->zero_extended;
             }
-        };
-        merge_entry(0U, {});
-        while (!entry_pending.empty()) {
-            const auto i = entry_pending.back();
-            entry_pending.pop_back();
-            entry_queued[i] = 0U;
-            const auto incoming = *entry_states[i];
-            const auto& transfer = transfers[i];
-            auto outgoing = static_cast<GprMask>((incoming & ~transfer.kill) | transfer.establish);
-            if (incoming & transfer.copy_from)
-                outgoing = static_cast<GprMask>(outgoing | transfer.copy_to);
-            for (const auto target : successors[i])
-                merge_entry(target, outgoing);
+            if (entry[i])
+                result.entry_reachable_before[i] = entry[i]->image_base;
         }
-        for (std::size_t i{}; i < count; ++i)
-            if (entry_states[i])
-                result.entry_reachable_before[i] = *entry_states[i];
         return result;
     }
 

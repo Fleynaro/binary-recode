@@ -2372,6 +2372,31 @@ TEST(MasmCapturePolicy, ModelsImplicitAccumulatorSignExtensionRegisterWrites) {
     EXPECT_EQ(masm::gpr_write_mask({{}, {}, "CWD", {}, {}}), masm::register_mask("RDX"));
 }
 
+TEST(MasmCapturePolicy, SharesArchitecturalWriteAndZeroExtensionEffects) {
+    const auto rax = masm::register_mask("RAX");
+    const auto rdx = masm::register_mask("RDX");
+    const auto rsp = masm::register_mask("RSP");
+    const auto r15 = masm::register_mask("R15");
+    const auto pop = masm::gpr_effects({{}, {}, "POP R15", {}, {}});
+    EXPECT_EQ(pop.writes, static_cast<masm::GprMask>(rsp | r15));
+    EXPECT_EQ(pop.zero_extends, 0U);
+    EXPECT_EQ(masm::gpr_effects({{}, {}, "POP QWORD PTR [RAX]", {}, {}}).writes, rsp);
+    EXPECT_EQ(masm::gpr_effects({{}, {}, "CWDE", {}, {}}).zero_extends, rax);
+    EXPECT_EQ(masm::gpr_effects({{}, {}, "CDQ", {}, {}}).zero_extends, rdx);
+    EXPECT_EQ(masm::gpr_effects({{}, {}, "CDQE", {}, {}}).zero_extends, 0U);
+    EXPECT_EQ(masm::gpr_effects({{}, {}, "VZEROUPPER", {}, {}}).writes, 0U);
+    for (const auto assembly : {"MOV EAX, EBX", "BTS R14D, 7", "XCHG EAX, ECX",
+                                "IMUL R11D, EDX, 2", "MOV AX, BX", "CDQ", "POP R15",
+                                "CALL RAX", "UNKNOWN"}) {
+        SCOPED_TRACE(assembly);
+        const masm::Instruction instruction{{}, {}, assembly, {}, {}};
+        const auto effects = masm::gpr_effects(instruction);
+        EXPECT_EQ(effects.zero_extends & ~effects.writes, 0U);
+        EXPECT_EQ(effects.writes, masm::gpr_write_mask(instruction));
+        EXPECT_EQ(effects.zero_extends, masm::zero_extended_gpr_write_mask(instruction));
+    }
+}
+
 TEST(MasmCapturePolicy, ModelsCallerSavedRegistersAcrossCalls) {
     const auto caller_saved = static_cast<masm::GprMask>(
         masm::register_mask("RAX") | masm::register_mask("RCX") | masm::register_mask("RDX") |
