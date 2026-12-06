@@ -330,35 +330,37 @@ struct PeRelocationCapture final {
     if (capture.fields.empty())
         return candidates;
     const auto image_end = capture.image_base + capture.image_size;
-    std::size_t cursor{};
-    while (cursor < capture.fields.size()) {
-        if (stop.stop_requested())
-            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
-                                                     "MASM relocation target capture was cancelled"));
-        constexpr auto safe_window_stride = pe_relocation_pointer_window_bytes - 8U;
-        const auto window_start = (capture.fields[cursor].section_offset / safe_window_stride) * safe_window_stride;
-        const auto window_size = std::min(pe_relocation_pointer_window_bytes, section_size -
-            static_cast<std::size_t>(window_start));
-        const auto window_address = core::Address{region.range.start.space,
-                                                   region.range.start.offset + window_start};
-        const auto bytes = read_masm_image_bytes(provider, window_address, window_size,
+    const data_sections::ByteReader reader = [&](std::uint64_t offset,
+                                                 std::span<std::uint8_t> destination) -> core::Result<void> {
+        const core::Address address{region.range.start.space, region.range.start.offset + offset};
+        const auto bytes = read_masm_image_bytes(provider, address, destination.size(),
                                                  "relocation-backed section data");
         if (!bytes)
             return std::unexpected(bytes.error());
         const auto values = bytes->view();
-        while (cursor < capture.fields.size() && capture.fields[cursor].section_offset < window_start + window_size) {
-            const auto& field = capture.fields[cursor++];
-            if (field.section_offset < window_start || field.width > window_start + window_size - field.section_offset)
-                continue;
-            const auto local_offset = static_cast<std::size_t>(field.section_offset - window_start);
-            std::uint64_t target_address{};
-            for (std::size_t index{}; index < field.width; ++index)
-                target_address |= static_cast<std::uint64_t>(values[local_offset + index]) << (index * 8U);
-            if (target_address < capture.image_base || target_address >= image_end)
-                continue;
-            const core::Address target{region.range.start.space, target_address};
-            candidates.push_back({field.section_offset, target, {}, {}, false});
-        }
+        if (values.size() != destination.size())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Incomplete PE relocation byte window"));
+        std::ranges::copy(values, destination.begin());
+        return {};
+    };
+    data_sections::BoundedByteWindow window{section_size, pe_relocation_pointer_window_bytes, reader};
+    for (const auto& field : capture.fields) {
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "MASM relocation target capture was cancelled"));
+        const auto bytes = window.read(field.section_offset, field.width, pe_relocation_pointer_window_bytes);
+        if (!bytes)
+            return std::unexpected(bytes.error());
+        std::uint64_t target_address{};
+        for (std::size_t index{}; index < bytes->size(); ++index)
+            target_address |= static_cast<std::uint64_t>((*bytes)[index]) << (index * 8U);
+        std::optional<core::Address> target;
+        if (target_address >= capture.image_base && target_address < image_end)
+            target = core::Address{region.range.start.space, target_address};
+        candidates.push_back({field.section_offset, target, {}, {}, false,
+                              data_sections::ReferenceFieldEncoding{
+                                  field.width, data_sections::RelocationEncoding::pointer}});
     }
     return candidates;
 }
@@ -439,7 +441,9 @@ struct PeRelocationCapture final {
             continue;
         candidates.push_back({field_address - region.range.start.offset,
                               core::Address{region.range.start.space, capture.image_base + field.target_rva},
-                              {}, {}, false});
+                              {}, {}, false,
+                              data_sections::ReferenceFieldEncoding{
+                                  4U, data_sections::RelocationEncoding::image_relative}});
     }
     span.attribute("recode.source.masm.section.resource_directory_rva",
                    static_cast<std::int64_t>(capture.resource_directory_rva));
@@ -834,7 +838,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
         [](const auto& left, const auto& right) {
             return left.source_offset == right.source_offset && left.target == right.target &&
                    left.target_entity == right.target_entity && left.location_name == right.location_name &&
-                   left.external == right.external;
+                   left.external == right.external && left.required_encoding == right.required_encoding;
         }), reference_candidates.end());
     reference_span.attribute("recode.source.masm.section.reference_count",
                              static_cast<std::int64_t>(reference_candidates.size()));
@@ -1704,14 +1708,8 @@ BackendSourceRpcService::regenerate_masm_data_section(
                         }
                     }
                     if (resolved.link_name.empty()) {
-                        const auto memory_region = target_memory_regions.find(target);
-                        if (memory_region != target_memory_regions.end() &&
-                            data_sections::can_emit_section_address_anchor(memory_region->second)) {
-                            resolved.kind = masm::ReferenceKind::section_offset;
-                            resolved.link_name = data_sections::section_address_anchor(
-                                memory_region->second.name, memory_region->second.file_backed);
-                            resolved.addend = target.offset - memory_region->second.range.start.offset;
-                        }
+                        if (auto section = masm::resolve_mapped_section_address(target, target_memory_regions))
+                            resolved = std::move(*section);
                     }
                 }
                 if (resolved.display_name.empty())
@@ -2144,7 +2142,10 @@ BackendSourceRpcService::regenerate_masm_data_section(
                                static_cast<std::int64_t>(summary->relocation_count));
     publication_span.attribute("recode.source.masm.section.raw_bytes",
                                static_cast<std::int64_t>(summary->raw_byte_count));
-    publication_span.result(summary->compile_ready ? "published_compile_ready" : "published_with_compile_errors");
+    publication_span.attribute("recode.source.masm.section.has_materialization_errors",
+                               summary->has_materialization_errors);
+    publication_span.result(!summary->compile_ready ? "published_with_compile_errors" :
+                            summary->has_materialization_errors ? "published_incomplete" : "published_compile_ready");
     span.attribute("recode.source.masm.section.global_labels", static_cast<std::int64_t>(input.symbols.size()));
     span.attribute("recode.source.masm.section.reference_targets", static_cast<std::int64_t>(reference_targets.size()));
     span.attribute("recode.source.masm.section.exact_global_owner_matches",
@@ -2159,7 +2160,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
         return fail(core::Error::make(core::DiagnosticCode::projection_failure,
                                       "MASM data-section renderer did not produce a compile-ready artifact"),
                     "validate_render_result");
-    span.result("compile_ready");
+    span.result(summary->has_materialization_errors ? "incomplete_materialization" : "compile_ready");
     return std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
 }
 

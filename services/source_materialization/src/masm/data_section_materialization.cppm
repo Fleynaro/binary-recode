@@ -28,6 +28,22 @@ export namespace recode::source_materialization::masm::data_sections {
 
 namespace cpp_materialization = recode::services::source_materialization;
 
+// Sweep connected components of validated, nonempty half-open fields in ascending start order.
+// Adjacent fields do not overlap. The running maximum end is essential for transitive overlaps.
+template <typename Iterator, typename Begin, typename End, typename Visit>
+void visit_overlapping_field_groups(Iterator first, Iterator last, Begin begin, End end, Visit visit) {
+    while (first != last) {
+        auto group_end = end(*first);
+        auto next = std::next(first);
+        while (next != last && begin(*next) < group_end) {
+            group_end = std::max(group_end, end(*next));
+            ++next;
+        }
+        visit(first, next, group_end);
+        first = next;
+    }
+}
+
 /// Maximum captured bytes in one independently materialized PE data region.
 inline constexpr std::size_t maximum_section_bytes{64U * 1024U * 1024U};
 inline constexpr std::size_t preferred_data_chunk_bytes{4U * 1024U};
@@ -199,26 +215,34 @@ enum class RelocationEncoding : std::uint8_t { pointer, image_relative };
 struct ReferenceFieldEncoding final {
     std::uint8_t width{};
     RelocationEncoding encoding{RelocationEncoding::pointer};
+
+    bool operator==(const ReferenceFieldEncoding&) const = default;
 };
 
 /// Matches original bytes against supported x64 VA-pointer and PE RVA field encodings.
 /// Unmatched values are deliberately left as original bytes; a reference alone does not prove a pointer slot.
 [[nodiscard]] inline std::optional<ReferenceFieldEncoding>
 match_reference_field_encoding(std::span<const std::uint8_t> bytes, std::uint64_t target_address,
-                               std::uint64_t preferred_image_base, std::uint8_t pointer_size) noexcept {
+                               std::uint64_t preferred_image_base, std::uint8_t pointer_size,
+                               std::optional<ReferenceFieldEncoding> required = std::nullopt) noexcept {
     const auto read_little_endian = [](std::span<const std::uint8_t> value) {
         std::uint64_t result{};
         for (std::size_t index{}; index < value.size(); ++index)
             result |= static_cast<std::uint64_t>(value[index]) << (index * 8U);
         return result;
     };
-    if (pointer_size == 8U && bytes.size() >= 8U && read_little_endian(bytes.first(8U)) == target_address)
-        return ReferenceFieldEncoding{8U, RelocationEncoding::pointer};
-    if (preferred_image_base != 0U && target_address >= preferred_image_base) {
+    // Explicit PE metadata must retain its encoding even when another numeric interpretation also matches.
+    const ReferenceFieldEncoding pointer{pointer_size, RelocationEncoding::pointer};
+    const ReferenceFieldEncoding rva_field{4U, RelocationEncoding::image_relative};
+    if ((!required || *required == pointer) && pointer_size == 8U &&
+        bytes.size() >= pointer_size && read_little_endian(bytes.first(pointer_size)) == target_address)
+        return pointer;
+    if ((!required || *required == rva_field) &&
+        preferred_image_base != 0U && target_address >= preferred_image_base) {
         const auto rva = target_address - preferred_image_base;
         if (rva <= std::numeric_limits<std::uint32_t>::max() && bytes.size() >= 4U &&
             read_little_endian(bytes.first(4U)) == rva)
-            return ReferenceFieldEncoding{4U, RelocationEncoding::image_relative};
+            return rva_field;
     }
     return std::nullopt;
 }
@@ -513,6 +537,47 @@ plan_input_chunks(const Input& input, std::span<const SectionChunkBoundary> addi
 /// Fills one caller-owned fixed-size byte window from an absolute section-relative offset.
 using ByteReader = std::function<core::Result<void>(std::uint64_t, std::span<std::uint8_t>)>;
 
+/// Reusable bounded reader for atomic fields. A returned view is valid only until the next read.
+/// Reloads always begin at the requested field, so no valid field can be clipped by a cache boundary.
+class BoundedByteWindow final {
+public:
+    BoundedByteWindow(std::uint64_t extent, std::size_t capacity, const ByteReader& reader)
+        : extent_(extent), capacity_(capacity), reader_(reader) {}
+
+    [[nodiscard]] bool contains(std::uint64_t offset, std::size_t width) const noexcept {
+        return valid_ && offset >= start_ && offset - start_ <= bytes_.size() &&
+               width <= bytes_.size() - static_cast<std::size_t>(offset - start_);
+    }
+
+    [[nodiscard]] core::Result<std::span<const std::uint8_t>>
+    read(std::uint64_t offset, std::size_t width, std::size_t read_ahead) {
+        if (!reader_ || width == 0U || width > capacity_ || offset > extent_ || width > extent_ - offset)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "MASM field exceeds its bounded byte window"));
+        if (!contains(offset, width)) {
+            const auto size = static_cast<std::size_t>(std::min<std::uint64_t>(
+                extent_ - offset, std::min(capacity_, std::max(width, read_ahead))));
+            valid_ = false;
+            bytes_.resize(size);
+            const auto result = reader_(offset, bytes_);
+            if (!result)
+                return std::unexpected(result.error());
+            start_ = offset;
+            valid_ = true;
+        }
+        return std::span<const std::uint8_t>{bytes_}.subspan(
+            static_cast<std::size_t>(offset - start_), width);
+    }
+
+private:
+    std::uint64_t extent_{};
+    std::size_t capacity_{};
+    const ByteReader& reader_;
+    std::vector<std::uint8_t> bytes_;
+    std::uint64_t start_{};
+    bool valid_{};
+};
+
 /// One PE resource data-directory field that stores an image-relative target RVA.
 struct ResourceDataRvaField final {
     std::uint32_t field_offset{};
@@ -646,6 +711,9 @@ struct Output final {
     std::size_t raw_byte_count{};
     std::size_t relocation_count{};
     bool compile_ready{};
+    /// Known reconstruction failures, independent of whether assembler errors are commented out.
+    /// False does not imply executable equivalence.
+    bool has_materialization_errors{};
 };
 
 /// Streaming result that avoids retaining the complete section byte array and generated source text.
@@ -656,6 +724,9 @@ struct StreamSummary final {
     std::size_t relocation_count{};
     std::size_t output_byte_count{};
     bool compile_ready{};
+    /// Known reconstruction failures, independent of whether assembler errors are commented out.
+    /// False does not imply executable equivalence.
+    bool has_materialization_errors{};
 };
 
 /// Returns the physical path for one independently generated artifact-chain part.
@@ -699,6 +770,7 @@ public:
         output.raw_byte_count = rendered->raw_byte_count;
         output.relocation_count = rendered->relocation_count;
         output.compile_ready = rendered->compile_ready;
+        output.has_materialization_errors = rendered->has_materialization_errors;
         return output;
     }
 
@@ -746,7 +818,7 @@ public:
         std::map<std::uint64_t, const Relocation*> relocations_at;
         std::map<std::uint64_t, const ImportSlot*> imports_at;
         std::map<std::uint64_t, const UnresolvedReferenceField*> unresolved_references_at;
-        bool has_unresolved_reference_error{};
+        bool preflight_error{};
         std::map<std::string, SymbolKind, std::less<>> external_names;
         std::set<std::string, std::less<>> section_owned_link_names;
 
@@ -1130,6 +1202,7 @@ public:
                                             : 4U;
             if (relocation.width != expected_width || relocation.offset > extent ||
                 width > extent - relocation.offset || !valid_masm_identifier(relocation.target_link_name)) {
+                preflight_error = true;
                 output.diagnostics.push_back("Unsupported or out-of-range relocation at section offset " +
                                              hex(relocation.offset) + "; original bytes retained.");
                 continue;
@@ -1142,25 +1215,10 @@ public:
                 continue;
             ordered_relocations.push_back(std::addressof(relocation));
         }
-        std::ranges::sort(ordered_relocations, {}, [](const Relocation* relocation) {
-            return std::tie(relocation->offset, relocation->width, relocation->target_link_name);
-        });
-        std::uint64_t previous_relocation_end{};
-        bool has_previous_relocation{};
-        for (const auto* relocation : ordered_relocations) {
-            if (has_previous_relocation && relocation->offset < previous_relocation_end) {
-                output.diagnostics.push_back("Overlapping relocation at section offset " + hex(relocation->offset) +
-                                             "; original bytes retained.");
-                continue;
-            }
-            relocations_at.emplace(relocation->offset, relocation);
-            previous_relocation_end = relocation->offset + relocation->width;
-            has_previous_relocation = true;
-        }
-
         for (const auto& slot : input.import_slots) {
             const auto width = static_cast<std::uint64_t>(slot.width);
             if (width == 0U || slot.offset > extent || width > extent - slot.offset || slot.api_name.empty()) {
+                preflight_error = true;
                 output.diagnostics.push_back("Invalid import slot at section offset " + hex(slot.offset) +
                                              "; original bytes retained without annotation.");
                 continue;
@@ -1178,6 +1236,7 @@ public:
             const auto width = static_cast<std::uint64_t>(reference.width);
             if ((width != 4U && width != input.pointer_size) || reference.description.empty() ||
                 reference.offset > extent || width > extent - reference.offset) {
+                preflight_error = true;
                 output.diagnostics.push_back("Invalid unresolved-reference field at section offset " +
                                              hex(reference.offset) + "; original bytes retained.");
                 continue;
@@ -1188,40 +1247,109 @@ public:
                     core::DiagnosticCode::invalid_argument, "MASM chunk range splits an unresolved reference field"));
             if (reference.offset < render_begin || reference.offset >= render_end)
                 continue;
-            unresolved_references_at.try_emplace(reference.offset, std::addressof(reference));
+            const auto [existing, inserted] =
+                unresolved_references_at.try_emplace(reference.offset, std::addressof(reference));
+            if (!inserted && reference.width > existing->second->width)
+                existing->second = std::addressof(reference);
         }
 
         std::map<std::uint64_t, std::vector<const ImportSlot*>> import_comments;
         for (const auto& [offset, slot] : imports_at)
             import_comments[offset].push_back(slot);
-        std::vector<std::pair<std::uint64_t, const Relocation*>> ordered_relocation_map;
-        ordered_relocation_map.reserve(relocations_at.size());
-        for (const auto& [offset, relocation] : relocations_at)
-            ordered_relocation_map.emplace_back(offset, relocation);
-        std::size_t first_candidate{};
-        for (const auto& [import_offset, slot] : imports_at) {
-            const auto import_end = import_offset + slot->width;
-            while (first_candidate < ordered_relocation_map.size() &&
-                   ordered_relocation_map[first_candidate].first +
-                           ordered_relocation_map[first_candidate].second->width <=
-                       import_offset)
-                ++first_candidate;
-            for (auto index = first_candidate;
-                 index < ordered_relocation_map.size() && ordered_relocation_map[index].first < import_end; ++index) {
-                const auto [relocation_offset, relocation] = ordered_relocation_map[index];
-                if (import_offset < relocation_offset + relocation->width) {
-                    output.diagnostics.push_back("Import slot at section offset " + hex(import_offset) +
-                                                 " overlaps a symbolic relocation; original bytes retained.");
-                    relocations_at.erase(relocation_offset);
+        enum class FieldKind : std::uint8_t { relocation, import_slot, unresolved };
+        struct FieldClaim {
+            std::uint64_t begin;
+            std::uint64_t end;
+            FieldKind kind;
+            const Relocation* relocation{};
+        };
+        std::vector<FieldClaim> claims;
+        claims.reserve(ordered_relocations.size() + imports_at.size() + unresolved_references_at.size());
+        for (const auto* item : ordered_relocations)
+            claims.push_back({item->offset, item->offset + item->width, FieldKind::relocation, item});
+        for (const auto& [offset, slot] : imports_at)
+            claims.push_back({offset, offset + slot->width, FieldKind::import_slot});
+        for (const auto& [offset, field] : unresolved_references_at)
+            claims.push_back({offset, offset + field->width, FieldKind::unresolved});
+        std::ranges::sort(claims, [](const auto& left, const auto& right) {
+            return std::tie(left.begin, left.end, left.kind) < std::tie(right.begin, right.end, right.kind);
+        });
+        std::set<std::uint64_t> conflicting_imports;
+        std::set<std::uint64_t> conflicting_unresolved;
+        visit_overlapping_field_groups(claims.begin(), claims.end(),
+            [](const auto& field) { return field.begin; },
+            [](const auto& field) { return field.end; },
+            [&](auto first, auto last, std::uint64_t) {
+                const auto relocation = std::find_if(first, last, [](const auto& field) {
+                    return field.kind == FieldKind::relocation;
+                });
+                const auto import = std::find_if(first, last, [](const auto& field) {
+                    return field.kind == FieldKind::import_slot;
+                });
+                const auto& selected = relocation != last ? *relocation->relocation : Relocation{};
+                const auto equivalent_relocation = [&](const auto& field) {
+                    if (field.kind != FieldKind::relocation)
+                        return false;
+                    const auto& item = *field.relocation;
+                    return item.offset == selected.offset && item.width == selected.width &&
+                           item.encoding == selected.encoding && item.target_link_name == selected.target_link_name &&
+                           item.target_kind == selected.target_kind && item.addend == selected.addend;
+                };
+                if (relocation != last && import != last) {
+                    const auto& slot = *imports_at.at(import->begin);
+                    const auto import_is_same_pointer_storage = [&](const auto& field) {
+                        if (field.kind == FieldKind::import_slot)
+                            return field.begin == slot.offset && field.end - field.begin == slot.width;
+                        return field.kind == FieldKind::relocation && field.begin == slot.offset &&
+                               field.end - field.begin == slot.width &&
+                               field.relocation->encoding == RelocationEncoding::pointer &&
+                               equivalent_relocation(field);
+                    };
+                    if (std::all_of(first, last, import_is_same_pointer_storage)) {
+                        // The import-table record identifies this exact pointer cell. Preserve its captured bytes;
+                        // emitting a second symbolic relocation would reinterpret the IAT storage.
+                        return;
+                    }
                 }
-            }
-        }
+                if (relocation != last && import == last &&
+                    std::ranges::all_of(first, last, [&](const auto& field) {
+                        if (field.kind == FieldKind::relocation)
+                            return equivalent_relocation(field);
+                        // A resolved field wholly owns its bytes. Smaller unresolved annotations inside it
+                        // cannot invalidate the proven relocation; partial overlaps remain conflicts below.
+                        return field.kind == FieldKind::unresolved && field.begin >= selected.offset &&
+                               field.end <= selected.offset + selected.width;
+                    })) {
+                    const auto best = std::min_element(first, last, [](const auto& left, const auto& right) {
+                        if (left.kind != FieldKind::relocation || right.kind != FieldKind::relocation)
+                            return left.kind == FieldKind::relocation;
+                        return std::tie(left.relocation->target_display_name, left.relocation->target_entity_id) <
+                               std::tie(right.relocation->target_display_name, right.relocation->target_entity_id);
+                    });
+                    relocations_at.emplace(selected.offset, best->relocation);
+                    return;
+                }
+                if (std::next(first) == last)
+                    return;
+                preflight_error = true;
+                output.diagnostics.push_back("Overlapping relocation or storage fields at section offset " +
+                                             hex(first->begin) + "; original bytes retained.");
+                // Reject the entire conflict component, not just the last overlapping field. Raw rendering
+                // still emits every byte and every real symbol; conflicting comments cannot skip events.
+                for (auto item = first; item != last; ++item) {
+                    if (item->kind == FieldKind::import_slot)
+                        conflicting_imports.emplace(item->begin);
+                    else if (item->kind == FieldKind::unresolved)
+                        conflicting_unresolved.emplace(item->begin);
+                }
+            });
         std::vector<std::uint64_t> relocations_with_interior_labels;
         auto interior_symbol = symbols_at.begin();
         for (const auto& [relocation_offset, relocation] : relocations_at) {
             while (interior_symbol != symbols_at.end() && interior_symbol->first <= relocation_offset)
                 ++interior_symbol;
             if (interior_symbol != symbols_at.end() && interior_symbol->first < relocation_offset + relocation->width) {
+                preflight_error = true;
                 output.diagnostics.push_back("Symbol label inside relocation at section offset " +
                                              hex(interior_symbol->first) + "; original bytes retained.");
                 relocations_with_interior_labels.push_back(relocation_offset);
@@ -1232,7 +1360,7 @@ public:
         std::set<std::uint64_t> grouped_import_slot_offsets;
         for (const auto& [offset, slot] : imports_at) {
             const auto end = offset + slot->width;
-            if (slot->width > 16U)
+            if (slot->width > 16U || conflicting_imports.contains(offset))
                 continue;
             const auto interior_symbol = symbols_at.upper_bound(offset);
             if (interior_symbol != symbols_at.end() && interior_symbol->first < end)
@@ -1285,6 +1413,9 @@ public:
         }
 
         TextBuilder assembly{input.maximum_output_bytes, write_text};
+        if (preflight_error && !assembly.append(
+                assembler_error_directive("Conflicting or invalid MASM storage fields", input.non_strict_errors)))
+            return output_limit_error();
         if (!assembly.append("; Generated data section ") || !assembly.append(safe_comment(input.section_name)) ||
             !assembly.append(part ? " part " : ".\n; Original start: ") ||
             (part && (!assembly.append_decimal(part->part_index) || !assembly.append(" of ") ||
@@ -1639,12 +1770,13 @@ public:
                     input.non_strict_errors);
                 if (!append_tabs(layout_depth) || !assembly.append(error_line))
                     return output_limit_error();
-                has_unresolved_reference_error = true;
+                output.has_materialization_errors = true;
                 separator_before_next_block = false;
                 unresolved_reference_end = offset + reference.width;
                 ++unresolved_reference_position;
                 const auto interior_symbol = symbols_at.upper_bound(offset);
-                if (interior_symbol == symbols_at.end() || interior_symbol->first >= *unresolved_reference_end) {
+                if (!conflicting_unresolved.contains(offset) &&
+                    (interior_symbol == symbols_at.end() || interior_symbol->first >= *unresolved_reference_end)) {
                     if (!assembly.append("DB "))
                         return output_limit_error();
                     for (auto byte_offset = offset; byte_offset < *unresolved_reference_end; ++byte_offset) {
@@ -1660,6 +1792,7 @@ public:
                         !append_offset_check(*unresolved_reference_end, layout_depth) ||
                         (*unresolved_reference_end < render_end && !assembly.append('\n')))
                         return output_limit_error();
+                    output.raw_byte_count += reference.width;
                     cursor = static_cast<std::size_t>(*unresolved_reference_end);
                     while (typed_root_end_position != typed_root_ends.end() && *typed_root_end_position < cursor)
                         ++typed_root_end_position;
@@ -1778,7 +1911,8 @@ public:
         if (part)
             output.raw_byte_count = static_cast<std::size_t>(render_end - render_begin);
         output.output_byte_count = assembly.size();
-        output.compile_ready = input.non_strict_errors || !has_unresolved_reference_error;
+        output.has_materialization_errors |= preflight_error;
+        output.compile_ready = input.non_strict_errors || !output.has_materialization_errors;
         return output;
     }
 

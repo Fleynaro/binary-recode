@@ -12,6 +12,38 @@ import std;
 namespace recode::services::source_materialization::tests {
 namespace data_sections = recode::source_materialization::masm::data_sections;
 
+TEST(MasmDataSectionMaterialization, BoundedFieldReaderNeverClipsFieldsAtWindowBoundaries) {
+    std::vector<std::uint8_t> source(80U);
+    for (std::size_t i{}; i < source.size(); ++i)
+        source[i] = static_cast<std::uint8_t>(i);
+    constexpr std::size_t capacity{16U};
+    std::size_t reads{};
+    const data_sections::ByteReader reader = [&](std::uint64_t offset,
+                                                std::span<std::uint8_t> destination) -> core::Result<void> {
+        EXPECT_LE(destination.size(), capacity);
+        EXPECT_LE(offset + destination.size(), source.size());
+        ++reads;
+        std::ranges::copy(std::span<const std::uint8_t>{source}.subspan(
+            static_cast<std::size_t>(offset), destination.size()), destination.begin());
+        return {};
+    };
+    for (const auto width : {4U, 8U}) {
+        for (std::size_t delta = 1U; delta <= 8U; ++delta) {
+            data_sections::BoundedByteWindow window{source.size(), capacity, reader};
+            ASSERT_TRUE(window.read(0U, width, capacity));
+            const auto offset = capacity - delta;
+            const auto field = window.read(offset, width, capacity);
+            ASSERT_TRUE(field);
+            EXPECT_TRUE(std::ranges::equal(*field, std::span<const std::uint8_t>{source}.subspan(offset, width)));
+            const auto before = reads;
+            ASSERT_TRUE(window.read(offset, width, capacity));
+            EXPECT_EQ(reads, before);
+            ASSERT_TRUE(window.read(source.size() - width, width, capacity));
+            EXPECT_FALSE(window.read(source.size() - width + 1U, width, capacity));
+        }
+    }
+}
+
 TEST(MasmDataSectionMaterialization, MatchesReferenceFieldsUsingTheirEncodedWidth) {
     constexpr std::uint64_t image_base{0x140000000U};
     constexpr std::uint64_t target{0x140019000U};
@@ -888,6 +920,26 @@ TEST(MasmDataSectionMaterialization, KeepsImportedIatBytesAndAddsConciseEnglishC
     EXPECT_NE(output->content.find("DB 90h,5h,6h,7h,8h,9h ; Address: 0x14004000A"), std::string::npos);
 }
 
+TEST(MasmDataSectionMaterialization, RejectsPartiallyOverlappingImportAndRelocationClaims) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140040000U};
+    input.original_bytes.resize(16U, 0xCCU);
+    input.import_slots.push_back({2U, 8U, {}, "GetTickCount", "ghidra-import-iat:GetTickCount"});
+    input.relocations.push_back({4U, 8U, data_sections::RelocationEncoding::pointer, "__imp_GetTickCount",
+                                 data_sections::SymbolKind::function, "GetTickCount", 0});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready); // Non-strict diagnostics remain comments.
+    EXPECT_TRUE(output->has_materialization_errors);
+    EXPECT_EQ(output->relocation_count, 0U);
+    EXPECT_EQ(output->raw_byte_count, input.original_bytes.size());
+    ASSERT_EQ(output->diagnostics.size(), 1U);
+    EXPECT_NE(output->diagnostics.front().find("Overlapping relocation or storage fields"), std::string::npos);
+}
+
 TEST(MasmDataSectionMaterialization, RetainsBytesAndReportsOverlappingRelocations) {
     data_sections::Input input;
     input.section_name = ".data";
@@ -901,10 +953,72 @@ TEST(MasmDataSectionMaterialization, RetainsBytesAndReportsOverlappingRelocation
     const auto output = data_sections::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_EQ(output->relocation_count, 1U);
+    EXPECT_EQ(output->relocation_count, 0U);
+    EXPECT_EQ(output->raw_byte_count, input.original_bytes.size());
+    EXPECT_TRUE(output->has_materialization_errors);
+    EXPECT_TRUE(output->compile_ready); // Diagnostic source remains assemblable in non-strict mode.
     ASSERT_EQ(output->diagnostics.size(), 1U);
     EXPECT_NE(output->diagnostics.front().find("Overlapping relocation"), std::string::npos);
-    EXPECT_NE(output->content.find("DB 8 DUP (0CCh) ; Address: 0x140050008"), std::string::npos);
+    EXPECT_EQ(output->content.find("DQ OFFSET"), std::string::npos);
+
+    input.non_strict_errors = false;
+    const auto strict = data_sections::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(strict);
+    EXPECT_FALSE(strict->compile_ready);
+    EXPECT_TRUE(strict->has_materialization_errors);
+    EXPECT_NE(strict->content.find(".ERR <Conflicting or invalid MASM storage fields>"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, RejectsTransitiveOverlapButKeepsAdjacentRelocations) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140050000U};
+    input.original_bytes.resize(32U, 0xCCU);
+    for (const auto offset : {0U, 4U, 10U, 18U})
+        input.relocations.push_back({offset, 8U, data_sections::RelocationEncoding::pointer,
+                                     "?target@@3HA", data_sections::SymbolKind::global, "target", 0});
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output);
+    EXPECT_EQ(output->relocation_count, 1U);
+    EXPECT_EQ(output->raw_byte_count, 24U);
+    EXPECT_TRUE(output->has_materialization_errors);
+    EXPECT_NE(output->content.find("DQ OFFSET ?target@@3HA ; Address: 0x140050012"), std::string::npos);
+    std::ranges::reverse(input.relocations);
+    const auto reversed = data_sections::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(reversed);
+    EXPECT_EQ(reversed->content, output->content);
+}
+
+TEST(MasmDataSectionMaterialization, CoalescesEquivalentRelocationClaims) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140050000U};
+    input.original_bytes.resize(8U);
+    input.relocations.push_back({0U, 8U, data_sections::RelocationEncoding::pointer,
+                                 "?target@@3HA", data_sections::SymbolKind::global, "target", 0});
+    input.relocations.push_back(input.relocations.front());
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output);
+    EXPECT_EQ(output->relocation_count, 1U);
+    EXPECT_FALSE(output->has_materialization_errors);
+}
+
+TEST(MasmDataSectionMaterialization, DoesNotSkipUnresolvedFieldOverlappingSymbolicRelocation) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140050000U};
+    input.original_bytes.resize(16U, 0xCCU);
+    input.relocations.push_back({4U, 8U, data_sections::RelocationEncoding::pointer,
+                                 "?target@@3HA", data_sections::SymbolKind::global, "target", 0});
+    input.unresolved_reference_fields.push_back({0U, 8U, "missing"});
+    input.unresolved_reference_fields.push_back({6U, 8U, "also missing"});
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output);
+    EXPECT_TRUE(output->has_materialization_errors);
+    EXPECT_EQ(output->relocation_count, 0U);
+    EXPECT_EQ(output->raw_byte_count, 16U);
+    EXPECT_NE(output->content.find("Unresolved MASM reference at address 140050000h"), std::string::npos);
+    EXPECT_NE(output->content.find("Unresolved MASM reference at address 140050006h"), std::string::npos);
 }
 
 TEST(MasmDataSectionMaterialization, KeepsOriginalBytesWhenALabelFallsInsideRelocationStorage) {
@@ -922,6 +1036,7 @@ TEST(MasmDataSectionMaterialization, KeepsOriginalBytesWhenALabelFallsInsideRelo
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_EQ(output->relocation_count, 0U);
     EXPECT_EQ(output->raw_byte_count, input.original_bytes.size());
+    EXPECT_TRUE(output->has_materialization_errors);
     ASSERT_EQ(output->diagnostics.size(), 1U);
     EXPECT_NE(output->diagnostics.front().find("Symbol label inside relocation"), std::string::npos);
     EXPECT_EQ(output->content.find("DQ OFFSET ?g_target@@3HA"), std::string::npos);
@@ -1019,6 +1134,8 @@ TEST(MasmDataSectionMaterialization, KeepsUnresolvedReferenceAsOneFullWidthField
 
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_TRUE(output->compile_ready);
+    EXPECT_TRUE(output->has_materialization_errors);
+    EXPECT_EQ(output->raw_byte_count, input.original_bytes.size());
     EXPECT_NE(output->content.find(";.ERR <Unresolved MASM reference at address 14000C368h>\n"),
               std::string::npos);
     EXPECT_NE(output->content.find("DB 0B0h,20h,0h,40h,1h,0h,0h,0h ; Address: 0x14000C368\n"),

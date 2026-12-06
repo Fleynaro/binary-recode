@@ -35,35 +35,126 @@ struct NearestAddress final {
                           target.offset - nearest->offset};
 }
 
-/// Parses the single numeric address inside a bracketed static memory operand.
-/// Indexed and arithmetic expressions are rejected so they cannot be mistaken for fixed addresses.
+/// Shared numeric-token grammar for Listing and MASM address expressions.
+[[nodiscard]] inline std::optional<std::uint64_t> parse_unsigned_literal(std::string_view text) {
+    int radix{10};
+    if (text.starts_with("0x") || text.starts_with("0X")) {
+        text.remove_prefix(2U);
+        radix = 16;
+    } else if (text.ends_with('h') || text.ends_with('H')) {
+        text.remove_suffix(1U);
+        radix = 16;
+    }
+    if (text.empty())
+        return std::nullopt;
+    std::uint64_t value{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value, radix);
+    if (error != std::errc{} || end != text.data() + text.size())
+        return std::nullopt;
+    return value;
+}
+
+/// A single displacement and x86 base/index terms, with source coordinates for symbolic rewriting.
+/// Identifier terms are syntactic only; consumers must prove their architectural meaning.
+struct AddressExpression {
+    std::optional<std::uint64_t> displacement;
+    std::size_t literal_offset{};
+    std::size_t literal_length{};
+    bool negative{};
+    std::string_view base;
+    std::string_view index;
+    std::size_t scale{};
+    bool ambiguous_base{};
+};
+
+[[nodiscard]] inline std::optional<AddressExpression> parse_address_expression(std::string_view expression) {
+    AddressExpression result;
+    std::size_t cursor{};
+    const auto skip_space = [&] {
+        while (cursor < expression.size() && std::isspace(static_cast<unsigned char>(expression[cursor])))
+            ++cursor;
+    };
+    const auto token = [&]() -> std::string_view {
+        skip_space();
+        const auto start = cursor;
+        while (cursor < expression.size() &&
+               (std::isalnum(static_cast<unsigned char>(expression[cursor])) || expression[cursor] == '_'))
+            ++cursor;
+        return expression.substr(start, cursor - start);
+    };
+    const auto identifier = [](std::string_view value) {
+        return !value.empty() && (std::isalpha(static_cast<unsigned char>(value.front())) || value.front() == '_');
+    };
+    const auto set_index = [&](std::string_view value, std::uint64_t scale) {
+        if (!identifier(value) || !result.index.empty() || result.ambiguous_base ||
+            (scale != 1U && scale != 2U && scale != 4U && scale != 8U))
+            return false;
+        result.index = value;
+        result.scale = static_cast<std::size_t>(scale);
+        return true;
+    };
+    skip_space();
+    bool negative{};
+    if (cursor < expression.size() && (expression[cursor] == '+' || expression[cursor] == '-'))
+        negative = expression[cursor++] == '-';
+    while (true) {
+        skip_space();
+        const auto start = cursor;
+        const auto left = token();
+        if (left.empty())
+            return std::nullopt;
+        const auto number = parse_unsigned_literal(left);
+        skip_space();
+        if (cursor < expression.size() && expression[cursor] == '*') {
+            ++cursor;
+            const auto right = token();
+            const auto right_number = parse_unsigned_literal(right);
+            if (negative || number.has_value() == right_number.has_value() ||
+                !(number ? set_index(right, *number) : set_index(left, *right_number)))
+                return std::nullopt;
+        } else if (number) {
+            if (result.displacement) // Multiple literals cannot be replaced by one symbolic field.
+                return std::nullopt;
+            result.displacement = *number;
+            result.negative = negative;
+            result.literal_offset = start;
+            result.literal_length = left.size();
+        } else {
+            if (negative || !identifier(left) || result.ambiguous_base)
+                return std::nullopt;
+            if (result.base.empty())
+                result.base = left;
+            else if (result.index.empty())
+                result.ambiguous_base = true; // Two unscaled registers have no unique base.
+            else
+                return std::nullopt;
+        }
+        skip_space();
+        if (cursor == expression.size())
+            return result;
+        const auto separator = expression[cursor++];
+        if (separator != '+' && separator != '-')
+            return std::nullopt;
+        negative = separator == '-';
+    }
+}
+
+/// Finds a single static memory address. Register, segment-relative, and compound expressions are not VAs.
 [[nodiscard]] inline std::optional<std::uint64_t> parse_static_memory_operand_value(std::string_view operand) {
+    operand = operand.substr(0U, operand.find_first_of(";#"));
     const auto open = operand.find('[');
     if (open == std::string_view::npos)
         return std::nullopt;
     const auto close = operand.find(']', open + 1U);
-    if (close == std::string_view::npos || operand.find('[', open + 1U) < close)
+    if (close == std::string_view::npos || operand.find('[', open + 1U) != std::string_view::npos)
         return std::nullopt;
-    auto literal = operand.substr(open + 1U, close - open - 1U);
-    while (!literal.empty() && std::isspace(static_cast<unsigned char>(literal.front())) != 0)
-        literal.remove_prefix(1U);
-    while (!literal.empty() && std::isspace(static_cast<unsigned char>(literal.back())) != 0)
-        literal.remove_suffix(1U);
-    int radix{10};
-    if (literal.starts_with("0x") || literal.starts_with("0X")) {
-        literal.remove_prefix(2U);
-        radix = 16;
-    } else if (literal.ends_with('h') || literal.ends_with('H')) {
-        literal.remove_suffix(1U);
-        radix = 16;
-    }
-    if (literal.empty())
+    const auto prefix_end = operand.find_last_not_of(" \t", open - 1U);
+    if (open != 0U && prefix_end != std::string_view::npos && operand[prefix_end] == ':')
         return std::nullopt;
-    std::uint64_t value{};
-    const auto [end, error] = std::from_chars(literal.data(), literal.data() + literal.size(), value, radix);
-    if (error != std::errc{} || end != literal.data() + literal.size())
+    const auto parsed = parse_address_expression(operand.substr(open + 1U, close - open - 1U));
+    if (!parsed || parsed->negative || !parsed->base.empty() || !parsed->index.empty())
         return std::nullopt;
-    return value;
+    return parsed->displacement;
 }
 
 /// Resolves a direct numeric address in a bracketed x64 memory operand using a bounded mapped region.
@@ -117,6 +208,21 @@ resolve_preferred_image_base(const core::Address& target, std::uint64_t preferre
     if (preferred_image_base == 0U || target.offset != preferred_image_base)
         return std::nullopt;
     return ResolvedReference{target, ReferenceKind::global, "__ImageBase", "__ImageBase", 0U};
+}
+
+/// The common fallback for an address with no materialized object owner. A map entry is only
+/// a lookup hint; its actual range and storage permissions must prove the target belongs to it.
+[[nodiscard]] inline std::optional<ResolvedReference> resolve_mapped_section_address(
+    const core::Address& target, const std::map<core::Address, core::MemoryRegion>& regions) {
+    const auto found = regions.find(target);
+    if (found == regions.end() || !found->second.range.contains(target) ||
+        !section_materializer::can_emit_section_address_anchor(found->second))
+        return std::nullopt;
+    const auto& region = found->second;
+    return ResolvedReference{target, ReferenceKind::section_offset,
+        std::format("{}:0x{:X}", target.space.name(), target.offset),
+        section_materializer::section_address_anchor(region.name, region.file_backed),
+        target.offset - region.range.start.offset};
 }
 
 /// How the linker encodes an address field in copied storage.
@@ -175,6 +281,23 @@ struct GlobalOwnerMatch final {
 class GlobalOwnerResolver final {
 public:
     explicit GlobalOwnerResolver(std::vector<GlobalOwnerCandidate> candidates) : candidates_(std::move(candidates)) {
+        // Deduplicate identities before sorting by address. Conflicting snapshots of one identity
+        // must never select an arbitrary extent or give two different addresses the same linker owner.
+        std::ranges::sort(candidates_, {}, &GlobalOwnerCandidate::entity_id);
+        std::vector<GlobalOwnerCandidate> unique;
+        unique.reserve(candidates_.size());
+        for (auto first = candidates_.begin(); first != candidates_.end();) {
+            const auto last = std::find_if(first, candidates_.end(), [&](const auto& item) {
+                return item.entity_id != first->entity_id;
+            });
+            if (!first->entity_id.empty() && !first->address.space.empty() &&
+                std::all_of(first, last, [&](const auto& item) {
+                    return item.address == first->address && item.storage_size == first->storage_size;
+                }))
+                unique.push_back(std::move(*first));
+            first = last;
+        }
+        candidates_ = std::move(unique);
         std::ranges::sort(candidates_, [](const auto& left, const auto& right) {
             if (left.address.space != right.address.space)
                 return left.address.space < right.address.space;
@@ -182,9 +305,6 @@ public:
                 return left.address.offset < right.address.offset;
             return left.entity_id < right.entity_id;
         });
-        candidates_.erase(std::unique(candidates_.begin(), candidates_.end(), [](const auto& left, const auto& right) {
-            return left.entity_id == right.entity_id;
-        }), candidates_.end());
         candidate_addresses_.reserve(candidates_.size());
         prefix_last_byte_.reserve(candidates_.size());
         for (const auto& candidate : candidates_) {
@@ -205,7 +325,8 @@ public:
         return resolve_containing(target, [&](const core::Address& address) -> std::optional<bool> {
             const auto target_region = address_regions.find(target);
             const auto owner_region = address_regions.find(address);
-            if (target_region == address_regions.end() || owner_region == address_regions.end())
+            if (target_region == address_regions.end() || owner_region == address_regions.end() ||
+                !target_region->second.range.contains(target) || !owner_region->second.range.contains(address))
                 return std::nullopt;
             if (target_region->second.id == owner_region->second.id)
                 return false;
@@ -270,6 +391,8 @@ struct DataSectionReferenceCandidate final {
     std::string target_entity;
     std::string location_name;
     bool external{};
+    /// Authoritative field shape supplied by a PE relocation or metadata schema, not inferred from an xref.
+    std::optional<section_materializer::ReferenceFieldEncoding> required_encoding;
 };
 
 /// Function facts needed to select a generated relocation target without querying project state.
@@ -341,13 +464,20 @@ struct DataSectionReferencePlan final {
 
     std::vector<GlobalOwnerCandidate> owner_candidates;
     owner_candidates.reserve(global_owners.size());
-    for (const auto& owner : global_owners)
+    std::map<std::string_view, const DataGlobalOwnerCandidate*, std::less<>> owners_by_id;
+    for (const auto& owner : global_owners) {
         owner_candidates.push_back({owner.entity_id, owner.address, owner.storage_size});
+        const auto [found, inserted] = owners_by_id.try_emplace(owner.entity_id, &owner);
+        if (!inserted && (found->second->address != owner.address ||
+                          found->second->storage_size != owner.storage_size ||
+                          found->second->link_name != owner.link_name))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Conflicting MASM global owner facts"));
+    }
     GlobalOwnerResolver global_owner_resolver{std::move(owner_candidates)};
     DataSectionReferencePlan plan;
     constexpr std::size_t byte_window_limit{64U * 1024U};
-    std::vector<std::uint8_t> byte_window;
-    std::uint64_t byte_window_start{std::numeric_limits<std::uint64_t>::max()};
+    section_materializer::BoundedByteWindow byte_window{section_size, byte_window_limit, read_bytes};
     const auto find_function = [functions](const core::Address& address) -> const DataSectionFunctionTarget* {
         const auto found = std::ranges::lower_bound(functions, address, {}, &DataSectionFunctionTarget::entry);
         return found != functions.end() && found->entry == address ? std::addressof(*found) : nullptr;
@@ -357,37 +487,30 @@ struct DataSectionReferencePlan final {
                                                     &DataSectionExternalTarget::entity_id);
         return found != external_targets.end() && found->entity_id == id ? std::addressof(*found) : nullptr;
     };
-    const auto read_encoding = [&](std::size_t candidate_index, std::uint64_t target_address)
+    const auto read_encoding = [&](std::size_t candidate_index, const DataSectionReferenceCandidate& candidate)
         -> core::Result<std::optional<section_materializer::ReferenceFieldEncoding>> {
         const auto source_offset = references[candidate_index].source_offset;
         if (source_offset > section_size || section_size - static_cast<std::size_t>(source_offset) < 4U)
             return std::optional<section_materializer::ReferenceFieldEncoding>{};
-        const auto cached = byte_window_start != std::numeric_limits<std::uint64_t>::max() &&
-                            source_offset >= byte_window_start &&
-                            source_offset - byte_window_start <= byte_window.size() &&
-                            std::min<std::size_t>(8U, section_size - static_cast<std::size_t>(source_offset)) <=
-                                byte_window.size() - static_cast<std::size_t>(source_offset - byte_window_start);
-        if (!cached) {
-            const auto maximum_end = std::min<std::uint64_t>(section_size, source_offset + byte_window_limit);
-            auto read_end = std::min<std::uint64_t>(section_size, source_offset + 8U);
+        const auto width = std::min<std::size_t>(8U, section_size - static_cast<std::size_t>(source_offset));
+        auto read_ahead = width;
+        if (!byte_window.contains(source_offset, width)) {
+            // Dense pages share one window; sparse reference sets read only the needed prefix.
             for (auto index = candidate_index; index < references.size(); ++index) {
                 const auto next_offset = references[index].source_offset;
-                if (next_offset < source_offset || next_offset > maximum_end ||
+                if (next_offset < source_offset || next_offset > section_size ||
                     next_offset - source_offset > byte_window_limit - 8U)
                     break;
-                if (next_offset <= section_size && section_size - static_cast<std::size_t>(next_offset) >= 4U)
-                    read_end = std::max(read_end, std::min<std::uint64_t>(section_size, next_offset + 8U));
+                if (section_size - next_offset >= 4U)
+                    read_ahead = std::max(read_ahead, static_cast<std::size_t>(
+                        next_offset - source_offset + std::min<std::uint64_t>(8U, section_size - next_offset)));
             }
-            byte_window_start = source_offset;
-            byte_window.resize(static_cast<std::size_t>(read_end - source_offset));
-            const auto read_result = read_bytes(byte_window_start, byte_window);
-            if (!read_result)
-                return std::unexpected(read_result.error());
         }
-        const auto byte_offset = static_cast<std::size_t>(source_offset - byte_window_start);
+        const auto field = byte_window.read(source_offset, width, read_ahead);
+        if (!field)
+            return std::unexpected(field.error());
         const auto encoding = section_materializer::match_reference_field_encoding(
-            std::span<const std::uint8_t>{byte_window}.subspan(byte_offset), target_address,
-            preferred_image_base, pointer_size);
+            *field, candidate.target->offset, preferred_image_base, pointer_size, candidate.required_encoding);
         return encoding;
     };
 
@@ -397,17 +520,47 @@ struct DataSectionReferencePlan final {
         auto group_end = cursor + 1U;
         while (group_end < references.size() && references[group_end].source_offset == source_offset)
             ++group_end;
-        const auto& first = references[cursor];
-        const bool ambiguous = std::ranges::any_of(references.subspan(cursor + 1U, group_end - cursor - 1U),
-            [&first](const auto& current) {
-                return current.target != first.target || current.target_entity != first.target_entity ||
-                       current.external != first.external;
-            });
+        // Reconcile compatible evidence instead of treating missing entity/encoding hints as contradictions.
+        auto first = references[cursor];
+        bool ambiguous{};
+        std::uint8_t mandatory_width = first.required_encoding ? first.required_encoding->width : 0U;
+        for (const auto& current : references.subspan(cursor + 1U, group_end - cursor - 1U)) {
+            if (current.required_encoding)
+                mandatory_width = std::max(mandatory_width, current.required_encoding->width);
+            ambiguous |= first.external != current.external ||
+                         (first.target && current.target && first.target != current.target) ||
+                         (!first.target_entity.empty() && !current.target_entity.empty() &&
+                          first.target_entity != current.target_entity) ||
+                         (first.required_encoding && current.required_encoding &&
+                          first.required_encoding != current.required_encoding);
+            if (!first.target)
+                first.target = current.target;
+            if (first.target_entity.empty())
+                first.target_entity = current.target_entity;
+            if (!first.required_encoding)
+                first.required_encoding = current.required_encoding;
+            if (first.location_name.empty() ||
+                (!current.location_name.empty() && current.location_name < first.location_name))
+                first.location_name = current.location_name;
+        }
+        if (mandatory_width != 0U) {
+            if ((mandatory_width != 4U && mandatory_width != pointer_size) ||
+                source_offset > section_size || mandatory_width > section_size - source_offset)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Mandatory MASM relocation exceeds its section"));
+            if (ambiguous || !first.target || first.external) {
+                plan.unresolved_fields.push_back({source_offset, mandatory_width,
+                    "Conflicting or missing mandatory PE relocation target"});
+                cursor = group_end;
+                continue;
+            }
+        }
         if (!ambiguous && source_offset <= section_size && 4U <= section_size - source_offset) {
             const auto* external = find_external(first.target_entity);
             const auto* function = first.target ? find_function(*first.target) : nullptr;
             const bool imported_function = function != nullptr && function->external;
-            if (first.external || imported_function || (external != nullptr && external->external)) {
+            if (!first.required_encoding &&
+                (first.external || imported_function || (external != nullptr && external->external))) {
                 std::string library = external == nullptr ? std::string{"external"} : external->library_name;
                 std::string api = external == nullptr ? first.location_name : external->api_name;
                 if (imported_function) {
@@ -431,10 +584,13 @@ struct DataSectionReferencePlan final {
                          : external != nullptr      ? external->entity_id
                                                     : std::string{}});
             } else if (first.target && !first.external) {
-                const auto encoding = read_encoding(cursor, first.target->offset);
+                const auto encoding = read_encoding(cursor, first);
                 if (!encoding)
                     return std::unexpected(encoding.error());
                 if (!encoding->has_value()) {
+                    if (first.required_encoding)
+                        plan.unresolved_fields.push_back({source_offset, first.required_encoding->width,
+                            "Mandatory PE relocation does not match its encoded bytes", first.target_entity});
                     cursor = group_end;
                     continue;
                 }
@@ -480,34 +636,21 @@ struct DataSectionReferencePlan final {
                     }
                     if (owner_match.owner && owner_match.owner->second <=
                                                  static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-                        const auto owner = std::ranges::find(global_owners, owner_match.owner->first,
-                                                             &DataGlobalOwnerCandidate::entity_id);
-                        if (owner == global_owners.end()) {
-                            cursor = group_end;
-                            continue;
-                        }
+                        const auto* owner = owners_by_id.at(owner_match.owner->first);
                         plan.relocations.push_back(
                             {source_offset, encoding->value().width, encoding->value().encoding,
                              section_materializer::assembler_link_name(owner->link_name),
                              section_materializer::SymbolKind::global, owner->display_name,
                              static_cast<std::int64_t>(owner_match.owner->second), owner->entity_id});
                     } else {
-                        const auto target_region = target_memory_regions.find(*first.target);
-                        if (target_region != target_memory_regions.end() &&
-                            section_materializer::can_emit_section_address_anchor(target_region->second)) {
-                            const auto addend = first.target->offset - target_region->second.range.start.offset;
-                            if (addend <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-                                const auto display_name = std::format("{}:0x{:X}", first.target->space.name(),
-                                                                      first.target->offset);
-                                plan.relocations.push_back(
-                                    {source_offset, encoding->value().width, encoding->value().encoding,
-                                     section_materializer::section_address_anchor(
-                                         target_region->second.name, target_region->second.file_backed),
-                                    section_materializer::SymbolKind::global, display_name,
-                                    static_cast<std::int64_t>(addend), first.target_entity});
-                                cursor = group_end;
-                                continue;
-                            }
+                        if (const auto section = resolve_mapped_section_address(*first.target, target_memory_regions);
+                            section && section->addend <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                            plan.relocations.push_back(
+                                {source_offset, encoding->value().width, encoding->value().encoding,
+                                 section->link_name, section_materializer::SymbolKind::global, section->display_name,
+                                 static_cast<std::int64_t>(section->addend), first.target_entity});
+                            cursor = group_end;
+                            continue;
                         }
                         const auto target_address = std::format("{}:0x{:X}", first.target->space.name(),
                                                                 first.target->offset);
@@ -562,6 +705,7 @@ struct DataSectionReferencePlan final {
     }
 
     MemoryCopyRelocationPlan plan;
+    std::set<std::size_t> conflicting_starts;
     for (const auto& edge : references) {
         if (edge.source.space != capture_start.space || edge.source.offset < capture_start.offset ||
             edge.source.offset - capture_start.offset >= captured_bytes.size())
@@ -607,28 +751,45 @@ struct DataSectionReferencePlan final {
             target.kind = ReferenceKind::local_data;
         }
         const auto [selected, inserted] = fields.try_emplace(start, MemoryRelocation{
-            start, end - start, format, std::move(target)});
-        if (!inserted && (selected->second.target.target != *edge.target ||
-                          selected->second.width != end - start || selected->second.encoding != format)) {
-            selected->second.width = std::max(selected->second.width, end - start);
-            selected->second.target = {*edge.target, ReferenceKind::local_data};
+            start, end - start, format, target});
+        if (!inserted) {
+            auto& field = selected->second;
+            auto& existing = field.target;
+            const bool clipped = target.kind == ReferenceKind::local_data ||
+                                 existing.kind == ReferenceKind::local_data;
+            const bool incompatible = existing.target != target.target || field.width != end - start ||
+                                      field.encoding != format || existing.addend != target.addend ||
+                                      (!existing.link_name.empty() && !target.link_name.empty() &&
+                                       existing.link_name != target.link_name);
+            if (incompatible)
+                conflicting_starts.emplace(start);
+            if (incompatible || clipped || conflicting_starts.contains(start)) {
+                // A conflicting or clipped field must stay raw. Select its diagnostic address and
+                // shape deterministically so permuting evidence cannot change the resulting plan.
+                field.width = std::max(field.width, end - start);
+                field.encoding = std::min(field.encoding, format);
+                existing = {std::min(existing.target, target.target), ReferenceKind::local_data};
+            } else if (existing.kind == ReferenceKind::external && existing.link_name.empty()) {
+                existing.link_name = std::move(target.link_name);
+            }
         }
     }
 
+    plan.overlapping_field_count = conflicting_starts.size();
     plan.relocations.reserve(fields.size());
-    for (auto& [offset, field] : fields) {
-        if (!plan.relocations.empty()) {
-            auto& previous = plan.relocations.back();
-            if (offset < previous.offset + previous.width) {
-                previous.width = std::max(previous.offset + previous.width, offset + field.width) - previous.offset;
-                previous.target.kind = ReferenceKind::local_data;
-                previous.target.link_name.clear();
-                ++plan.overlapping_field_count;
-                continue;
+    section_materializer::visit_overlapping_field_groups(fields.begin(), fields.end(),
+        [](const auto& entry) { return entry.first; },
+        [](const auto& entry) { return entry.first + entry.second.width; },
+        [&](auto first, auto last, std::size_t end) {
+            auto field = std::move(first->second);
+            if (std::next(first) != last) {
+                field.width = end - first->first;
+                field.target.kind = ReferenceKind::local_data;
+                field.target.link_name.clear();
+                plan.overlapping_field_count += static_cast<std::size_t>(std::distance(first, last)) - 1U;
             }
-        }
-        plan.relocations.push_back(std::move(field));
-    }
+            plan.relocations.push_back(std::move(field));
+        });
     std::ranges::sort(plan.target_addresses);
     plan.target_addresses.erase(std::unique(plan.target_addresses.begin(), plan.target_addresses.end()),
                                 plan.target_addresses.end());
