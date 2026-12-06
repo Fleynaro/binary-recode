@@ -33,6 +33,14 @@ struct InstructionGap final {
     core::Address end_exclusive;
 };
 
+/// An original runtime-function prefix whose instruction boundaries are part of the copied
+/// unwind metadata. End is exclusive. V2 may protect the complete interval for epilog offsets.
+struct UnwindLayoutConstraint final {
+    core::Address begin;
+    core::Address end_exclusive;
+    std::vector<std::uint8_t> operation_end_offsets;
+};
+
 /// Definition member owned by one generated implementation file.
 struct Function final {
     std::string entity_id;
@@ -50,6 +58,7 @@ struct Function final {
     /// Starts of the same owned ranges. Export separate anchors at actual instruction starts,
     /// even if the main procedure symbol happens to be emitted at another fragment.
     std::vector<core::Address> code_start_boundaries;
+    std::vector<UnwindLayoutConstraint> unwind_layout_constraints;
 };
 
 /// One source-owned global whose definition must be present in an assembly-only build.
@@ -1275,6 +1284,8 @@ struct Output final {
     bool has_materialization_errors{};
     /// Known branch width changes that invalidate original entry-relative offsets.
     std::size_t widened_branch_count{};
+    /// Hard layout failures cannot be made compile-ready by commenting out diagnostics.
+    bool has_unwind_layout_errors{};
 };
 
 /// Database-free deterministic renderer for MSVC MASM source companions.
@@ -2146,6 +2157,41 @@ public:
                 }
                 instruction_runs.try_emplace(current.address, run);
             }
+            // Copied UNWIND_INFO records still contain the original byte offsets. Validate
+            // coverage in emission order, then forbid length changes (including NOP padding
+            // after a shorter stack operation) inside each protected interval.
+            std::vector<std::uint8_t> exact_unwind_lengths(function.instructions.size());
+            for (const auto& constraint : function.unwind_layout_constraints) {
+                const auto first = std::ranges::find(function.instructions, constraint.begin, &Instruction::address);
+                auto cursor = constraint.begin;
+                std::set<std::uint64_t> boundaries{0U};
+                bool valid = constraint.begin.space == constraint.end_exclusive.space &&
+                             constraint.begin.offset <= constraint.end_exclusive.offset &&
+                             first != function.instructions.end();
+                for (auto position = first; valid && cursor.offset < constraint.end_exclusive.offset; ++position) {
+                    if (position == function.instructions.end() || position->address != cursor ||
+                        position->bytes.empty() || position->bytes.size() > constraint.end_exclusive.offset - cursor.offset) {
+                        valid = false;
+                        break;
+                    }
+                    exact_unwind_lengths[static_cast<std::size_t>(position - function.instructions.begin())] = 1U;
+                    cursor.offset += position->bytes.size();
+                    boundaries.emplace(cursor.offset - constraint.begin.offset);
+                }
+                if (valid)
+                    valid = cursor == constraint.end_exclusive &&
+                        std::ranges::all_of(constraint.operation_end_offsets, [&](auto offset) {
+                            return boundaries.contains(offset);
+                        });
+                if (!valid) {
+                    const auto diagnostic = "Unwind layout does not match captured instruction boundaries at " +
+                                            address_text(constraint.begin);
+                    output.diagnostics.push_back(diagnostic);
+                    output.has_materialization_errors = true;
+                    output.has_unwind_layout_errors = true;
+                    code << assembler_error_directive(diagnostic, false);
+                }
+            }
             const auto preserve_local_short_branches = resolve_local_short_branch_layout(
                 function.instructions, instruction_addresses, instruction_runs, input.preferred_image_base,
                 input.relax_stack_alignment);
@@ -2225,7 +2271,8 @@ public:
                 const auto rendered = render_instruction(rendered_instruction, local_branch_target,
                                                           instruction_addresses, input.preferred_image_base,
                                                           operand_symbols, relocated_reference_targets,
-                                                          preserve_local_short, input.relax_stack_alignment);
+                                                          preserve_local_short,
+                                                          input.relax_stack_alignment && !exact_unwind_lengths[instruction_index]);
                 if (const auto required = input.required_switch_tables.find(instruction.address);
                     required != input.required_switch_tables.end() &&
                     (!switch_table_labels.contains(required->second) ||
@@ -2288,6 +2335,10 @@ public:
                     output.diagnostics.push_back("Missing decoded instruction text at " +
                                                  address_text(instruction.address) + " in " + function.entity_id +
                                                  "; emitted an assembler error.");
+                    if (exact_unwind_lengths[instruction_index]) {
+                        output.has_unwind_layout_errors = true;
+                        code << assembler_error_directive("Missing instruction in protected unwind range", false);
+                    }
                 } else {
                     // COFF cannot relocate REL8 to a separate object. Preserve diagnostic source, but
                     // never report the original layout as intact after widening a branch.
@@ -2297,16 +2348,29 @@ public:
                         output.has_materialization_errors = true;
                         const auto diagnostic = "Original short branch widened at " + address_text(instruction.address);
                         output.diagnostics.push_back(diagnostic);
-                        code << assembler_error_directive(diagnostic, input.non_strict_errors);
+                        if (exact_unwind_lengths[instruction_index]) {
+                            output.has_unwind_layout_errors = true;
+                            code << assembler_error_directive(
+                                "Branch relaxation changes a protected unwind instruction", false);
+                        } else {
+                            code << assembler_error_directive(diagnostic, input.non_strict_errors);
+                        }
                     }
                     code << *rendered << '\n';
                     const bool fixed_width_relative_branch =
                         is_relative_branch_mnemonic(rendered_mnemonic) &&
                         has_direct_relative_branch_operand(*rendered) &&
                         (local_branch_target || has_resolved_branch_reference(instruction));
-                    if (rendered_mnemonic != "NOP" && !fixed_width_relative_branch)
+                    if (exact_unwind_lengths[instruction_index]) {
+                        // COFF cannot express a byte-sized difference between labels in separate
+                        // objects. Enforce the original instruction end locally instead, so the
+                        // copied CodeOffset remains correct. Never pad a shortened stack operation.
+                        code << ".ERRNZ ($ - " << label_for(instruction.address) << ") - "
+                             << instruction.bytes.size() << "\n";
+                    } else if (rendered_mnemonic != "NOP" && !fixed_width_relative_branch) {
                         code << "RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH " << label_for(instruction.address) << ", "
                              << instruction.bytes.size() << "\n";
+                    }
                 }
                 for (const auto& reference : rendered_instruction.references) {
                     if (reference.kind == ReferenceKind::local_data)
@@ -2474,7 +2538,8 @@ public:
         if (output.content.size() > input.maximum_output_bytes)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                       "MASM output exceeds its per-file byte budget"));
-        output.compile_ready = input.non_strict_errors || !output.has_materialization_errors;
+        output.compile_ready = !output.has_unwind_layout_errors &&
+                               (input.non_strict_errors || !output.has_materialization_errors);
         return output;
     }
 

@@ -286,6 +286,60 @@ TEST(MasmMaterializationService, WidensShortBranchesToSeparatelyLinkedSymbols) {
               std::string::npos);
 }
 
+TEST(MasmMaterializationService, PreservesExactUnwindOperationBoundariesWithoutPadding) {
+    const core::Address start{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const auto at = [&](std::uint64_t delta) { return core::Address{start.space, start.offset + delta}; };
+    masm::Input input;
+    input.implementation_relative_path = "functions/unwind_layout.cpp";
+    masm::Function function;
+    function.entity_id = "fn.unwind";
+    function.display_name = "unwind";
+    function.msvc_link_name = "?unwind@@YAXXZ";
+    function.instructions = {
+        {at(0U), {0x53U}, "PUSH RBX", {}, {}},
+        {at(1U), {0x48U, 0x83U, 0xECU, 0x20U}, "SUB RSP, 20h", {}, {}},
+        {at(5U), {0xC3U}, "RET", {}, {}}};
+    function.unwind_layout_constraints = {{start, at(5U), {1U, 5U}}};
+    input.functions.push_back(function);
+    const auto output = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output);
+    EXPECT_FALSE(output->has_unwind_layout_errors);
+    EXPECT_NE(output->content.find(".ERRNZ ($ - L_ram_140001000) - 1\n"), std::string::npos);
+    EXPECT_NE(output->content.find(".ERRNZ ($ - L_ram_140001001) - 4\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH L_ram_140001001"), std::string::npos);
+    EXPECT_NE(output->content.find("RECODE_MASM_PRESERVE_INSTRUCTION_LENGTH L_ram_140001005"), std::string::npos);
+
+    input.functions.front().unwind_layout_constraints.front().operation_end_offsets = {3U};
+    const auto bad_offset = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(bad_offset);
+    EXPECT_TRUE(bad_offset->has_unwind_layout_errors);
+    EXPECT_FALSE(bad_offset->compile_ready);
+    EXPECT_NE(bad_offset->content.find(".ERR <Unwind layout does not match"), std::string::npos);
+}
+
+TEST(MasmMaterializationService, RejectsBranchGrowthInsideProtectedUnwindRangeEvenInNonStrictMode) {
+    const core::Address start{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const core::Address target{start.space, 0x140002000U};
+    masm::Input input;
+    input.implementation_relative_path = "functions/unwind_branch.cpp";
+    input.non_strict_errors = true;
+    masm::Function function;
+    function.entity_id = "fn.unwind";
+    function.display_name = "unwind";
+    function.msvc_link_name = "?unwind@@YAXXZ";
+    function.instructions = {{start, {0xEBU, 0U}, "JMP 140002000h", {},
+        {{target, masm::ReferenceKind::function, "target", "?target@@YAXXZ"}}}};
+    function.unwind_layout_constraints = {{start, {start.space, start.offset + 2U}, {}}};
+    input.functions.push_back(function);
+    const auto output = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output);
+    EXPECT_EQ(output->widened_branch_count, 1U);
+    EXPECT_TRUE(output->has_unwind_layout_errors);
+    EXPECT_FALSE(output->compile_ready);
+    EXPECT_NE(output->content.find(".ERR <Branch relaxation changes a protected unwind instruction>"),
+              std::string::npos);
+}
+
 TEST(MasmMaterializationService, ExportsExclusiveCodeEndAfterRelaxedInstructionBeforeNextProcedure) {
     const core::AddressSpaceId ram{"ram"};
     const core::Address start{ram, 0x140001000U};

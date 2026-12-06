@@ -80,7 +80,7 @@ struct PeRelocationCapture final {
 [[nodiscard]] core::Result<PeRelocationCapture> capture_pe_relocation_fields(
     const source_materialization::ProjectSourceMaterializationQueryProvider& provider,
     const core::Address& section_start, const core::AddressRange& capture_range, std::uint64_t preferred_image_base,
-    std::uint8_t pointer_size, std::stop_token stop) {
+    std::uint8_t pointer_size, std::stop_token stop, bool exception_metadata_only = false) {
     telemetry::Span span{"source.masm_data_section.capture_pe_relocations", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "source"};
     PeRelocationCapture capture;
@@ -200,6 +200,12 @@ struct PeRelocationCapture final {
               capture.exception_directory_size % 12U != 0U)))
             return fail(core::Error::make(core::DiagnosticCode::projection_failure,
                 "Invalid AMD64 exception-directory extent"), "validate_exception_directory");
+    }
+    // Code companions need only the exception directory header, not the base-relocation
+    // blocks or TLS metadata. Reuse the PE validation path without rescanning unrelated tables.
+    if (exception_metadata_only) {
+        span.result("exception_directory_metadata");
+        return capture;
     }
     if (directory_count > tls_directory_index) {
         const auto tls_entry_offset = directory_table_offset + tls_directory_index * 8U;
@@ -594,6 +600,93 @@ struct PeRelocationCapture final {
 }
 
 } // namespace
+
+core::Result<void> detail::capture_masm_unwind_layout_constraints(
+    const source_materialization::ProjectSourceMaterializationQueryProvider& provider,
+    masm::Input& input, std::span<const core::FunctionSnapshot> functions) {
+    if (functions.empty() || input.preferred_image_base == 0U)
+        return {};
+    const auto image_base = input.preferred_image_base;
+    const auto& image_space = functions.front().key.entry.space;
+    const core::Address base_address{image_space, image_base};
+    const auto metadata = capture_pe_relocation_fields(provider, base_address,
+        core::AddressRange{base_address, base_address}, image_base, 8U, {}, true);
+    if (!metadata)
+        return std::unexpected(metadata.error());
+    if (metadata->exception_directory_size == 0U)
+        return {};
+
+    // Indexed exact-start lookups avoid a full .pdata/.xdata traversal for every companion.
+    // The existing range-symbol contract accepts only owned range starts and ends.
+    std::map<std::uint32_t, std::vector<std::pair<std::size_t, std::uint32_t>>> owners;
+    for (std::size_t i{}; i < std::min(functions.size(), input.functions.size()); ++i)
+        for (const auto& range : functions[i].body.ranges()) {
+            if (range.start.space != image_space || range.end.space != image_space ||
+                range.start.offset < image_base || range.end.offset < range.start.offset ||
+                range.end.offset - image_base >= metadata->image_size)
+                continue;
+            const auto begin = static_cast<std::uint32_t>(range.start.offset - image_base);
+            const auto end = static_cast<std::uint32_t>(range.end.offset - image_base + 1U);
+            owners[begin].emplace_back(i, end);
+        }
+    const data_sections::ByteReader read_image = [&](std::uint64_t rva,
+                                                     std::span<std::uint8_t> destination) -> core::Result<void> {
+        if (rva >= metadata->image_size || destination.size() > metadata->image_size - rva)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                "Unwind layout read exceeds original image"));
+        const auto bytes = read_masm_image_bytes(provider, {image_space, image_base + rva},
+                                                 destination.size(), "unwind layout metadata");
+        if (!bytes)
+            return std::unexpected(bytes.error());
+        std::ranges::copy(bytes->view(), destination.begin());
+        return {};
+    };
+    const data_sections::ByteReader read_directory = [&](std::uint64_t offset,
+                                                         std::span<std::uint8_t> destination) {
+        return read_image(static_cast<std::uint64_t>(metadata->exception_directory_rva) + offset, destination);
+    };
+    std::map<std::uint64_t, data_sections::RuntimeFunctionRecord> probes;
+    std::vector<data_sections::RuntimeFunctionRecord> pending;
+    for (const auto& [begin, ranges] : owners) {
+        static_cast<void>(ranges);
+        const auto found = data_sections::find_runtime_function_record(
+            metadata->exception_directory_size, metadata->image_size, begin, read_directory, probes);
+        if (!found)
+            return std::unexpected(found.error());
+        if (*found)
+            pending.push_back(**found);
+    }
+    std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>> visited;
+    for (std::size_t next{}; next < pending.size(); ++next) {
+        const auto record = pending[next];
+        if (!visited.emplace(record.begin, record.end, record.unwind).second)
+            continue;
+        const auto owner = owners.find(record.begin);
+        if (owner == owners.end())
+            continue;
+        const auto facts = data_sections::capture_unwind_layout_facts(record, metadata->image_size, read_image);
+        if (!facts)
+            return std::unexpected(facts.error());
+        for (const auto& [index, end] : owner->second) {
+            if (record.end > end)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                    "Captured function does not contain its AMD64 runtime-function interval"));
+            const auto protected_end = facts->preserve_entire_range
+                ? record.end : record.begin + facts->prolog_size;
+            if (protected_end != record.begin || !facts->operation_end_offsets.empty())
+                input.functions[index].unwind_layout_constraints.push_back({
+                    {image_space, image_base + record.begin},
+                    {image_space, image_base + protected_end}, facts->operation_end_offsets});
+        }
+        if (facts->chained_record && owners.contains(facts->chained_record->begin))
+            pending.push_back(*facts->chained_record);
+        if (pending.size() > data_sections::maximum_reference_candidates)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                "Unwind layout closure exceeds its record budget"));
+    }
+    return {};
+}
+
 core::Result<std::vector<std::pair<std::uint64_t, std::uint64_t>>>
 BackendSourceRpcService::regenerate_masm_data_section(
     const core::MemoryRegion& region, std::string_view artifact_name, std::uint64_t requested_revision,

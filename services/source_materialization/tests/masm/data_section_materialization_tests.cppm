@@ -104,6 +104,74 @@ TEST(MasmDataSectionMaterialization, CapturesAmd64RuntimeFunctionFieldsWithExclu
     EXPECT_FALSE(data_sections::capture_runtime_function_rva_fields(directory.size() - 1U, 0x5000U, 0U, 12U, reader));
 }
 
+TEST(MasmDataSectionMaterialization, DecodesOnlyRealUnwindOperationOffsetsAndSkipsOperandSlots) {
+    std::vector<std::uint8_t> image(0x4000U);
+    const std::uint32_t rva{0x2000U};
+    image[rva] = 1U;
+    image[rva + 1U] = 9U;
+    image[rva + 2U] = 4U;
+    // ALLOC_LARGE (OpInfo 1) consumes two extra slots containing an allocation size.
+    image[rva + 4U] = 9U;
+    image[rva + 5U] = 0x11U;
+    image[rva + 6U] = 0x80U; // Neither 0x80 nor 0xFF is a CodeOffset.
+    image[rva + 8U] = 0xFFU;
+    image[rva + 10U] = 1U;
+    image[rva + 11U] = 0x30U; // PUSH_NONVOL RBX.
+    const data_sections::ByteReader reader =
+        [&](std::uint64_t offset, std::span<std::uint8_t> out) -> core::Result<void> {
+            std::ranges::copy(std::span{image}.subspan(static_cast<std::size_t>(offset), out.size()), out.begin());
+            return {};
+        };
+    const data_sections::RuntimeFunctionRecord record{0x1000U, 0x1030U, rva};
+    const auto facts = data_sections::capture_unwind_layout_facts(record, 0x4000U, reader);
+    ASSERT_TRUE(facts);
+    EXPECT_EQ(facts->operation_end_offsets, (std::vector<std::uint8_t>{1U, 9U}));
+    EXPECT_FALSE(facts->preserve_entire_range);
+    image[rva + 2U] = 2U; // The allocation operand is truncated.
+    EXPECT_FALSE(data_sections::capture_unwind_layout_facts(record, 0x4000U, reader));
+    image[rva] = 2U;
+    const auto v2 = data_sections::capture_unwind_layout_facts(record, 0x4000U, reader);
+    ASSERT_TRUE(v2);
+    EXPECT_TRUE(v2->preserve_entire_range);
+    EXPECT_TRUE(v2->operation_end_offsets.empty());
+}
+
+TEST(MasmDataSectionMaterialization, FindsRuntimeFunctionByExactStartWithBoundedProbes) {
+    std::vector<std::uint8_t> directory(12U * 1024U);
+    const auto write = [&](std::size_t offset, std::uint32_t value) {
+        for (std::size_t i{}; i < 4U; ++i)
+            directory[offset + i] = static_cast<std::uint8_t>(value >> (8U * i));
+    };
+    for (std::size_t i{}; i < 1023U; ++i) {
+        const auto begin = static_cast<std::uint32_t>(0x1000U + i * 16U);
+        write(i * 12U, begin);
+        write(i * 12U + 4U, begin + 12U);
+        write(i * 12U + 8U, 0x8000U);
+    }
+    std::size_t reads{};
+    const data_sections::ByteReader reader = [&](std::uint64_t offset, std::span<std::uint8_t> out)
+        -> core::Result<void> {
+        ++reads;
+        std::ranges::copy(std::span{directory}.subspan(static_cast<std::size_t>(offset), out.size()), out.begin());
+        return {};
+    };
+    std::map<std::uint64_t, data_sections::RuntimeFunctionRecord> probes;
+    const auto found = data_sections::find_runtime_function_record(
+        directory.size(), 0x10000U, 0x1800U, reader, probes);
+    ASSERT_TRUE(found);
+    ASSERT_TRUE(*found);
+    EXPECT_EQ((**found).end, 0x180CU);
+    EXPECT_LE(reads, 11U);
+    const auto previous_reads = reads;
+    ASSERT_TRUE(data_sections::find_runtime_function_record(
+        directory.size(), 0x10000U, 0x1800U, reader, probes));
+    EXPECT_EQ(reads, previous_reads);
+    const auto absent = data_sections::find_runtime_function_record(
+        directory.size(), 0x10000U, 0x1801U, reader, probes);
+    ASSERT_TRUE(absent);
+    EXPECT_FALSE(*absent);
+}
+
 TEST(MasmDataSectionMaterialization, CapturesUnwindHandlerAfterAlignedSlotArrayAndFollowsChains) {
     // The top-level record points to a chained unwind record. Its primary unwind
     // information is not a top-level directory root, and has an odd slot count.

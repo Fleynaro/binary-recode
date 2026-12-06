@@ -2632,6 +2632,11 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     render_span.attribute("recode.source.masm.instruction_count", static_cast<std::int64_t>(instruction_count));
     render_span.attribute("recode.source.masm.read_only_range_count",
                           static_cast<std::int64_t>(input.read_only_data.size()));
+    // Capture after gap recovery and before rendering. Unwind metadata is kept in a separate
+    // data object, so the code companion must enforce the original prolog instruction offsets.
+    const auto unwind_layout = detail::capture_masm_unwind_layout_constraints(project_provider, input, functions);
+    if (!unwind_layout)
+        throw RpcError{-32001, "Unable to capture MASM unwind layout: " + unwind_layout.error().message};
     const auto output = materialization_service.materialize(input);
     if (!output)
         throw RpcError{-32001, "Unable to render MASM companion: " + output.error().message};

@@ -70,6 +70,10 @@ struct AddressTakenCodeTargetListingCapture final {
     recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider& provider,
     const core::Address& address, const core::MemoryRegion& region, std::stop_token stop = {},
     std::optional<core::Address> end_exclusive = {}, std::uint64_t preferred_image_base = 0U);
+/// Capture the original unwind layout constraints for the selected source-owned bodies only.
+[[nodiscard]] core::Result<void> capture_masm_unwind_layout_constraints(
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider& provider,
+    recode::source_materialization::masm::Input& input, std::span<const core::FunctionSnapshot> functions);
 } // namespace detail
 
 namespace api = recode::runtime::api;

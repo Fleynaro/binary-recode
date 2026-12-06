@@ -663,6 +663,40 @@ template <typename Visitor>
     return {};
 }
 
+/// Locate a runtime-function entry by its exact start, using the PE-specified ordering by
+/// BeginAddress. Share a probe cache across lookups for one companion; do not walk the complete
+/// exception directory for each function. Zero-filled trailing entries sort after real entries.
+[[nodiscard]] inline core::Result<std::optional<RuntimeFunctionRecord>> find_runtime_function_record(
+    std::uint64_t directory_size, std::uint32_t image_size, std::uint32_t begin,
+    const ByteReader& read_directory, std::map<std::uint64_t, RuntimeFunctionRecord>& probes) {
+    constexpr std::uint64_t record_size{12U};
+    if (directory_size % record_size != 0U || directory_size > maximum_section_bytes || !read_directory)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+            "Invalid AMD64 exception directory for ordered lookup"));
+    std::uint64_t first{}, last = directory_size / record_size;
+    while (first < last) {
+        const auto middle = first + (last - first) / 2U;
+        auto found = probes.find(middle);
+        if (found == probes.end()) {
+            std::array<std::uint8_t, record_size> bytes{};
+            if (const auto read = read_directory(middle * record_size, bytes); !read)
+                return std::unexpected(read.error());
+            const auto record = decode_runtime_function_record(bytes, image_size, true);
+            if (!record)
+                return std::unexpected(record.error());
+            found = probes.emplace(middle, *record).first;
+        }
+        const auto& record = found->second;
+        if (!record.padding() && record.begin == begin)
+            return std::optional<RuntimeFunctionRecord>{record};
+        if (!record.padding() && record.begin < begin)
+            first = middle + 1U;
+        else
+            last = middle;
+    }
+    return std::optional<RuntimeFunctionRecord>{};
+}
+
 /// Append an indivisible RVA field only if it belongs to the requested output chunk.
 [[nodiscard]] inline core::Result<void> append_runtime_function_field(
     std::vector<RuntimeFunctionRvaField>& fields, const RuntimeFunctionRvaField& field,
@@ -706,6 +740,7 @@ struct UnwindInfoReferences final {
     std::uint8_t prolog_size{};
     std::vector<RuntimeFunctionRvaField> fields;
     std::optional<std::uint32_t> chained_unwind;
+    std::optional<RuntimeFunctionRecord> chained_record;
 };
 
 [[nodiscard]] inline core::Result<UnwindInfoReferences> capture_unwind_info_references(
@@ -747,12 +782,84 @@ struct UnwindInfoReferences final {
         const auto fields = runtime_function_fields(*record, tail);
         result.fields.assign(fields.begin(), fields.end());
         result.chained_unwind = record->unwind;
+        result.chained_record = *record;
     } else {
         const auto handler = runtime_function_dword(bytes, 0U);
         if (handler == 0U || handler >= image_size)
             return invalid();
         result.fields.push_back({tail, handler, {}, {}});
     }
+    return result;
+}
+
+/// Layout facts are distinct from address relocations: CodeOffset and SizeOfProlog are
+/// byte counts relative to the runtime-function start, not RVAs. In v1 each real opcode
+/// may consume extra operand slots; those payload bytes must not be interpreted as offsets.
+struct UnwindLayoutFacts final {
+    std::uint8_t prolog_size{};
+    bool preserve_entire_range{}; ///< V2 epilog descriptors also depend on code outside the prolog.
+    std::vector<std::uint8_t> operation_end_offsets;
+    std::optional<RuntimeFunctionRecord> chained_record;
+};
+
+[[nodiscard]] inline core::Result<UnwindLayoutFacts> capture_unwind_layout_facts(
+    const RuntimeFunctionRecord& record, std::uint32_t image_size, const ByteReader& read_image) {
+    const auto info = capture_unwind_info_references(record.unwind, image_size, read_image);
+    if (!info)
+        return std::unexpected(info.error());
+    const auto invalid = [] {
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+            "Invalid AMD64 unwind operation offsets or slot operands"));
+    };
+    if (record.begin >= record.end || info->prolog_size > record.end - record.begin)
+        return invalid();
+    std::array<std::uint8_t, 4U> header{};
+    if (const auto read = read_image(record.unwind, header); !read)
+        return std::unexpected(read.error());
+    UnwindLayoutFacts result{info->prolog_size, (header[0] & 7U) == 2U, {}, info->chained_record};
+    if (result.preserve_entire_range)
+        return result; // Do not interpret v2 epilog descriptors as v1 prolog operations.
+    std::vector<std::uint8_t> slots(static_cast<std::size_t>(header[2]) * 2U);
+    if (!slots.empty())
+        if (const auto read = read_image(static_cast<std::uint64_t>(record.unwind) + 4U, slots); !read)
+            return std::unexpected(read.error());
+    for (std::size_t slot{}; slot < header[2];) {
+        const auto offset = slots[slot * 2U];
+        const auto opcode = slots[slot * 2U + 1U] & 0x0FU;
+        const auto opinfo = slots[slot * 2U + 1U] >> 4U;
+        std::size_t width{1U};
+        switch (opcode) {
+        case 0U: // UWOP_PUSH_NONVOL
+        case 2U: // UWOP_ALLOC_SMALL
+        case 3U: // UWOP_SET_FPREG
+        case 10U: // UWOP_PUSH_MACHFRAME
+            break;
+        case 1U: // UWOP_ALLOC_LARGE: OpInfo selects the size representation.
+            if (opinfo > 1U)
+                return invalid();
+            width = opinfo == 0U ? 2U : 3U;
+            break;
+        case 4U: // UWOP_SAVE_NONVOL
+        case 8U: // UWOP_SAVE_XMM128
+            width = 2U;
+            break;
+        case 5U: // UWOP_SAVE_NONVOL_FAR
+        case 9U: // UWOP_SAVE_XMM128_FAR
+            width = 3U;
+            break;
+        default:
+            return invalid();
+        }
+        if (width > header[2] - slot || offset > result.prolog_size)
+            return invalid();
+        // CodeOffset is the address immediately AFTER the operation. Zero can describe
+        // a synthetic operation (e.g. a machine frame) at the range start.
+        result.operation_end_offsets.push_back(offset);
+        slot += width;
+    }
+    std::ranges::sort(result.operation_end_offsets);
+    result.operation_end_offsets.erase(std::unique(result.operation_end_offsets.begin(),
+        result.operation_end_offsets.end()), result.operation_end_offsets.end());
     return result;
 }
 
