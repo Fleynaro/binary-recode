@@ -440,6 +440,33 @@ TEST(MasmMaterializationService, PreservesIndirectUnwindControlTransferBytesButK
                                   "DB 48h,0FFh,10h\n"), std::string::npos);
 }
 
+TEST(MasmMaterializationService, DoesNotEmitOriginalUnwindBytesForQualifiedPositionDependentOperands) {
+    const core::Address start{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const auto check = [&](std::string assembly, std::vector<std::uint8_t> bytes) {
+        SCOPED_TRACE(assembly);
+        masm::Input input;
+        input.preferred_image_base = 0x140000000U;
+        input.implementation_relative_path = "functions/unwind_qualified_operands.cpp";
+        masm::Function function;
+        function.entity_id = "fn.unwind_qualified";
+        function.display_name = "unwind_qualified";
+        function.msvc_link_name = "?unwind_qualified@@YAXXZ";
+        const core::Address end{start.space, start.offset + bytes.size()};
+        function.instructions = {{start, std::move(bytes), std::move(assembly), {}, {}}};
+        function.unwind_layout_constraints = {{start, end, {}}};
+        input.functions.push_back(std::move(function));
+        const auto output = masm::MaterializationService{}.materialize(input);
+        ASSERT_TRUE(output);
+        EXPECT_EQ(output->content.find("Unwind-protected instruction encoded from captured bytes"), std::string::npos);
+        EXPECT_NE(output->content.find(".ERRNZ ($ - L_ram_140001000)"), std::string::npos);
+    };
+    check("MOV RAX, QWORD PTR [RIP+20h]", {0x48U, 0x8BU, 0x05U, 0x20U, 0U, 0U, 0U});
+    check("CALL QWORD PTR [RIP+20h]", {0xFFU, 0x15U, 0x20U, 0U, 0U, 0U});
+    check("MOV RAX, QWORD PTR [140002000h]", {0x48U, 0x8BU, 0x05U, 0U, 0U, 0U, 0U});
+    check("MOV RAX, 140002000h   ; image address", {0x48U, 0xB8U, 0U, 0x20U, 0U, 0x40U, 1U, 0U, 0U, 0U});
+    check("JMPQ 140001010h", {0xE9U, 0x0BU, 0U, 0U, 0U});
+}
+
 TEST(MasmMaterializationService, RequiresCompleteRuntimeIntervalEvenWithoutUnwindOperations) {
     const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
     const auto at = [&](std::uint64_t delta) { return core::Address{entry.space, entry.offset + delta}; };
@@ -471,6 +498,16 @@ TEST(MasmMaterializationService, RequiresCompleteRuntimeIntervalEvenWithoutUnwin
     EXPECT_NE(complete->content.find(masm::function_code_end_link_name(
         function.msvc_link_name, at(4U)) + "::\n"), std::string::npos);
     EXPECT_EQ(complete->content.find(".ERRNZ ($ - L_ram_140001002) - 1"), std::string::npos);
+
+    // Address membership is identical after a permutation, but the actual emitted code is not.
+    std::swap(input.functions.front().instructions[1U], input.functions.front().instructions[2U]);
+    const auto reordered = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(reordered);
+    EXPECT_TRUE(reordered->has_unwind_layout_errors);
+    EXPECT_FALSE(reordered->compile_ready);
+    EXPECT_NE(reordered->content.find(".ERR <Runtime-function instructions are not in nonoverlapping emission order"),
+              std::string::npos);
+    std::swap(input.functions.front().instructions[1U], input.functions.front().instructions[2U]);
 
     input.functions.front().instructions.erase(input.functions.front().instructions.begin() + 2U);
     const auto incomplete = masm::MaterializationService{}.materialize(input);

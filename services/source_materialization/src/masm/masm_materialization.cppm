@@ -2701,6 +2701,24 @@ public:
                 output.has_unwind_layout_errors = true;
                 code << assembler_error_directive(message, false);
             };
+            // The address index below proves coverage, not emission order. The renderer
+            // traverses the original vector, so a reversed, duplicate or overlapping instruction
+            // can make an apparently complete runtime interval describe the wrong machine code.
+            // Runtime normally sorts recovered instructions; enforce that contract at this boundary.
+            if (!function.runtime_code_intervals.empty() || !function.unwind_layout_constraints.empty()) {
+                for (std::size_t i = 1U; i < function.instructions.size(); ++i) {
+                    const auto& previous = function.instructions[i - 1U];
+                    const auto& current = function.instructions[i];
+                    if (!(previous.address < current.address) ||
+                        (previous.address.space == current.address.space &&
+                         (previous.bytes.size() > std::numeric_limits<std::uint64_t>::max() - previous.address.offset ||
+                          previous.address.offset + previous.bytes.size() > current.address.offset))) {
+                        report_unwind_layout_error("Runtime-function instructions are not in nonoverlapping emission order at " +
+                                                   address_text(current.address));
+                        break;
+                    }
+                }
+            }
             // Runtime intervals may contain selected data roots in addition to instructions.
             // Unwind constraints pass allow_embedded_data=false because code offsets cannot
             // refer into data bytes. The visitor receives complete instruction boundaries only.
@@ -2934,8 +2952,11 @@ public:
                         }
                     }
                     const bool exact_unwind_bytes_are_relocation_free =
-                        exact_unwind_lengths[instruction_index] &&
-                        can_emit_exact_unwind_instruction_bytes(instruction, input.preferred_image_base);
+                        exact_unwind_lengths[instruction_index] && relocated_reference_targets.empty() &&
+                        operand_symbols.empty() &&
+                        // Check the effective instruction, including inferred/adjusted references.
+                        // Otherwise literal emission can undo a successful symbolic relocation.
+                        can_emit_exact_unwind_instruction_bytes(rendered_instruction, input.preferred_image_base);
                     if (exact_unwind_bytes_are_relocation_free) {
                         // MASM may canonicalize redundant prefixes or immediate-width choices. The unwind
                         // operation offsets describe the original instruction boundaries, so preserve the
@@ -3171,76 +3192,90 @@ private:
         return value == "JMP" || value == "JMPQ" || is_conditional_branch(value);
     }
 
-    /// Determines whether a protected unwind instruction can be emitted as its original bytes without losing a
-    /// relocation or changing a position-relative operand. This is limited to register-based memory operands and
-    /// immediates below the preferred image base. Direct control-flow targets continue through MASM so relative
-    /// displacements are relocated, while register and register-memory indirect transfers may keep their original
-    /// bytes.
+    /// Exact bytes are only an alternative encoding for relocation-free instructions.
+    /// Parse each complete operand before accepting it: a size qualifier such as QWORD PTR
+    /// must not hide a RIP-relative or absolute bracket expression from the safety check.
     [[nodiscard]] static bool can_emit_exact_unwind_instruction_bytes(const Instruction& instruction,
                                                                       std::uint64_t preferred_image_base) {
         if (instruction.bytes.empty() || preferred_image_base == 0U || instruction.branch_target ||
             !instruction.references.empty())
             return false;
 
-        const auto operation = normalized_instruction_mnemonic(instruction.assembly);
-        auto assembly = instruction.assembly.substr(0U, instruction.assembly.find_first_of(";#"));
+        const auto trim = [](std::string_view value) {
+            const auto first = value.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos)
+                return std::string_view{};
+            return value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1U);
+        };
+        const auto assembly = trim(std::string_view{instruction.assembly}.substr(
+            0U, instruction.assembly.find_first_of(";#")));
+        if (assembly.empty())
+            return false;
+        const auto operation = normalized_instruction_mnemonic(assembly);
+        const bool indirect_allowed = operation == "CALL" || operation == "CALLQ" ||
+                                      operation == "JMP" || operation == "JMPQ";
+        // Conditional jumps, LOOP and XBEGIN always contain a position-dependent displacement.
+        // Unknown CALL/JMP spellings must not bypass this policy either.
+        if (!indirect_allowed && (operation.starts_with('J') || operation.starts_with("CALL") ||
+                                  operation.starts_with("LOOP") || operation == "XBEGIN"))
+            return false;
+
         const auto operation_end = assembly.find_first_of(" \t");
         if (operation_end == std::string_view::npos)
-            return true;
-        auto operands = assembly.substr(operation_end + 1U);
-
-        const bool is_control_transfer = operation == "CALL" || operation == "JMP" ||
-                                         is_conditional_branch(operation) || operation.starts_with("LOOP");
-        if (is_control_transfer) {
-            const auto target_start = operands.find_first_not_of(" \t");
-            if (target_start == std::string_view::npos)
+            return !indirect_allowed;
+        auto operands = trim(assembly.substr(operation_end + 1U));
+        if (operands.empty())
+            return !indirect_allowed;
+        bool first_operand = true;
+        while (!operands.empty()) {
+            const auto comma = operands.find(',');
+            const auto operand = trim(operands.substr(0U, comma));
+            if (operand.empty() || (indirect_allowed && (!first_operand || comma != std::string_view::npos)))
                 return false;
-            const auto target_end = operands.find_first_of(", \t", target_start);
-            const auto target_operand_end = operands.find(',', target_start);
-            const auto target_token = operands.substr(
-                target_start, target_end == std::string_view::npos ? operands.size() - target_start
-                                                                  : target_end - target_start);
-            const bool register_target = gpr_alias(normalized_register_token(target_token)).has_value();
-            const auto memory_target_start = operands.find('[', target_start);
-            const bool memory_target = memory_target_start != std::string_view::npos &&
-                                       (target_operand_end == std::string_view::npos ||
-                                        memory_target_start < target_operand_end);
-            if (!register_target && !memory_target)
-                return false;
-        }
-
-        for (std::size_t cursor{}; cursor < operands.size();) {
-            const auto first = operands.find_first_not_of(" \t,", cursor);
-            if (first == std::string_view::npos)
-                break;
-            if (operands[first] == '[') {
-                const auto end = operands.find(']', first + 1U);
-                if (end == std::string_view::npos)
+            const auto open = operand.find('[');
+            if (open != std::string_view::npos) {
+                const auto close = operand.find(']', open + 1U);
+                if (close == std::string_view::npos || close + 1U != operand.size())
                     return false;
-                const auto segment = operands.substr(cursor, first - cursor);
-                if (segment.find(':') != std::string_view::npos)
+                // Only an optional data-size qualifier may precede the bracket. Segment
+                // overrides and symbol+register expressions require the normal symbolic path.
+                const auto qualifier = normalized_register_token(operand.substr(0U, open));
+                constexpr std::array<std::string_view, 12U> memory_qualifiers{
+                    "", "BYTEPTR", "WORDPTR", "DWORDPTR", "QWORDPTR", "FWORDPTR",
+                    "TBYTEPTR", "OWORDPTR", "XMMWORDPTR", "YMMWORDPTR", "ZMMWORDPTR", "MMWORDPTR"};
+                if (!std::ranges::contains(memory_qualifiers, qualifier))
                     return false;
                 const auto expression = references::parse_address_expression(
-                    operands.substr(first + 1U, end - first - 1U));
+                    operand.substr(open + 1U, close - open - 1U));
                 if (!expression || expression->ambiguous_base ||
                     (expression->base.empty() && expression->index.empty()) ||
                     (!expression->base.empty() && !gpr_alias(expression->base)) ||
-                    (!expression->index.empty() && !gpr_alias(expression->index)))
+                    (!expression->index.empty() && !gpr_alias(expression->index)) ||
+                    (expression->displacement && *expression->displacement >= preferred_image_base))
                     return false;
-                cursor = end + 1U;
-                continue;
+            } else if (const auto reg = gpr_alias(operand)) {
+                if (indirect_allowed && reg->width != 8U)
+                    return false;
+            } else {
+                if (indirect_allowed)
+                    return false;
+                auto literal = operand;
+                if (literal.starts_with('-') || literal.starts_with('+'))
+                    literal = trim(literal.substr(1U));
+                if (const auto immediate = references::parse_unsigned_literal(literal)) {
+                    if (*immediate >= preferred_image_base)
+                        return false;
+                } else if (!is_vector_or_fpu_register_token(operand)) {
+                    // Unknown or symbolic operands are not proof of position independence.
+                    return false;
+                }
             }
-
-            const auto end = operands.find(',', first);
-            const auto token = operands.substr(first, end == std::string_view::npos
-                                                         ? operands.size() - first
-                                                         : end - first);
-            if (const auto immediate = references::parse_unsigned_literal(token);
-                immediate && *immediate >= preferred_image_base)
-                return false;
-            if (end == std::string_view::npos)
+            first_operand = false;
+            if (comma == std::string_view::npos)
                 break;
-            cursor = end + 1U;
+            operands = trim(operands.substr(comma + 1U));
+            if (operands.empty())
+                return false;
         }
         return true;
     }
