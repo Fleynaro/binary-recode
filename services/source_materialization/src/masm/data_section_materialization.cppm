@@ -423,6 +423,8 @@ struct UnresolvedReferenceField final {
     std::string description;
     /// Stable project target identity retained even when a usable linker name is unavailable.
     std::string target_entity_id;
+    /// PE metadata establishes a real field, not merely an inferred Listing annotation.
+    bool mandatory{};
 };
 
 /// All bounded facts required to render one initialized data-like region.
@@ -577,6 +579,461 @@ private:
     std::uint64_t start_{};
     bool valid_{};
 };
+
+/// One DWORD from an AMD64 IMAGE_RUNTIME_FUNCTION_ENTRY. EndAddress carries the
+/// corresponding BeginAddress, and BeginAddress carries its corresponding exclusive end.
+/// These roles are not interchangeable with ordinary pointers to the same original RVA.
+struct RuntimeFunctionRvaField final {
+    std::uint64_t field_offset{};
+    std::uint32_t target_rva{};
+    std::optional<std::uint32_t> range_begin_rva;
+    std::optional<std::uint32_t> range_end_rva;
+};
+
+/// Decode the same record format in .pdata and in an UNW_FLAG_CHAININFO tail.
+/// A zero record is padding only in the top-level directory, never in a chain.
+struct RuntimeFunctionRecord final {
+    std::uint32_t begin{};
+    std::uint32_t end{};
+    std::uint32_t unwind{};
+    [[nodiscard]] bool padding() const noexcept { return begin == 0U && end == 0U && unwind == 0U; }
+};
+
+[[nodiscard]] inline std::uint32_t runtime_function_dword(std::span<const std::uint8_t> bytes,
+                                                          std::size_t offset) noexcept {
+    std::uint32_t value{};
+    for (std::size_t i{}; i < 4U; ++i)
+        value |= static_cast<std::uint32_t>(bytes[offset + i]) << (8U * i);
+    return value;
+}
+
+[[nodiscard]] inline core::Result<RuntimeFunctionRecord> decode_runtime_function_record(
+    std::span<const std::uint8_t> bytes, std::uint32_t image_size, bool allow_padding) {
+    if (bytes.size() != 12U)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+            "Truncated AMD64 RUNTIME_FUNCTION record"));
+    const RuntimeFunctionRecord record{
+        runtime_function_dword(bytes, 0U), runtime_function_dword(bytes, 4U), runtime_function_dword(bytes, 8U)};
+    if (allow_padding && record.padding())
+        return record;
+    if (record.begin == 0U || record.begin >= record.end || record.end > image_size ||
+        record.unwind == 0U || record.unwind >= image_size)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+            "Invalid AMD64 RUNTIME_FUNCTION entry"));
+    return record;
+}
+
+[[nodiscard]] inline std::array<RuntimeFunctionRvaField, 3U> runtime_function_fields(
+    const RuntimeFunctionRecord& record, std::uint64_t offset) {
+    return {RuntimeFunctionRvaField{offset, record.begin, {}, record.end},
+            RuntimeFunctionRvaField{offset + 4U, record.end, record.begin},
+            RuntimeFunctionRvaField{offset + 8U, record.unwind, {}}};
+}
+
+/// Visit only intersecting top-level records using a bounded byte cache. Consumers can either
+/// collect relocation fields for a chunk or discover unwind roots without allocating three
+/// candidate objects for every record in a large exception directory.
+template <typename Visitor>
+[[nodiscard]] inline core::Result<void> visit_runtime_function_records(
+    std::uint64_t directory_size, std::uint32_t image_size, std::uint64_t capture_begin,
+    std::uint64_t capture_end, const ByteReader& read_bytes, std::stop_token stop, Visitor&& visitor) {
+    constexpr std::uint64_t record_size{12U};
+    if (directory_size % record_size != 0U || capture_begin > capture_end ||
+        capture_end > directory_size || directory_size > maximum_section_bytes || !read_bytes)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+            "Invalid AMD64 exception-directory capture range"));
+    if (capture_begin == capture_end)
+        return {};
+    constexpr std::size_t window_size{64U * 1024U};
+    BoundedByteWindow window{directory_size, window_size, read_bytes};
+    for (auto offset = capture_begin - capture_begin % record_size; offset < capture_end; offset += record_size) {
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                "AMD64 exception-directory capture cancelled"));
+        const auto bytes = window.read(offset, record_size, window_size);
+        if (!bytes)
+            return std::unexpected(bytes.error());
+        const auto record = decode_runtime_function_record(*bytes, image_size, true);
+        if (!record)
+            return std::unexpected(record.error());
+        if (!record->padding())
+            if (const auto result = visitor(offset, *record); !result)
+                return std::unexpected(result.error());
+    }
+    return {};
+}
+
+/// Ordered directory access shared by exact and interval lookups. The cache belongs to
+/// a single pinned image, and the directory is ordered by BeginAddress as required by PE.
+[[nodiscard]] inline core::Result<RuntimeFunctionRecord> probe_runtime_function_record(
+    std::uint64_t index, std::uint64_t directory_size, std::uint32_t image_size,
+    const ByteReader& read_directory, std::map<std::uint64_t, RuntimeFunctionRecord>& probes) {
+    constexpr std::uint64_t record_size{12U};
+    if (index >= directory_size / record_size)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+            "AMD64 exception directory probe exceeds its extent"));
+    if (const auto found = probes.find(index); found != probes.end())
+        return found->second;
+    std::array<std::uint8_t, record_size> bytes{};
+    if (const auto read = read_directory(index * record_size, bytes); !read)
+        return std::unexpected(read.error());
+    const auto record = decode_runtime_function_record(bytes, image_size, true);
+    if (!record)
+        return std::unexpected(record.error());
+    probes.emplace(index, *record);
+    return *record;
+}
+
+[[nodiscard]] inline core::Result<std::uint64_t> lower_bound_runtime_function_record(
+    std::uint64_t directory_size, std::uint32_t image_size, std::uint32_t begin,
+    const ByteReader& read_directory, std::map<std::uint64_t, RuntimeFunctionRecord>& probes) {
+    if (directory_size % 12U != 0U || directory_size > maximum_section_bytes || !read_directory)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+            "Invalid AMD64 exception directory for ordered lookup"));
+    std::uint64_t first{}, last = directory_size / 12U;
+    while (first < last) {
+        const auto middle = first + (last - first) / 2U;
+        const auto record = probe_runtime_function_record(middle, directory_size, image_size, read_directory, probes);
+        if (!record)
+            return std::unexpected(record.error());
+        if (!record->padding() && record->begin < begin)
+            first = middle + 1U;
+        else
+            last = middle;
+    }
+    return first;
+}
+
+[[nodiscard]] inline core::Result<std::optional<RuntimeFunctionRecord>> find_runtime_function_record(
+    std::uint64_t directory_size, std::uint32_t image_size, std::uint32_t begin,
+    const ByteReader& read_directory, std::map<std::uint64_t, RuntimeFunctionRecord>& probes) {
+    const auto index = lower_bound_runtime_function_record(directory_size, image_size, begin, read_directory, probes);
+    if (!index)
+        return std::unexpected(index.error());
+    if (*index == directory_size / 12U)
+        return std::optional<RuntimeFunctionRecord>{};
+    const auto record = probe_runtime_function_record(*index, directory_size, image_size, read_directory, probes);
+    if (!record)
+        return std::unexpected(record.error());
+    if (!record->padding() && record->begin == begin)
+        return std::optional<RuntimeFunctionRecord>{*record};
+    return std::optional<RuntimeFunctionRecord>{};
+}
+
+/// Enumerate the runtime intervals wholly contained in a contiguous owned code range.
+/// The preceding record is checked too: a partially captured interval is not a leaf
+/// function and must not silently escape the unwind-layout checks. Complexity is
+/// logarithmic in the directory size plus the number of intersecting records.
+[[nodiscard]] inline core::Result<std::vector<RuntimeFunctionRecord>> runtime_function_records_in_range(
+    std::uint64_t directory_size, std::uint32_t image_size, std::uint32_t begin, std::uint32_t end,
+    const ByteReader& read_directory, std::map<std::uint64_t, RuntimeFunctionRecord>& probes) {
+    if (begin >= end || end > image_size)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+            "Invalid owned code interval for AMD64 exception lookup"));
+    const auto first = lower_bound_runtime_function_record(directory_size, image_size, begin, read_directory, probes);
+    if (!first)
+        return std::unexpected(first.error());
+    const auto partial = [] {
+        return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+            "AMD64 runtime-function interval only partially belongs to captured code"));
+    };
+    if (*first != 0U) {
+        const auto previous = probe_runtime_function_record(*first - 1U, directory_size, image_size,
+                                                            read_directory, probes);
+        if (!previous)
+            return std::unexpected(previous.error());
+        if (!previous->padding() && previous->end > begin)
+            return partial();
+    }
+    std::vector<RuntimeFunctionRecord> records;
+    for (auto index = *first; index < directory_size / 12U; ++index) {
+        const auto record = probe_runtime_function_record(index, directory_size, image_size, read_directory, probes);
+        if (!record)
+            return std::unexpected(record.error());
+        if (record->padding() || record->begin >= end)
+            break;
+        if (record->begin < begin || record->end > end ||
+            (!records.empty() && record->begin < records.back().end))
+            return partial();
+        if (records.size() >= maximum_reference_candidates)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                "AMD64 runtime-function interval lookup exceeds its record budget"));
+        records.push_back(*record);
+    }
+    return records;
+}
+
+/// Enumerates PE runtime intervals owned by code beginning in a captured Listing range.
+/// A record may extend beyond the Listing body's last instruction because PE intervals can
+/// include executable alignment bytes. Such intervals are returned whole so the caller can
+/// capture and validate the uncovered bytes before emitting the matching boundary symbols.
+/// A preceding interval is included only when its BeginAddress is the owning function entry;
+/// otherwise it belongs to another owner that happens to overlap this Listing range.
+[[nodiscard]] inline core::Result<std::vector<RuntimeFunctionRecord>> runtime_function_records_owned_by_range(
+    std::uint64_t directory_size, std::uint32_t image_size, std::uint32_t begin, std::uint32_t end,
+    std::optional<std::uint32_t> function_entry, const ByteReader& read_directory,
+    std::map<std::uint64_t, RuntimeFunctionRecord>& probes) {
+    if (begin >= end || end > image_size)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+            "Invalid owned code interval for AMD64 exception lookup"));
+    const auto first = lower_bound_runtime_function_record(directory_size, image_size, begin, read_directory, probes);
+    if (!first)
+        return std::unexpected(first.error());
+
+    std::vector<RuntimeFunctionRecord> records;
+    if (*first != 0U && function_entry) {
+        const auto previous = probe_runtime_function_record(*first - 1U, directory_size, image_size,
+                                                            read_directory, probes);
+        if (!previous)
+            return std::unexpected(previous.error());
+        if (!previous->padding() && previous->begin == *function_entry && previous->end > begin)
+            records.push_back(*previous);
+    }
+    for (auto index = *first; index < directory_size / 12U; ++index) {
+        const auto record = probe_runtime_function_record(index, directory_size, image_size, read_directory, probes);
+        if (!record)
+            return std::unexpected(record.error());
+        if (record->padding() || record->begin >= end)
+            break;
+        if ((!records.empty() && record->begin < records.back().end) ||
+            records.size() >= maximum_reference_candidates)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                "Overlapping or excessive AMD64 runtime-function intervals in an owned code range"));
+        records.push_back(*record);
+    }
+    return records;
+}
+
+/// Append an indivisible RVA field only if it belongs to the requested output chunk.
+[[nodiscard]] inline core::Result<void> append_runtime_function_field(
+    std::vector<RuntimeFunctionRvaField>& fields, const RuntimeFunctionRvaField& field,
+    std::uint64_t capture_begin, std::uint64_t capture_end) {
+    if (field.field_offset >= capture_end || field.field_offset + 4U <= capture_begin)
+        return {};
+    if (field.field_offset < capture_begin || field.field_offset + 4U > capture_end)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+            "MASM capture splits an AMD64 exception RVA field"));
+    if (fields.size() >= maximum_reference_candidates)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+            "AMD64 exception metadata exceeds the bounded reference budget"));
+    fields.push_back(field);
+    return {};
+}
+
+/// Offsets returned by this top-level collector are relative to the exception directory.
+[[nodiscard]] inline core::Result<std::vector<RuntimeFunctionRvaField>>
+capture_runtime_function_rva_fields(std::uint64_t directory_size, std::uint32_t image_size,
+                                    std::uint64_t capture_begin, std::uint64_t capture_end,
+                                    const ByteReader& read_bytes, std::stop_token stop = {}) {
+    std::vector<RuntimeFunctionRvaField> fields;
+    const auto visited = visit_runtime_function_records(directory_size, image_size, capture_begin, capture_end,
+        read_bytes, stop, [&](std::uint64_t offset, const RuntimeFunctionRecord& record) -> core::Result<void> {
+            for (const auto& field : runtime_function_fields(record, offset))
+                if (const auto appended = append_runtime_function_field(fields, field, capture_begin, capture_end);
+                    !appended)
+                    return std::unexpected(appended.error());
+            return {};
+        });
+    if (!visited)
+        return std::unexpected(visited.error());
+    return fields;
+}
+
+/// Capture the fixed RVA tail of an AMD64 UNWIND_INFO (versions 1 and 2). CountOfCodes counts
+/// two-byte slots, including operand payload slots. Round it up to an even count before reading
+/// the optional DWORD handler or 12-byte chained record; never scan for address-like integers.
+/// Handler-specific C++/SEH payloads and byte-sized prolog offsets have separate semantics.
+struct UnwindInfoReferences final {
+    std::uint8_t prolog_size{};
+    std::vector<RuntimeFunctionRvaField> fields;
+    std::optional<std::uint32_t> chained_unwind;
+    std::optional<RuntimeFunctionRecord> chained_record;
+};
+
+[[nodiscard]] inline core::Result<UnwindInfoReferences> capture_unwind_info_references(
+    std::uint32_t unwind_rva, std::uint32_t image_size, const ByteReader& read_image) {
+    const auto invalid = [] {
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+            "Invalid or unsupported AMD64 UNWIND_INFO header or tail"));
+    };
+    if (!read_image || unwind_rva == 0U || unwind_rva % 4U != 0U ||
+        unwind_rva >= image_size || image_size - unwind_rva < 4U)
+        return invalid();
+    std::array<std::uint8_t, 4U> header{};
+    if (const auto read = read_image(unwind_rva, header); !read)
+        return std::unexpected(read.error());
+    const auto version = header[0] & 7U;
+    const auto flags = header[0] >> 3U;
+    constexpr unsigned handler_flags{3U};
+    constexpr unsigned chain_flag{4U};
+    if ((version != 1U && version != 2U) || (flags & ~7U) != 0U ||
+        ((flags & chain_flag) != 0U && (flags & handler_flags) != 0U))
+        return invalid();
+    const auto slots = static_cast<std::uint64_t>(header[2]);
+    const auto tail = static_cast<std::uint64_t>(unwind_rva) + 4U + ((slots + 1U) & ~std::uint64_t{1U}) * 2U;
+    const std::size_t tail_size = flags & chain_flag ? 12U : flags & handler_flags ? 4U : 0U;
+    if (tail > image_size || tail_size > image_size - tail)
+        return invalid();
+    UnwindInfoReferences result;
+    result.prolog_size = header[1];
+    if (tail_size == 0U)
+        return result;
+    std::array<std::uint8_t, 12U> storage{};
+    const auto bytes = std::span{storage}.first(tail_size);
+    if (const auto read = read_image(tail, bytes); !read)
+        return std::unexpected(read.error());
+    if (flags & chain_flag) {
+        const auto record = decode_runtime_function_record(bytes, image_size, false);
+        if (!record)
+            return std::unexpected(record.error());
+        const auto fields = runtime_function_fields(*record, tail);
+        result.fields.assign(fields.begin(), fields.end());
+        result.chained_unwind = record->unwind;
+        result.chained_record = *record;
+    } else {
+        const auto handler = runtime_function_dword(bytes, 0U);
+        if (handler == 0U || handler >= image_size)
+            return invalid();
+        result.fields.push_back({tail, handler, {}, {}});
+    }
+    return result;
+}
+
+/// Layout facts are distinct from address relocations: CodeOffset and SizeOfProlog are
+/// byte counts relative to the runtime-function start, not RVAs. In v1 each real opcode
+/// may consume extra operand slots; those payload bytes must not be interpreted as offsets.
+struct UnwindLayoutFacts final {
+    std::uint8_t prolog_size{};
+    bool preserve_entire_range{}; ///< V2 epilog descriptors also depend on code outside the prolog.
+    std::vector<std::uint8_t> operation_end_offsets;
+    std::optional<RuntimeFunctionRecord> chained_record;
+};
+
+[[nodiscard]] inline core::Result<UnwindLayoutFacts> capture_unwind_layout_facts(
+    const RuntimeFunctionRecord& record, std::uint32_t image_size, const ByteReader& read_image) {
+    const auto info = capture_unwind_info_references(record.unwind, image_size, read_image);
+    if (!info)
+        return std::unexpected(info.error());
+    const auto invalid = [] {
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+            "Invalid AMD64 unwind operation offsets or slot operands"));
+    };
+    if (record.begin >= record.end || info->prolog_size > record.end - record.begin)
+        return invalid();
+    std::array<std::uint8_t, 4U> header{};
+    if (const auto read = read_image(record.unwind, header); !read)
+        return std::unexpected(read.error());
+    UnwindLayoutFacts result{info->prolog_size, (header[0] & 7U) == 2U, {}, info->chained_record};
+    if (result.preserve_entire_range)
+        return result; // Do not interpret v2 epilog descriptors as v1 prolog operations.
+    std::vector<std::uint8_t> slots(static_cast<std::size_t>(header[2]) * 2U);
+    if (!slots.empty())
+        if (const auto read = read_image(static_cast<std::uint64_t>(record.unwind) + 4U, slots); !read)
+            return std::unexpected(read.error());
+    for (std::size_t slot{}; slot < header[2];) {
+        const auto offset = slots[slot * 2U];
+        const auto opcode = slots[slot * 2U + 1U] & 0x0FU;
+        const auto opinfo = slots[slot * 2U + 1U] >> 4U;
+        std::size_t width{1U};
+        switch (opcode) {
+        case 0U: // UWOP_PUSH_NONVOL
+        case 2U: // UWOP_ALLOC_SMALL
+        case 3U: // UWOP_SET_FPREG
+        case 10U: // UWOP_PUSH_MACHFRAME
+            break;
+        case 1U: // UWOP_ALLOC_LARGE: OpInfo selects the size representation.
+            if (opinfo > 1U)
+                return invalid();
+            width = opinfo == 0U ? 2U : 3U;
+            break;
+        case 4U: // UWOP_SAVE_NONVOL
+        case 8U: // UWOP_SAVE_XMM128
+            width = 2U;
+            break;
+        case 5U: // UWOP_SAVE_NONVOL_FAR
+        case 9U: // UWOP_SAVE_XMM128_FAR
+            width = 3U;
+            break;
+        default:
+            return invalid();
+        }
+        if (width > header[2] - slot || offset > result.prolog_size)
+            return invalid();
+        // CodeOffset is the address immediately AFTER the operation. Zero can describe
+        // a synthetic operation (e.g. a machine frame) at the range start.
+        result.operation_end_offsets.push_back(offset);
+        slot += width;
+    }
+    std::ranges::sort(result.operation_end_offsets);
+    result.operation_end_offsets.erase(std::unique(result.operation_end_offsets.begin(),
+        result.operation_end_offsets.end()), result.operation_end_offsets.end());
+    return result;
+}
+
+/// Discover unwind roots from the authoritative PE exception directory and follow chained
+/// records across section boundaries. Each unique UNWIND_INFO is decoded once per capture.
+/// Returned source offsets are RVAs (unlike the directory-relative top-level collector).
+[[nodiscard]] inline core::Result<std::vector<RuntimeFunctionRvaField>> capture_unwind_rva_fields(
+    std::uint64_t directory_size, std::uint32_t image_size, std::uint64_t capture_begin,
+    std::uint64_t capture_end, const ByteReader& read_directory, const ByteReader& read_image,
+    std::stop_token stop = {}) {
+    if (capture_begin > capture_end || capture_end > image_size)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+            "Invalid AMD64 unwind capture range"));
+    std::set<std::uint32_t> pending;
+    std::map<std::uint32_t, std::optional<std::uint32_t>> visited;
+    const auto schedule = [&](std::uint32_t rva) -> core::Result<void> {
+        if (visited.contains(rva) || pending.contains(rva))
+            return {};
+        if (pending.size() + visited.size() >= maximum_reference_candidates)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                "AMD64 unwind graph exceeds the bounded record budget"));
+        pending.emplace(rva);
+        return {};
+    };
+    const auto roots = visit_runtime_function_records(directory_size, image_size, 0U, directory_size,
+        read_directory, stop, [&](std::uint64_t, const RuntimeFunctionRecord& record) {
+            return schedule(record.unwind);
+        });
+    if (!roots)
+        return std::unexpected(roots.error());
+    std::vector<RuntimeFunctionRvaField> fields;
+    while (!pending.empty()) {
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                "AMD64 unwind graph capture cancelled"));
+        const auto rva = *pending.begin();
+        pending.erase(pending.begin());
+        const auto info = capture_unwind_info_references(rva, image_size, read_image);
+        if (!info)
+            return std::unexpected(info.error());
+        visited.emplace(rva, info->chained_unwind);
+        for (const auto& field : info->fields)
+            if (const auto appended = append_runtime_function_field(fields, field, capture_begin, capture_end);
+                !appended)
+                return std::unexpected(appended.error());
+        if (info->chained_unwind)
+            if (const auto scheduled = schedule(*info->chained_unwind); !scheduled)
+                return std::unexpected(scheduled.error());
+    }
+    // A visited set prevents unbounded reads, but is not proof that the chain is valid.
+    // Each node has at most one outgoing chain edge; mark completed paths in linear graph work.
+    std::set<std::uint32_t> complete;
+    for (const auto& [root, next] : visited) {
+        static_cast<void>(next);
+        std::set<std::uint32_t> path;
+        std::optional<std::uint32_t> current = root;
+        while (current && !complete.contains(*current)) {
+            if (!path.emplace(*current).second)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                    "Cyclic AMD64 chained unwind information"));
+            current = visited.at(*current);
+        }
+        complete.insert(path.begin(), path.end());
+    }
+    std::ranges::sort(fields, {}, &RuntimeFunctionRvaField::field_offset);
+    return fields;
+}
 
 /// One PE resource data-directory field that stores an image-relative target RVA.
 struct ResourceDataRvaField final {
@@ -1232,6 +1689,7 @@ public:
             imports_at.try_emplace(slot.offset, std::addressof(slot));
         }
 
+        std::set<std::uint64_t> mandatory_unresolved_offsets;
         for (const auto& reference : input.unresolved_reference_fields) {
             const auto width = static_cast<std::uint64_t>(reference.width);
             if ((width != 4U && width != input.pointer_size) || reference.description.empty() ||
@@ -1247,9 +1705,14 @@ public:
                     core::DiagnosticCode::invalid_argument, "MASM chunk range splits an unresolved reference field"));
             if (reference.offset < render_begin || reference.offset >= render_end)
                 continue;
+            if (reference.mandatory)
+                mandatory_unresolved_offsets.emplace(reference.offset);
             const auto [existing, inserted] =
                 unresolved_references_at.try_emplace(reference.offset, std::addressof(reference));
-            if (!inserted && reference.width > existing->second->width)
+            if (!inserted && (reference.width > existing->second->width ||
+                (reference.width == existing->second->width &&
+                 std::tie(reference.mandatory, reference.description, reference.target_entity_id) >
+                 std::tie(existing->second->mandatory, existing->second->description, existing->second->target_entity_id))))
                 existing->second = std::addressof(reference);
         }
 
@@ -1315,10 +1778,11 @@ public:
                     std::ranges::all_of(first, last, [&](const auto& field) {
                         if (field.kind == FieldKind::relocation)
                             return equivalent_relocation(field);
-                        // A resolved field wholly owns its bytes. Smaller unresolved annotations inside it
-                        // cannot invalidate the proven relocation; partial overlaps remain conflicts below.
-                        return field.kind == FieldKind::unresolved && field.begin >= selected.offset &&
-                               field.end <= selected.offset + selected.width;
+                        // A resolved field can subsume weak interior annotations, but cannot
+                        // erase a missing or conflicting field independently proven by PE metadata.
+                        return field.kind == FieldKind::unresolved &&
+                               !mandatory_unresolved_offsets.contains(field.begin) &&
+                               field.begin >= selected.offset && field.end <= selected.offset + selected.width;
                     })) {
                     const auto best = std::min_element(first, last, [](const auto& left, const auto& right) {
                         if (left.kind != FieldKind::relocation || right.kind != FieldKind::relocation)
@@ -1956,9 +2420,9 @@ private:
 
     /// Recognizes MASM's active compile-time error directives while ignoring comment-only markers.
     [[nodiscard]] static bool contains_active_masm_error_directive(std::string_view text) noexcept {
-        constexpr std::array<std::string_view, 11U> directives{
+        constexpr std::array<std::string_view, 10U> directives{
             ".ERR",   ".ERRB",   ".ERRDEF", ".ERRDIF", ".ERRDIFI", ".ERRE",
-            ".ERRIDN", ".ERRIDNI", ".ERRNB",  ".ERRNDEF", ".ERRNZ"};
+            ".ERRIDN", ".ERRIDNI", ".ERRNB",  ".ERRNDEF"};
         for (const auto directive : directives)
             if (contains_masm_directive(text, directive))
                 return true;

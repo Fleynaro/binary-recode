@@ -393,6 +393,26 @@ struct DataSectionReferenceCandidate final {
     bool external{};
     /// Authoritative field shape supplied by a PE relocation or metadata schema, not inferred from an xref.
     std::optional<section_materializer::ReferenceFieldEncoding> required_encoding;
+    /// Only EndAddress has this role. It names the preceding runtime-function interval,
+    /// not whichever symbol happens to start at the same original address.
+    std::optional<core::Address> runtime_function_begin;
+    /// BeginAddress carries its matching exclusive end. Both fields must resolve to the same
+    /// owned code interval, independently of other symbols at the original numerical address.
+    std::optional<core::Address> runtime_function_end;
+
+    [[nodiscard]] bool is_runtime_function_boundary() const noexcept {
+        return runtime_function_begin.has_value() || runtime_function_end.has_value();
+    }
+
+    /// BeginAddress carries its paired exclusive end, while EndAddress carries its begin.
+    [[nodiscard]] bool is_runtime_function_begin() const noexcept {
+        return runtime_function_end.has_value() && !runtime_function_begin.has_value();
+    }
+
+    /// EndAddress carries its paired begin, and never its own paired end.
+    [[nodiscard]] bool is_runtime_function_end() const noexcept {
+        return runtime_function_begin.has_value() && !runtime_function_end.has_value();
+    }
 };
 
 /// Function facts needed to select a generated relocation target without querying project state.
@@ -407,20 +427,118 @@ struct DataSectionFunctionTarget final {
     std::string entity_id;
 };
 
-/// Returns the function-entry-relative addend for an address exactly one byte past any owned body range.
-/// The function's inclusive final instruction/data byte remains part of its body; only the immediate successor is
-/// recognized as a boundary address. Other nearby executable addresses are not attributed to the function.
-[[nodiscard]] inline std::optional<std::uint64_t> function_body_end_boundary_addend(
+/// Function ownership policy for a referenced executable address. An exclusive end boundary
+/// can also be the start of an unindexed runtime function, so it is only reusable as a code body
+/// when the PE runtime-function table independently marks it as BeginAddress.
+enum class AddressTakenCodeTargetOwner : std::uint8_t {
+    none,
+    exact_function_entry,
+    function_body,
+    exclusive_function_end,
+    ambiguous
+};
+
+[[nodiscard]] inline AddressTakenCodeTargetOwner classify_address_taken_code_target_owner(
+    bool exact_function_entry, std::size_t containing_function_count, bool function_body_end_boundary,
+    bool is_runtime_function_end, bool is_runtime_function_begin) noexcept {
+    if (exact_function_entry)
+        return AddressTakenCodeTargetOwner::exact_function_entry;
+    // Runtime EndAddress is an exclusive data boundary even when padding makes it fall
+    // after the Listing body's final instruction. A shared BeginAddress remains eligible.
+    if (is_runtime_function_end && !is_runtime_function_begin)
+        return AddressTakenCodeTargetOwner::exclusive_function_end;
+    if (containing_function_count > 1U)
+        return AddressTakenCodeTargetOwner::ambiguous;
+    if (containing_function_count == 1U)
+        return function_body_end_boundary ? AddressTakenCodeTargetOwner::exclusive_function_end
+                                          : AddressTakenCodeTargetOwner::function_body;
+    return AddressTakenCodeTargetOwner::none;
+}
+
+[[nodiscard]] inline bool should_capture_address_taken_code_target(
+    AddressTakenCodeTargetOwner owner, bool is_runtime_function_begin) noexcept {
+    return owner == AddressTakenCodeTargetOwner::none ||
+           (owner == AddressTakenCodeTargetOwner::exclusive_function_end && is_runtime_function_begin);
+}
+
+/// Exclusive ends are properties of owned ranges, not of the position of the function entry.
+/// A cold range can precede the entry in the original image. Do not subtract the entry here.
+[[nodiscard]] inline bool is_function_body_end_boundary(
     const core::FunctionSnapshot& function, const core::Address& target) noexcept {
-    if (target.space != function.key.entry.space || target.offset <= function.key.entry.offset)
-        return std::nullopt;
-    const auto previous_offset = target.offset - 1U;
-    const bool follows_body_range = std::ranges::any_of(function.body.ranges(), [&](const core::AddressRange& range) {
-        return range.end.space == target.space && range.end.offset == previous_offset;
+    if (target.space != function.key.entry.space || target.offset == 0U)
+        return false;
+    return std::ranges::any_of(function.body.ranges(), [&](const core::AddressRange& range) {
+        return range.end.space == target.space && range.end.offset == target.offset - 1U;
     });
-    if (!follows_body_range)
+}
+
+/// A code-end symbol belongs to a particular emitted function, not to a numerical address alone.
+/// Two adjacent functions can share an original address (A's exclusive end and B's entry), but
+/// after assembly and linker alignment they need not share an address anymore. Use the function
+/// linker identity as the namespace. The same naming policy is used by the data and code renderers.
+[[nodiscard]] inline std::string function_code_end_link_name(std::string_view function_link_name,
+                                                             const core::Address& boundary) {
+    return section_materializer::assembler_link_name(
+        std::format("?__recode_code_end_{}_{:x}", function_link_name, boundary.offset));
+}
+
+/// A range-start identity is distinct from the procedure entry, particularly when a cold
+/// fragment is emitted before the main entry. Never derive it from a stale original addend.
+[[nodiscard]] inline std::string function_code_start_link_name(std::string_view function_link_name,
+                                                               const core::Address& boundary) {
+    return section_materializer::assembler_link_name(
+        std::format("?__recode_code_start_{}_{:x}", function_link_name, boundary.offset));
+}
+
+[[nodiscard]] inline std::optional<ResolvedReference> resolve_function_body_start_reference(
+    const core::FunctionSnapshot& function, const core::Address& target, std::string_view function_link_name) {
+    if (function_link_name.empty() || target.space != function.key.entry.space ||
+        !std::ranges::any_of(function.body.ranges(), [&](const core::AddressRange& range) {
+            return range.start == target;
+        }))
         return std::nullopt;
-    return target.offset - function.key.entry.offset;
+    return ResolvedReference{target, ReferenceKind::function,
+        std::format("Code range start of {} at 0x{:X}", function.name, target.offset),
+        function_code_start_link_name(function_link_name, target), 0U};
+}
+
+/// The snapshot must own the whole runtime-function interval within one contiguous body range.
+/// A neighbouring function at EndAddress is not an owner of that interval.
+[[nodiscard]] inline bool owns_runtime_function_interval(const core::FunctionSnapshot& function,
+                                                          const core::Address& begin, const core::Address& end) {
+    if (begin.space != end.space || begin.space != function.key.entry.space || begin.offset >= end.offset)
+        return false;
+    const core::Address final_byte{end.space, end.offset - 1U};
+    return std::ranges::any_of(function.body.ranges(), [&](const core::AddressRange& range) {
+        return range.contains(begin) && range.contains(final_byte);
+    });
+}
+
+/// PE can describe a strict subinterval of a Listing function. Its ownership is proven
+/// by the complete interval, not by equality with Listing's start/end. Code capture
+/// must independently verify the requested boundary is an actual instruction boundary.
+[[nodiscard]] inline std::optional<ResolvedReference> resolve_runtime_function_boundary(
+    const core::FunctionSnapshot& function, const core::Address& begin, const core::Address& end,
+    bool exclusive_end, std::string_view function_link_name) {
+    if (function_link_name.empty() || !owns_runtime_function_interval(function, begin, end))
+        return std::nullopt;
+    const auto& target = exclusive_end ? end : begin;
+    return ResolvedReference{target, ReferenceKind::function,
+        std::format("AMD64 runtime-function {} of {} at 0x{:X}",
+            exclusive_end ? "end" : "start", function.name, target.offset),
+        exclusive_end ? function_code_end_link_name(function_link_name, target)
+                      : function_code_start_link_name(function_link_name, target), 0U};
+}
+
+/// Build a relocation to an exclusive body boundary rather than to entry + original byte count.
+/// The renderer defines the symbol immediately after the last instruction of that owned range.
+[[nodiscard]] inline std::optional<ResolvedReference> resolve_function_body_end_reference(
+    const core::FunctionSnapshot& function, const core::Address& target, std::string_view function_link_name) {
+    if (function_link_name.empty() || !is_function_body_end_boundary(function, target))
+        return std::nullopt;
+    return ResolvedReference{target, ReferenceKind::function,
+        std::format("Exclusive code end of {} at 0x{:X}", function.name, target.offset),
+        function_code_end_link_name(function_link_name, target), 0U};
 }
 
 /// Indexed symbol facts used to construct an import slot for a data-section reference.
@@ -452,7 +570,8 @@ struct DataSectionReferencePlan final {
     std::vector<DataGlobalOwnerCandidate> global_owners,
     const std::map<core::Address, core::MemoryRegion>& target_memory_regions, std::size_t section_size,
     std::uint8_t pointer_size, std::uint64_t preferred_image_base,
-    const section_materializer::ByteReader& read_bytes) {
+    const section_materializer::ByteReader& read_bytes,
+    const std::map<std::uint64_t, DataSectionFunctionTarget>& runtime_boundary_targets = {}) {
     if (section_size == 0U || read_bytes == nullptr || (pointer_size != 4U && pointer_size != 8U))
         return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                  "MASM data-section reference planning requires a bounded section reader"));
@@ -522,20 +641,30 @@ struct DataSectionReferencePlan final {
             ++group_end;
         // Reconcile compatible evidence instead of treating missing entity/encoding hints as contradictions.
         auto first = references[cursor];
+        // A PE code-boundary role is authoritative even if an ordinary xref arrived first.
+        // Keep the source-field identity through resolution, not just its numerical address.
+        for (const auto& current : references.subspan(cursor, group_end - cursor))
+            if (current.is_runtime_function_boundary()) {
+                first = current;
+                break;
+            }
         bool ambiguous{};
         std::uint8_t mandatory_width = first.required_encoding ? first.required_encoding->width : 0U;
-        for (const auto& current : references.subspan(cursor + 1U, group_end - cursor - 1U)) {
+        for (const auto& current : references.subspan(cursor, group_end - cursor)) {
             if (current.required_encoding)
                 mandatory_width = std::max(mandatory_width, current.required_encoding->width);
             ambiguous |= first.external != current.external ||
                          (first.target && current.target && first.target != current.target) ||
-                         (!first.target_entity.empty() && !current.target_entity.empty() &&
-                          first.target_entity != current.target_entity) ||
+                         (!first.is_runtime_function_boundary() && !first.target_entity.empty() &&
+                          !current.target_entity.empty() && first.target_entity != current.target_entity) ||
+                         (first.is_runtime_function_boundary() && current.is_runtime_function_boundary() &&
+                          (first.runtime_function_begin != current.runtime_function_begin ||
+                           first.runtime_function_end != current.runtime_function_end)) ||
                          (first.required_encoding && current.required_encoding &&
                           first.required_encoding != current.required_encoding);
             if (!first.target)
                 first.target = current.target;
-            if (first.target_entity.empty())
+            if (!first.is_runtime_function_boundary() && first.target_entity.empty())
                 first.target_entity = current.target_entity;
             if (!first.required_encoding)
                 first.required_encoding = current.required_encoding;
@@ -550,14 +679,31 @@ struct DataSectionReferencePlan final {
                                                          "Mandatory MASM relocation exceeds its section"));
             if (ambiguous || !first.target || first.external) {
                 plan.unresolved_fields.push_back({source_offset, mandatory_width,
-                    "Conflicting or missing mandatory PE relocation target"});
+                    "Conflicting or missing mandatory PE relocation target", first.target_entity, true});
                 cursor = group_end;
                 continue;
             }
         }
         if (!ambiguous && source_offset <= section_size && 4U <= section_size - source_offset) {
             const auto* external = find_external(first.target_entity);
-            const auto* function = first.target ? find_function(*first.target) : nullptr;
+            const DataSectionFunctionTarget* function{};
+            if (first.is_runtime_function_boundary()) {
+                const auto boundary = runtime_boundary_targets.find(source_offset);
+                if (boundary != runtime_boundary_targets.end() && first.target && boundary->second.entry == *first.target &&
+                    boundary->second.addend == 0U && !boundary->second.external && !boundary->second.link_name.empty())
+                    function = std::addressof(boundary->second);
+                else {
+                    // A stale entry-relative addend is never a valid fallback for either boundary.
+                    plan.unresolved_fields.push_back({source_offset, 4U,
+                        first.runtime_function_begin
+                            ? "No emitted exclusive boundary for AMD64 RUNTIME_FUNCTION EndAddress"
+                            : "No emitted code start for AMD64 RUNTIME_FUNCTION BeginAddress", {}, true});
+                    cursor = group_end;
+                    continue;
+                }
+            } else if (first.target) {
+                function = find_function(*first.target);
+            }
             const bool imported_function = function != nullptr && function->external;
             if (!first.required_encoding &&
                 (first.external || imported_function || (external != nullptr && external->external))) {
@@ -590,7 +736,7 @@ struct DataSectionReferencePlan final {
                 if (!encoding->has_value()) {
                     if (first.required_encoding)
                         plan.unresolved_fields.push_back({source_offset, first.required_encoding->width,
-                            "Mandatory PE relocation does not match its encoded bytes", first.target_entity});
+                            "Mandatory PE relocation does not match its encoded bytes", first.target_entity, true});
                     cursor = group_end;
                     continue;
                 }
@@ -610,13 +756,14 @@ struct DataSectionReferencePlan final {
                                                     static_cast<std::int64_t>(function->addend), function->entity_id});
                     else
                         plan.unresolved_fields.push_back({source_offset, encoding->value().width,
-                            "Function interior target offset exceeds the supported relocation range"});
+                            "Function interior target offset exceeds the supported relocation range",
+                            function->entity_id, first.required_encoding.has_value()});
                 } else if (function != nullptr && !function->external) {
                     plan.unresolved_fields.push_back(
                         {source_offset, encoding->value().width,
                          "Function pointer to " + function->display_name +
                              "; source declaration is not materialized",
-                         function->entity_id});
+                         function->entity_id, first.required_encoding.has_value()});
                 } else {
                     const auto owner_match = global_owner_resolver.resolve(*first.target);
                     switch (owner_match.kind) {
@@ -657,7 +804,7 @@ struct DataSectionReferencePlan final {
                         plan.unresolved_fields.push_back({
                             source_offset, encoding->value().width,
                             "Reference: " + target_address + "; no materialized linker owner is available",
-                            first.target_entity});
+                            first.target_entity, first.required_encoding.has_value()});
                     }
                 }
             }

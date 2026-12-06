@@ -632,6 +632,13 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         masm::Function masm_function;
         masm_function.entity_id = function.key.entity.value();
         masm_function.display_name = function_name(function);
+        // Snapshot ranges are inclusive. Preserve each exclusive end identity separately so cold
+        // or split code ranges never inherit a stale offset from the hot function entry.
+        for (const auto& range : function.body.ranges()) {
+            masm_function.code_start_boundaries.push_back(range.start);
+            if (range.end.offset != std::numeric_limits<std::uint64_t>::max())
+                masm_function.code_end_boundaries.push_back({range.end.space, range.end.offset + 1U});
+        }
         input.functions.push_back(std::move(masm_function));
     }
 
@@ -698,18 +705,118 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                    listing_capture.error().message};
     instruction_count = listing_capture->instruction_count;
     instruction_bytes = listing_capture->instruction_byte_count;
+    std::ranges::sort(reference_addresses);
+    reference_addresses.erase(std::unique(reference_addresses.begin(), reference_addresses.end()),
+                              reference_addresses.end());
+    const auto initially_captured_reference_addresses = reference_addresses;
+    const auto initial_reference_capture = recode::runtime::source_materialization::capture_masm_references(
+        query, initially_captured_reference_addresses, source_file.relative_path);
+    if (!initial_reference_capture)
+        throw RpcError{-32001, "Unable to capture bounded MASM references: " +
+                                   initial_reference_capture.error().message};
+    references_by_address = initial_reference_capture->references_by_address;
+    auto reference_target_ids = initial_reference_capture->target_entity_ids;
+    // Capture mapped-region facts for already-listed operands before gap decoding. Guarded byte lookup
+    // tables can occupy executable gaps, so their bounded reference evidence must be available before
+    // the instruction decoder tries to interpret table bytes as code.
+    std::vector<core::MemoryRegion> section_region_catalog;
+    const auto capture_regions = [&](std::span<const core::Address> addresses) {
+        std::map<core::AddressSpaceId, std::vector<core::Address>> by_space;
+        for (const auto& address : addresses)
+            by_space[address.space].push_back(address);
+        std::map<core::Address, core::MemoryRegion> mapped;
+        for (const auto& [space, selected_addresses] : by_space) {
+            const auto [first, last] = std::ranges::minmax_element(selected_addresses);
+            const auto regions = project_provider.memory_regions_in_range(core::AddressRange{*first, *last}, 512U);
+            if (!regions)
+                throw RpcError{-32001, "Unable to resolve MASM reference memory regions: " + regions.error().message};
+            for (const auto& region : *regions)
+                if (std::ranges::none_of(section_region_catalog, [&](const core::MemoryRegion& captured) {
+                        return captured.id == region.id;
+                    }))
+                    section_region_catalog.push_back(region);
+            for (const auto& address : selected_addresses) {
+                const auto selected = std::ranges::find_if(*regions, [&](const core::MemoryRegion& region) {
+                    return region.range.contains(address);
+                });
+                if (selected != regions->end())
+                    mapped.emplace(address, *selected);
+            }
+            static_cast<void>(space);
+        }
+        return mapped;
+    };
+    std::vector<core::Address> initial_reference_target_addresses;
+    for (const auto& [source, references] : references_by_address) {
+        static_cast<void>(source);
+        for (const auto& reference : references)
+            if (reference.target)
+                initial_reference_target_addresses.push_back(*reference.target);
+    }
+    std::ranges::sort(initial_reference_target_addresses);
+    initial_reference_target_addresses.erase(
+        std::unique(initial_reference_target_addresses.begin(), initial_reference_target_addresses.end()),
+        initial_reference_target_addresses.end());
+    auto target_memory_regions = capture_regions(initial_reference_target_addresses);
+    // Runtime-function intervals are authoritative code extents and may include alignment
+    // bytes outside the Listing body. Capture them before gap recovery so those bytes are
+    // decoded and emitted instead of rejecting otherwise complete functions.
+    const auto unwind_layout = detail::capture_masm_unwind_layout_constraints(project_provider, input, functions);
+    if (!unwind_layout)
+        throw RpcError{-32001, "Unable to capture MASM unwind layout: " + unwind_layout.error().message};
     std::vector<core::Reference> recovered_layout_references;
     std::size_t layout_gap_byte_count{};
     std::size_t layout_gap_instruction_count{};
     std::size_t layout_gap_event_count{};
+    std::size_t layout_inline_data_byte_count{};
+    std::size_t layout_inline_data_range_count{};
     std::optional<telemetry::Span> layout_span{std::in_place,
         "source.file.masm.instruction_layout_recovery", telemetry::current_operation_id(),
         telemetry::SpanKind::internal, "source"};
     layout_span->attribute("recode.source.masm.path", source_file.relative_path);
-    const auto instruction_gaps = materialization_service.find_instruction_gaps(input, functions);
+    auto instruction_gaps = materialization_service.find_instruction_gaps(input, functions);
+    std::vector<masm::InstructionGap> normalized_gaps;
+    for (const auto& gap : instruction_gaps) {
+        if (!normalized_gaps.empty() && normalized_gaps.back().function_index == gap.function_index &&
+            normalized_gaps.back().start.space == gap.start.space &&
+            gap.start.offset <= normalized_gaps.back().end_exclusive.offset) {
+            normalized_gaps.back().end_exclusive.offset =
+                std::max(normalized_gaps.back().end_exclusive.offset, gap.end_exclusive.offset);
+        } else {
+            normalized_gaps.push_back(gap);
+        }
+    }
+    instruction_gaps = std::move(normalized_gaps);
+    const auto guarded_executable_read_ranges = masm::detect_guarded_executable_read_ranges(
+        input, instruction_locations, references_by_address, target_memory_regions);
+    std::size_t inline_guarded_read_range_count{};
+    std::size_t inline_guarded_read_byte_count{};
     layout_span->attribute("recode.source.masm.gap_candidate_count",
                            static_cast<std::int64_t>(instruction_gaps.size()));
-    std::vector<core::MemoryRegion> cached_executable_regions;
+    layout_span->attribute("recode.source.masm.guarded_executable_read_candidate_count",
+                           static_cast<std::int64_t>(guarded_executable_read_ranges.size()));
+    struct ProvenInlineSwitchTable final {
+        std::size_t function_index{};
+        core::Address start;
+        std::uint64_t end_exclusive{};
+    };
+    std::vector<ProvenInlineSwitchTable> proven_inline_switch_tables;
+    std::set<std::tuple<std::size_t, core::Address, std::uint64_t>> inline_switch_table_identities;
+    std::size_t inline_switch_table_candidate_count{};
+    std::size_t inline_switch_table_byte_count{};
+    std::size_t inline_switch_table_event_count{};
+    std::size_t inline_switch_table_discovery_count{};
+    std::size_t inline_switch_table_discovery_scan_count{};
+    std::size_t inline_switch_table_slot_resolution_count{};
+    std::size_t inline_switch_table_dispatch_edge_count{};
+    std::size_t inline_switch_table_gap_probe_target_count{};
+    std::size_t inline_switch_table_gap_probe_instruction_count{};
+    std::size_t inline_switch_table_gap_probe_candidate_count{};
+    std::size_t inline_switch_table_gap_probe_event_count{};
+    std::set<std::pair<std::size_t, core::Address>> probed_instruction_addresses;
+    std::size_t probed_instruction_bytes{};
+    std::set<core::Address> attempted_dispatch_target_probes;
+    bool dispatch_target_gap_probe_pass_completed{};
     const auto fail_layout_recovery = [&](std::string message) -> void {
         layout_span->attribute("recode.source.masm.gap_recovered_count",
                                static_cast<std::int64_t>(layout_gap_event_count));
@@ -717,10 +824,463 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                static_cast<std::int64_t>(layout_gap_byte_count));
         layout_span->attribute("recode.source.masm.gap_recovered_instruction_count",
                                static_cast<std::int64_t>(layout_gap_instruction_count));
+        layout_span->attribute("recode.source.masm.inline_data_range_count",
+                               static_cast<std::int64_t>(layout_inline_data_range_count));
+        layout_span->attribute("recode.source.masm.inline_data_bytes",
+                               static_cast<std::int64_t>(layout_inline_data_byte_count));
+        layout_span->attribute("recode.source.masm.guarded_executable_read_candidate_count",
+                               static_cast<std::int64_t>(guarded_executable_read_ranges.size()));
+        layout_span->attribute("recode.source.masm.guarded_executable_read_inline_count",
+                               static_cast<std::int64_t>(inline_guarded_read_range_count));
+        layout_span->attribute("recode.source.masm.guarded_executable_read_inline_bytes",
+                               static_cast<std::int64_t>(inline_guarded_read_byte_count));
+        layout_span->attribute("recode.source.masm.inline_switch_table_count",
+                               static_cast<std::int64_t>(inline_switch_table_candidate_count));
+        layout_span->attribute("recode.source.masm.inline_switch_table_bytes",
+                               static_cast<std::int64_t>(inline_switch_table_byte_count));
+        layout_span->attribute("recode.source.masm.inline_switch_table_discovery_count",
+                               static_cast<std::int64_t>(inline_switch_table_discovery_count));
+        layout_span->attribute("recode.source.masm.inline_switch_table_discovery_scan_count",
+                               static_cast<std::int64_t>(inline_switch_table_discovery_scan_count));
+        layout_span->attribute("recode.source.masm.inline_switch_table_slot_resolution_count",
+                               static_cast<std::int64_t>(inline_switch_table_slot_resolution_count));
+        layout_span->attribute("recode.source.masm.inline_switch_table_dispatch_edge_count",
+                               static_cast<std::int64_t>(inline_switch_table_dispatch_edge_count));
+        layout_span->attribute("recode.source.masm.inline_switch_table_gap_probe_target_count",
+                               static_cast<std::int64_t>(inline_switch_table_gap_probe_target_count));
+        layout_span->attribute("recode.source.masm.inline_switch_table_gap_probe_instruction_count",
+                               static_cast<std::int64_t>(inline_switch_table_gap_probe_instruction_count));
+        layout_span->attribute("recode.source.masm.inline_switch_table_gap_probe_candidate_count",
+                               static_cast<std::int64_t>(inline_switch_table_gap_probe_candidate_count));
         layout_span->fail(core::Error::make(core::DiagnosticCode::unsupported, message),
                           "instruction_layout_gap_recovery_failed");
         throw RpcError{-32001, std::move(message)};
     };
+    if (!instruction_gaps.empty()) {
+        std::set<masm::SwitchTableDispatchIdentity> discovered_dispatches;
+        auto switch_candidates = materialization_service.discover_unseen_switch_table_dispatches(
+            input, instruction_locations, references_by_address, discovered_dispatches);
+        std::set<core::Address> table_starts;
+        while (!switch_candidates.empty() || !dispatch_target_gap_probe_pass_completed) {
+            ++inline_switch_table_discovery_scan_count;
+            if (switch_candidates.size() > masm::capture_limits.instructions -
+                                               std::min(inline_switch_table_discovery_count,
+                                                        masm::capture_limits.instructions))
+                throw RpcError{-32001,
+                    "Nested inline MASM switch-table discovery exceeded its bounded instruction budget."};
+            inline_switch_table_discovery_count += switch_candidates.size();
+            for (const auto& candidate : switch_candidates)
+                table_starts.emplace(candidate.table);
+
+            bool discovered_dispatch_edges{};
+            for (const auto& candidate : switch_candidates) {
+                if (candidate.function_index >= input.functions.size() ||
+                    candidate.function_index >= functions.size())
+                    continue;
+                const auto region = project_provider.memory_region_at(candidate.table);
+                if (!region || !*region || !(**region).initialized || !(**region).permissions.readable ||
+                    !(**region).range.contains(candidate.table))
+                    continue;
+                const auto bytes_after_table = (**region).range.end.offset - candidate.table.offset;
+                const auto available_bytes = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(bytes_after_table, 256U * sizeof(std::uint32_t) - 1U) + 1U);
+                std::optional<std::size_t> next_table_distance;
+                if (const auto next = table_starts.upper_bound(candidate.table);
+                    next != table_starts.end() && next->space == candidate.table.space)
+                    next_table_distance = static_cast<std::size_t>(next->offset - candidate.table.offset);
+                std::optional<std::size_t> symbol_boundary_distance;
+                if (!candidate.slot_count && available_bytes > 1U &&
+                    candidate.table.offset < std::numeric_limits<std::uint64_t>::max()) {
+                    const core::Address next{candidate.table.space, candidate.table.offset + 1U};
+                    const auto symbols = project_provider.project_model_address_cursor_page(
+                        {core::contracts::ProjectModelAddressPageKind::symbols, next, {}, 1U});
+                    if (symbols)
+                        for (const auto& symbol : std::get<std::vector<core::Symbol>>(symbols->rows))
+                            if (symbol.address && symbol.address->space == candidate.table.space &&
+                                symbol.address->offset > candidate.table.offset)
+                                symbol_boundary_distance = static_cast<std::size_t>(
+                                    symbol.address->offset - candidate.table.offset);
+                }
+                const auto capture_extent = materialization_service.switch_table_capture_extent(
+                    candidate, available_bytes, next_table_distance, symbol_boundary_distance);
+                if (!capture_extent)
+                    continue;
+                const auto bytes = project_provider.read_project_memory(candidate.table, *capture_extent);
+                if (!bytes || bytes->values().size() != *capture_extent)
+                    continue;
+                const auto slots = materialization_service.resolve_switch_table_slots(
+                    input, functions, candidate, bytes->values(), instruction_locations);
+                if (!slots || !*slots || (**slots).slots.empty())
+                    continue;
+                ++inline_switch_table_slot_resolution_count;
+
+                // Validated table slots are control-flow evidence. Feed them back into bounded
+                // discovery so switches reached through an indirect case are found before gap
+                // recovery tries to decode their adjacent inline tables as instructions.
+                if (candidate.dispatch) {
+                    auto& targets = input.verified_dispatch_targets[*candidate.dispatch];
+                    const auto old_size = targets.size();
+                    targets.insert(targets.end(), (**slots).slots.begin(), (**slots).slots.end());
+                    std::ranges::sort(targets);
+                    targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+                    if (targets.size() != old_size) {
+                        discovered_dispatch_edges = true;
+                        inline_switch_table_dispatch_edge_count += targets.size() - old_size;
+                    }
+                }
+
+                const auto proven_table_bytes = (**slots).slots.size() * sizeof(std::uint32_t);
+                if (proven_table_bytes > std::numeric_limits<std::uint64_t>::max() - candidate.table.offset)
+                    continue;
+                const auto table_end_exclusive = candidate.table.offset + proven_table_bytes;
+                const bool intersects_layout_gap = std::ranges::any_of(instruction_gaps, [&](const auto& gap) {
+                    return gap.function_index == candidate.function_index && gap.start.space == candidate.table.space &&
+                           candidate.table.offset < gap.end_exclusive.offset && gap.start.offset < table_end_exclusive;
+                });
+                if (intersects_layout_gap && inline_switch_table_identities.emplace(
+                        candidate.function_index, candidate.table, table_end_exclusive).second) {
+                    proven_inline_switch_tables.push_back(
+                        {candidate.function_index, candidate.table, table_end_exclusive});
+                    ++inline_switch_table_candidate_count;
+                    inline_switch_table_byte_count += proven_table_bytes;
+                    if (inline_switch_table_event_count < masm::capture_limits.diagnostic_events) {
+                        const auto table_address = candidate.table.space.name() + ":0x" +
+                                                   std::format("{:x}", candidate.table.offset);
+                        const std::array fields{
+                            telemetry::Field{"recode.source.masm.table", table_address},
+                            telemetry::Field{"recode.source.masm.function_index",
+                                             static_cast<std::int64_t>(candidate.function_index)},
+                            telemetry::Field{"recode.source.masm.slot_count",
+                                             static_cast<std::int64_t>((**slots).slots.size())},
+                            telemetry::Field{"recode.source.masm.inline_bytes",
+                                             static_cast<std::int64_t>(proven_table_bytes)}};
+                        layout_span->event("switch_table_preserved_inline", fields);
+                        ++inline_switch_table_event_count;
+                    }
+                }
+            }
+
+            if (!discovered_dispatch_edges) {
+                // Validated table destinations can lead to basic blocks that Listing omitted. Decode only those
+                // exact addresses, and only when they fall in a known gap owned by this function. The bounded
+                // terminal capture temporarily augments the input so the ordinary switch recognizer can find a
+                // nested dispatch; these probe instructions are removed before final gap recovery emits the body.
+                std::size_t newly_probed_instruction_count{};
+                for (const auto& [dispatch, targets] : input.verified_dispatch_targets) {
+                    static_cast<void>(dispatch);
+                    for (const auto& target : targets) {
+                        if (attempted_dispatch_target_probes.contains(target))
+                            continue;
+                        const auto gap = std::ranges::find_if(instruction_gaps, [&](const auto& candidate) {
+                            return candidate.start.space == target.space &&
+                                   candidate.start.offset <= target.offset &&
+                                   target.offset < candidate.end_exclusive.offset;
+                        });
+                        if (gap == instruction_gaps.end())
+                            continue;
+                        attempted_dispatch_target_probes.emplace(target);
+                        if (gap->function_index >= input.functions.size() ||
+                            gap->function_index >= functions.size() ||
+                            instruction_locations.contains(target) ||
+                            std::ranges::any_of(proven_inline_switch_tables, [&](const auto& table) {
+                                return table.function_index == gap->function_index &&
+                                       table.start.space == target.space && table.start.offset <= target.offset &&
+                                       target.offset < table.end_exclusive;
+                            }))
+                            continue;
+                        if (inline_switch_table_gap_probe_target_count >= masm::capture_limits.instructions)
+                            fail_layout_recovery("Validated switch destinations exceeded the bounded MASM gap-probe budget.");
+                        ++inline_switch_table_gap_probe_target_count;
+
+                        const auto region = project_provider.memory_region_at(target);
+                        if (!region || !*region || !(**region).initialized || !(**region).permissions.executable ||
+                            !(**region).range.contains(target))
+                            continue;
+                        const auto probe = detail::capture_address_taken_code_target_listing(
+                            project_provider, target, **region, {}, std::nullopt, input.preferred_image_base);
+                        if (!probe || !probe->decoded || probe->rejected_decode || probe->records.empty())
+                            continue;
+
+                        std::vector<core::contracts::ListingQueryRecord> terminal_records;
+                        terminal_records.reserve(std::min(probe->records.size(),
+                            masm::capture_limits.address_taken_code_target_instructions));
+                        bool reached_terminal{};
+                        for (const auto& row : probe->records) {
+                            const auto& decoded = row.instruction;
+                            if (has_unknown_masm_instruction_text(decoded) || decoded.length == 0U ||
+                                decoded.length > 15U || decoded.length != decoded.bytes.size() ||
+                                decoded.key.address.space != target.space ||
+                                decoded.key.address.offset > std::numeric_limits<std::uint64_t>::max() -
+                                                                 decoded.length)
+                                break;
+                            const auto end_exclusive = decoded.key.address.offset + decoded.length;
+                            const bool owned = gap->start.space == target.space &&
+                                               gap->start.offset <= decoded.key.address.offset &&
+                                               end_exclusive <= gap->end_exclusive.offset;
+                            if (!owned)
+                                break;
+                            terminal_records.push_back(row);
+                            if (masm::classify_address_taken_code_target_flow(
+                                    decoded.flow.kind, decoded.flow.target.has_value(),
+                                    decoded.flow.has_fallthrough, decoded.mnemonic) ==
+                                masm::AddressTakenCodeTargetFlowDisposition::terminal) {
+                                reached_terminal = true;
+                                break;
+                            }
+                        }
+                        if (!reached_terminal || terminal_records.empty())
+                            continue;
+                        const auto& last = terminal_records.back().instruction;
+                        const core::Address probe_end{target.space,
+                            last.key.address.offset + last.length};
+                        auto validated_probe = materialization_service.capture_function_instruction_gap(
+                            terminal_records, target, probe_end,
+                            input.functions[gap->function_index].entity_id,
+                            masm::local_function_link_name(target, "switch-gap-probe"));
+                        if (!validated_probe)
+                            continue;
+
+                        // The validated prefix is one contiguous interval. Check it once against
+                        // existing instructions (including earlier probes), rather than comparing
+                        // every decoded row against every instruction in the function.
+                        auto& probe_owner = input.functions[gap->function_index];
+                        const bool overlaps_captured = std::ranges::any_of(
+                            probe_owner.instructions, [&](const auto& current) {
+                                if (current.address.space != target.space || current.bytes.empty() ||
+                                    current.address.offset > std::numeric_limits<std::uint64_t>::max() -
+                                                                 current.bytes.size())
+                                    return false;
+                                const auto current_end = current.address.offset + current.bytes.size();
+                                return current.address.offset < probe_end.offset && target.offset < current_end;
+                            });
+                        if (overlaps_captured)
+                            continue;
+
+                        // Probes are temporary, but still participate in CFG analysis and memory
+                        // consumption. Keep them within the same aggregate capture budget as
+                        // actual instructions. Exhausting a speculative budget does not prove
+                        // that the ordinary gap recovery will fail.
+                        const auto available_instructions = masm::capture_limits.instructions -
+                            std::min(instruction_count, masm::capture_limits.instructions);
+                        const auto available_bytes = masm::capture_limits.instruction_bytes -
+                            std::min(instruction_bytes, masm::capture_limits.instruction_bytes);
+                        const auto probe_bytes = static_cast<std::size_t>(probe_end.offset - target.offset);
+                        if (validated_probe->function.instructions.size() > available_instructions -
+                                std::min(inline_switch_table_gap_probe_instruction_count, available_instructions) ||
+                            probe_bytes > available_bytes - std::min(probed_instruction_bytes, available_bytes))
+                            continue;
+                        probed_instruction_bytes += probe_bytes;
+
+                        // Reuse the validated conversion, including its direct-flow classification.
+                        // An indirect JMP/CALL may carry a decoded memory operand address; that is
+                        // not an executable CFG destination and must not become branch_target.
+                        const auto& owner = functions[gap->function_index];
+                        for (auto& converted : validated_probe->function.instructions) {
+                            if (converted.branch_target) {
+                                const auto& branch_target = *converted.branch_target;
+                                const bool in_runtime_interval = std::ranges::any_of(
+                                    probe_owner.runtime_code_intervals,
+                                    [&](const auto& interval) {
+                                        return interval.begin.space == branch_target.space &&
+                                               interval.end_exclusive.space == branch_target.space &&
+                                               interval.begin.offset <= branch_target.offset &&
+                                               branch_target.offset < interval.end_exclusive.offset;
+                                    });
+                                if (!owner.body.contains(branch_target) &&
+                                    !instruction_locations.contains(branch_target) && !in_runtime_interval)
+                                    converted.branch_target.reset();
+                            }
+                            probed_instruction_addresses.emplace(gap->function_index, converted.address);
+                            probe_owner.instructions.push_back(std::move(converted));
+                            ++inline_switch_table_gap_probe_instruction_count;
+                            ++newly_probed_instruction_count;
+                        }
+                        if (inline_switch_table_gap_probe_event_count < masm::capture_limits.diagnostic_events) {
+                            const auto target_address = target.space.name() + ":0x" +
+                                                        std::format("{:x}", target.offset);
+                            const std::array fields{
+                                telemetry::Field{"recode.source.masm.target", target_address},
+                                telemetry::Field{"recode.source.masm.function_index",
+                                                 static_cast<std::int64_t>(gap->function_index)},
+                                telemetry::Field{"recode.source.masm.instruction_count",
+                                                 static_cast<std::int64_t>(terminal_records.size())}};
+                            layout_span->event("switch_dispatch_gap_target_probed", fields);
+                            ++inline_switch_table_gap_probe_event_count;
+                        }
+                    }
+                }
+
+                dispatch_target_gap_probe_pass_completed = true;
+                if (newly_probed_instruction_count == 0U)
+                    break;
+                materialization_service.order_captured_instructions(input, instruction_locations);
+                switch_candidates = materialization_service.discover_unseen_switch_table_dispatches(
+                    input, instruction_locations, references_by_address, discovered_dispatches);
+                inline_switch_table_gap_probe_candidate_count += switch_candidates.size();
+                if (switch_candidates.empty())
+                    break;
+                continue;
+            }
+            switch_candidates = materialization_service.discover_unseen_switch_table_dispatches(
+                input, instruction_locations, references_by_address, discovered_dispatches);
+            dispatch_target_gap_probe_pass_completed = false;
+        }
+
+        if (!probed_instruction_addresses.empty()) {
+            // Remove all speculative rows in one pass per function, preserving the
+            // original captured rows even when many probe destinations share an owner.
+            for (std::size_t function_index{}; function_index < input.functions.size(); ++function_index) {
+                auto& instructions = input.functions[function_index].instructions;
+                std::erase_if(instructions, [&](const auto& instruction) {
+                    return probed_instruction_addresses.contains({function_index, instruction.address});
+                });
+            }
+            materialization_service.order_captured_instructions(input, instruction_locations);
+        }
+    }
+    std::vector<core::MemoryRegion> cached_executable_regions;
+    // A PE runtime-function range may contain a selected switch/data table after a RET.
+    // Preserve those proven data extents in-place, and ask the decoder to handle only the
+    // remaining executable bytes. This keeps runtime offsets stable without treating data
+    // as instructions or adding address-specific exceptions.
+    for (const auto& gap : instruction_gaps) {
+        if (gap.function_index >= input.functions.size() || gap.start.space != gap.end_exclusive.space ||
+            gap.start.offset >= gap.end_exclusive.offset)
+            fail_layout_recovery("A captured MASM instruction gap has invalid function or address bounds.");
+        const auto gap_bytes = static_cast<std::size_t>(gap.end_exclusive.offset - gap.start.offset);
+        if (gap_bytes > masm::capture_limits.code_gap_bytes)
+            continue; // The ordinary bounded decoder reports the relevant size error below.
+        const core::AddressRange gap_range{gap.start,
+            {gap.start.space, gap.end_exclusive.offset - 1U}};
+        std::vector<core::DataObject> data_objects;
+        std::set<std::string, std::less<>> data_object_ids;
+        const auto append_unique_data_objects = [&](std::span<const core::DataObject> objects) {
+            for (const auto& object : objects)
+                if (data_object_ids.emplace(object.id.value()).second)
+                    data_objects.push_back(object);
+        };
+        const std::array first_address{gap.start};
+        const auto covering = project_provider.data_objects_covering_addresses(first_address);
+        if (!covering)
+            fail_layout_recovery("Unable to query selected data covering MASM gap at " +
+                                 gap.start.space.name() + ":0x" + std::format("{:x}", gap.start.offset) +
+                                 ": " + covering.error().message);
+        append_unique_data_objects(*covering);
+
+        std::optional<core::Address> cursor;
+        constexpr std::size_t data_object_page_size{512U};
+        for (;;) {
+            const auto page = project_provider.data_objects_in_range_page(gap_range, cursor, data_object_page_size);
+            if (!page)
+                fail_layout_recovery("Unable to page selected data roots in MASM gap at " +
+                                     gap.start.space.name() + ":0x" + std::format("{:x}", gap.start.offset) +
+                                     ": " + page.error().message);
+            append_unique_data_objects(page->objects);
+            if (data_objects.size() > gap_bytes)
+                fail_layout_recovery("Selected data roots exceed the bounded byte-sized MASM gap candidate count.");
+            if (!page->has_more)
+                break;
+            if (!page->next_cursor || (cursor && *page->next_cursor <= *cursor))
+                fail_layout_recovery("Selected data root pagination did not advance within the MASM gap.");
+            cursor = page->next_cursor;
+        }
+
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> selected_data_ranges;
+        const auto gap_last = gap.end_exclusive.offset - 1U;
+        for (const auto& object : data_objects) {
+            if (object.range.start.space != gap.start.space || object.range.end.space != gap.start.space ||
+                object.range.start.offset > gap_last || object.range.end.offset < gap.start.offset)
+                continue;
+            const auto begin = std::max(gap.start.offset, object.range.start.offset);
+            const auto end_exclusive = object.range.end.offset >= gap_last
+                ? gap.end_exclusive.offset : object.range.end.offset + 1U;
+            if (begin < end_exclusive)
+                selected_data_ranges.emplace_back(begin, end_exclusive);
+        }
+        for (const auto& table : proven_inline_switch_tables) {
+            if (table.function_index != gap.function_index || table.start.space != gap.start.space ||
+                table.start.offset >= gap.end_exclusive.offset || gap.start.offset >= table.end_exclusive)
+                continue;
+            selected_data_ranges.emplace_back(std::max(gap.start.offset, table.start.offset),
+                std::min(gap.end_exclusive.offset, table.end_exclusive));
+        }
+        for (const auto& read : guarded_executable_read_ranges) {
+            if (read.function_index != gap.function_index || read.target.space != gap.start.space ||
+                read.target.offset < gap.start.offset || read.target.offset >= gap.end_exclusive.offset ||
+                read.byte_count > gap.end_exclusive.offset - read.target.offset)
+                continue;
+            selected_data_ranges.emplace_back(read.target.offset, read.target.offset + read.byte_count);
+            ++inline_guarded_read_range_count;
+            inline_guarded_read_byte_count += read.byte_count;
+        }
+        std::ranges::sort(selected_data_ranges);
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> merged_data_ranges;
+        for (const auto& range : selected_data_ranges) {
+            if (!merged_data_ranges.empty() && range.first <= merged_data_ranges.back().second)
+                merged_data_ranges.back().second = std::max(merged_data_ranges.back().second, range.second);
+            else
+                merged_data_ranges.push_back(range);
+        }
+        for (const auto& [begin, end_exclusive] : merged_data_ranges) {
+            const auto byte_count = static_cast<std::size_t>(end_exclusive - begin);
+            if (byte_count > masm::capture_limits.read_only_data_bytes -
+                                 std::min(layout_inline_data_byte_count,
+                                          masm::capture_limits.read_only_data_bytes))
+                fail_layout_recovery("Embedded selected data exceeds the per-file MASM inline-data byte budget.");
+            const auto address = core::Address{gap.start.space, begin};
+            const auto bytes = project_provider.read_project_memory(address, byte_count);
+            if (!bytes || bytes->values().size() != byte_count)
+                fail_layout_recovery("Unable to capture bytes for selected data embedded in executable MASM range at " +
+                                     address.space.name() + ":0x" + std::format("{:x}", address.offset) +
+                                     (bytes ? "." : ": " + bytes.error().message));
+            const auto values = bytes->values();
+            input.functions[gap.function_index].embedded_data.push_back(
+                {address, std::vector<std::uint8_t>{values.begin(), values.end()}});
+            layout_inline_data_byte_count += byte_count;
+            ++layout_inline_data_range_count;
+        }
+    }
+    instruction_gaps = materialization_service.find_instruction_gaps(input, functions);
+    std::vector<masm::InstructionGap> remaining_gaps;
+    for (const auto& gap : instruction_gaps) {
+        if (!remaining_gaps.empty() && remaining_gaps.back().function_index == gap.function_index &&
+            remaining_gaps.back().start.space == gap.start.space &&
+            gap.start.offset <= remaining_gaps.back().end_exclusive.offset) {
+            remaining_gaps.back().end_exclusive.offset =
+                std::max(remaining_gaps.back().end_exclusive.offset, gap.end_exclusive.offset);
+        } else {
+            remaining_gaps.push_back(gap);
+        }
+    }
+    instruction_gaps = std::move(remaining_gaps);
+    layout_span->attribute("recode.source.masm.inline_data_range_count",
+                           static_cast<std::int64_t>(layout_inline_data_range_count));
+    layout_span->attribute("recode.source.masm.inline_data_bytes",
+                           static_cast<std::int64_t>(layout_inline_data_byte_count));
+    layout_span->attribute("recode.source.masm.guarded_executable_read_candidate_count",
+                           static_cast<std::int64_t>(guarded_executable_read_ranges.size()));
+    layout_span->attribute("recode.source.masm.guarded_executable_read_inline_count",
+                           static_cast<std::int64_t>(inline_guarded_read_range_count));
+    layout_span->attribute("recode.source.masm.guarded_executable_read_inline_bytes",
+                           static_cast<std::int64_t>(inline_guarded_read_byte_count));
+    layout_span->attribute("recode.source.masm.inline_switch_table_count",
+                           static_cast<std::int64_t>(inline_switch_table_candidate_count));
+    layout_span->attribute("recode.source.masm.inline_switch_table_bytes",
+                           static_cast<std::int64_t>(inline_switch_table_byte_count));
+    layout_span->attribute("recode.source.masm.inline_switch_table_discovery_count",
+                           static_cast<std::int64_t>(inline_switch_table_discovery_count));
+    layout_span->attribute("recode.source.masm.inline_switch_table_discovery_scan_count",
+                           static_cast<std::int64_t>(inline_switch_table_discovery_scan_count));
+    layout_span->attribute("recode.source.masm.inline_switch_table_slot_resolution_count",
+                           static_cast<std::int64_t>(inline_switch_table_slot_resolution_count));
+    layout_span->attribute("recode.source.masm.inline_switch_table_dispatch_edge_count",
+                           static_cast<std::int64_t>(inline_switch_table_dispatch_edge_count));
+    layout_span->attribute("recode.source.masm.inline_switch_table_gap_probe_target_count",
+                           static_cast<std::int64_t>(inline_switch_table_gap_probe_target_count));
+    layout_span->attribute("recode.source.masm.inline_switch_table_gap_probe_instruction_count",
+                           static_cast<std::int64_t>(inline_switch_table_gap_probe_instruction_count));
+    layout_span->attribute("recode.source.masm.inline_switch_table_gap_probe_candidate_count",
+                           static_cast<std::int64_t>(inline_switch_table_gap_probe_candidate_count));
     for (const auto& gap : instruction_gaps) {
         if (gap.function_index >= input.functions.size() || gap.function_index >= functions.size() ||
             gap.start.space != gap.end_exclusive.space || gap.start.offset >= gap.end_exclusive.offset)
@@ -759,10 +1319,39 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             fail_layout_recovery("Unable to decode the original executable bytes in MASM instruction gap at " +
                                  gap.start.space.name() + ":0x" + std::format("{:x}", gap.start.offset) +
                                  ": " + decoded_gap.error().message);
-        if (!decoded_gap->decoded || decoded_gap->rejected_decode)
+        if (!decoded_gap->decoded || decoded_gap->rejected_decode) {
+            const auto failure_address = decoded_gap->decode_failure_address
+                ? decoded_gap->decode_failure_address->space.name() + ":0x" +
+                      std::format("{:x}", decoded_gap->decode_failure_address->offset)
+                : std::string{"none"};
+            const std::array fields{
+                telemetry::Field{"recode.source.masm.function",
+                                 input.functions[gap.function_index].entity_id},
+                telemetry::Field{"recode.source.masm.gap_start",
+                                 gap.start.space.name() + ":0x" + std::format("{:x}", gap.start.offset)},
+                telemetry::Field{"recode.source.masm.gap_end_exclusive",
+                                 gap.end_exclusive.space.name() + ":0x" +
+                                     std::format("{:x}", gap.end_exclusive.offset)},
+                telemetry::Field{"recode.source.masm.gap_bytes", static_cast<std::int64_t>(gap_bytes)},
+                telemetry::Field{"recode.source.masm.decoded_instruction_count",
+                                 static_cast<std::int64_t>(decoded_gap->records.size())},
+                telemetry::Field{"recode.source.masm.decode_failure_address", failure_address},
+                telemetry::Field{"recode.source.masm.decode_failure_reason", decoded_gap->decode_failure_reason},
+                telemetry::Field{"recode.source.masm.switch_dispatch_count",
+                                 static_cast<std::int64_t>(inline_switch_table_discovery_count)},
+                telemetry::Field{"recode.source.masm.switch_slot_resolution_count",
+                                 static_cast<std::int64_t>(inline_switch_table_slot_resolution_count)},
+                telemetry::Field{"recode.source.masm.inline_switch_table_count",
+                                 static_cast<std::int64_t>(inline_switch_table_candidate_count)}};
+            layout_span->event("instruction_gap_decode_rejected", fields);
             fail_layout_recovery("Cannot preserve MASM instruction layout because executable bytes at " +
                                  gap.start.space.name() + ":0x" + std::format("{:x}", gap.start.offset) +
-                                 " do not decode completely to the next captured instruction.");
+                                 " do not decode completely to the next captured instruction (gap ends at " +
+                                 gap.end_exclusive.space.name() + ":0x" +
+                                 std::format("{:x}", gap.end_exclusive.offset) + ", decoded " +
+                                 std::to_string(decoded_gap->records.size()) + " instructions; failure at " +
+                                 failure_address + ", reason: " + decoded_gap->decode_failure_reason + ").");
+        }
         const auto validated_gap = materialization_service.capture_function_instruction_gap(
             decoded_gap->records, gap.start, gap.end_exclusive,
             "masm.instruction_layout_gap." + gap.start.space.name() + ":" +
@@ -824,7 +1413,13 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                            static_cast<std::int64_t>(layout_gap_byte_count));
     layout_span->attribute("recode.source.masm.gap_recovered_instruction_count",
                            static_cast<std::int64_t>(layout_gap_instruction_count));
-    layout_span->result(instruction_gaps.empty() ? "no_instruction_gaps" : "instruction_gaps_decoded");
+    layout_span->attribute("recode.source.masm.inline_data_range_count",
+                           static_cast<std::int64_t>(layout_inline_data_range_count));
+    layout_span->attribute("recode.source.masm.inline_data_bytes",
+                           static_cast<std::int64_t>(layout_inline_data_byte_count));
+    layout_span->result(instruction_gaps.empty()
+        ? (layout_inline_data_range_count == 0U ? "no_instruction_gaps" : "inline_data_preserved")
+        : "instruction_gaps_decoded");
     layout_span.reset();
     instruction_capture_span->attribute("recode.source.masm.function_count", static_cast<std::int64_t>(functions.size()));
     instruction_capture_span->attribute("recode.source.masm.body_range_count",
@@ -879,12 +1474,35 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     linker_identity_span->result("function_identities_built");
     linker_identity_span.reset();
 
-    auto reference_capture = recode::runtime::source_materialization::capture_masm_references(
-        query, reference_addresses, source_file.relative_path);
-    if (!reference_capture)
-        throw RpcError{-32001, "Unable to capture bounded MASM references: " + reference_capture.error().message};
-    references_by_address = std::move(reference_capture->references_by_address);
-    auto reference_target_ids = std::move(reference_capture->target_entity_ids);
+    std::ranges::sort(reference_addresses);
+    reference_addresses.erase(std::unique(reference_addresses.begin(), reference_addresses.end()),
+                              reference_addresses.end());
+    std::vector<core::Address> supplemental_reference_addresses;
+    std::ranges::set_difference(reference_addresses, initially_captured_reference_addresses,
+                                std::back_inserter(supplemental_reference_addresses));
+    std::size_t supplemental_reference_count{};
+    if (!supplemental_reference_addresses.empty()) {
+        const auto supplemental_capture = recode::runtime::source_materialization::capture_masm_references(
+            query, supplemental_reference_addresses, source_file.relative_path);
+        if (!supplemental_capture)
+            throw RpcError{-32001, "Unable to capture bounded references in recovered MASM instructions: " +
+                                       supplemental_capture.error().message};
+        supplemental_reference_count = supplemental_capture->reference_count;
+        if (initial_reference_capture->reference_count > masm::capture_limits.references -
+                std::min(supplemental_reference_count, masm::capture_limits.references))
+            throw RpcError{-32001, "Recovered MASM instructions exceed the per-file reference budget"};
+        for (auto& [source, references] : supplemental_capture->references_by_address) {
+            auto& destination = references_by_address[source];
+            for (auto& reference : references)
+                if (std::ranges::none_of(destination, [&](const auto& existing) {
+                        return existing.target == reference.target && existing.kind == reference.kind &&
+                               existing.operand_index == reference.operand_index;
+                    }))
+                    destination.push_back(std::move(reference));
+        }
+        reference_target_ids.insert(reference_target_ids.end(), supplemental_capture->target_entity_ids.begin(),
+                                    supplemental_capture->target_entity_ids.end());
+    }
     for (auto& reference : recovered_layout_references) {
         auto& destination = references_by_address[reference.source];
         if (std::ranges::none_of(destination, [&](const core::Reference& existing) {
@@ -914,7 +1532,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         return targets;
     };
     static_cast<void>(append_direct_branch_references(input.functions));
-    std::size_t captured_references = reference_capture->reference_count + recovered_layout_references.size() +
+    std::size_t captured_references = initial_reference_capture->reference_count + supplemental_reference_count +
+                                      recovered_layout_references.size() +
                                       synthesized_direct_branch_reference_count;
 
     // Imported and analyzed references often store only a target address. Resolve those addresses through the
@@ -982,37 +1601,15 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         ++switch_table_diagnostic_event_count;
     };
 
-    /// Resolves a bounded batch of capture bases and embedded-reference targets to their mapped regions.
-    std::vector<core::MemoryRegion> section_region_catalog;
-    const auto capture_regions = [&](std::span<const core::Address> addresses) {
-        std::map<core::AddressSpaceId, std::vector<core::Address>> by_space;
-        for (const auto& address : addresses)
-            by_space[address.space].push_back(address);
-        std::map<core::Address, core::MemoryRegion> mapped;
-        for (const auto& [space, selected_addresses] : by_space) {
-            const auto [first, last] = std::ranges::minmax_element(selected_addresses);
-            const auto regions = project_provider.memory_regions_in_range(core::AddressRange{*first, *last}, 512U);
-            if (!regions)
-                throw RpcError{-32001, "Unable to resolve MASM reference memory regions: " + regions.error().message};
-            for (const auto& region : *regions)
-                if (std::ranges::none_of(section_region_catalog, [&](const core::MemoryRegion& captured) {
-                        return captured.id == region.id;
-                    }))
-                    section_region_catalog.push_back(region);
-            for (const auto& address : selected_addresses) {
-                const auto selected = std::ranges::find_if(*regions, [&](const core::MemoryRegion& region) {
-                    return region.range.contains(address);
-                });
-                if (selected != regions->end())
-                    mapped.emplace(address, *selected);
-            }
-            static_cast<void>(space);
-        }
-        return mapped;
-    };
     auto region_addresses = reference_target_addresses;
     region_addresses.insert(region_addresses.end(), switch_starts.begin(), switch_starts.end());
-    auto target_memory_regions = capture_regions(region_addresses);
+    std::ranges::sort(region_addresses);
+    region_addresses.erase(std::unique(region_addresses.begin(), region_addresses.end()), region_addresses.end());
+    std::erase_if(region_addresses, [&](const core::Address& address) {
+        return target_memory_regions.contains(address);
+    });
+    auto additional_memory_regions = capture_regions(region_addresses);
+    target_memory_regions.merge(additional_memory_regions);
     std::map<core::Address, std::string> address_taken_code_entity_ids;
     std::size_t supplemental_switch_instruction_count{};
     std::size_t switch_table_read_count{};
@@ -2625,6 +3222,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     render_span.attribute("recode.source.masm.instruction_count", static_cast<std::int64_t>(instruction_count));
     render_span.attribute("recode.source.masm.read_only_range_count",
                           static_cast<std::int64_t>(input.read_only_data.size()));
+    // Unwind metadata is kept in a separate data object, so the code companion enforces
+    // original prolog instruction offsets after recovering complete runtime intervals.
     const auto output = materialization_service.materialize(input);
     if (!output)
         throw RpcError{-32001, "Unable to render MASM companion: " + output.error().message};

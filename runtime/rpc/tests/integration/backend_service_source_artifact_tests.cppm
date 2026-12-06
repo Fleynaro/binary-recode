@@ -595,10 +595,13 @@ TEST_F(BackendServiceIntegrationTest, MasmCallRefreshesCalledFunctionCompanions)
 
     const auto callee_assembly = read_companion(callee_id);
     const auto caller_assembly = read_companion(caller_id);
-    const auto public_position = callee_assembly.find("PUBLIC ");
-    ASSERT_NE(public_position, std::string::npos) << callee_assembly;
-    const auto symbol_start = public_position + std::string_view{"PUBLIC "}.size();
-    const auto identity = callee_assembly.substr(symbol_start, callee_assembly.find('\n', symbol_start) - symbol_start);
+    // A companion may publish code-start/code-end boundary symbols before the function symbol.
+    // The procedure label identifies the function itself without depending on PUBLIC ordering.
+    const auto proc_position = callee_assembly.find(" PROC\n");
+    ASSERT_NE(proc_position, std::string::npos) << callee_assembly;
+    const auto preceding_newline = callee_assembly.rfind('\n', proc_position);
+    const auto symbol_start = preceding_newline == std::string::npos ? 0U : preceding_newline + 1U;
+    const auto identity = callee_assembly.substr(symbol_start, proc_position - symbol_start);
     EXPECT_NE(caller_assembly.find("EXTERN " + identity + ":PROC\n"), std::string::npos) << caller_assembly;
     EXPECT_NE(caller_assembly.find("CALL " + identity + '\n'), std::string::npos) << caller_assembly;
 }
