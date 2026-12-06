@@ -410,20 +410,15 @@ struct DataSectionFunctionTarget final {
     std::string entity_id;
 };
 
-/// Returns the function-entry-relative addend for an address exactly one byte past any owned body range.
-/// The function's inclusive final instruction/data byte remains part of its body; only the immediate successor is
-/// recognized as a boundary address. Other nearby executable addresses are not attributed to the function.
-[[nodiscard]] inline std::optional<std::uint64_t> function_body_end_boundary_addend(
+/// Exclusive ends are properties of owned ranges, not of the position of the function entry.
+/// A cold range can precede the entry in the original image. Do not subtract the entry here.
+[[nodiscard]] inline bool is_function_body_end_boundary(
     const core::FunctionSnapshot& function, const core::Address& target) noexcept {
-    if (target.space != function.key.entry.space || target.offset <= function.key.entry.offset)
-        return std::nullopt;
-    const auto previous_offset = target.offset - 1U;
-    const bool follows_body_range = std::ranges::any_of(function.body.ranges(), [&](const core::AddressRange& range) {
-        return range.end.space == target.space && range.end.offset == previous_offset;
+    if (target.space != function.key.entry.space || target.offset == 0U)
+        return false;
+    return std::ranges::any_of(function.body.ranges(), [&](const core::AddressRange& range) {
+        return range.end.space == target.space && range.end.offset == target.offset - 1U;
     });
-    if (!follows_body_range)
-        return std::nullopt;
-    return target.offset - function.key.entry.offset;
 }
 
 /// A code-end symbol belongs to a particular emitted function, not to a numerical address alone.
@@ -451,7 +446,7 @@ struct DataSectionFunctionTarget final {
 /// The renderer defines the symbol immediately after the last instruction of that owned range.
 [[nodiscard]] inline std::optional<ResolvedReference> resolve_function_body_end_reference(
     const core::FunctionSnapshot& function, const core::Address& target, std::string_view function_link_name) {
-    if (function_link_name.empty() || !function_body_end_boundary_addend(function, target))
+    if (function_link_name.empty() || !is_function_body_end_boundary(function, target))
         return std::nullopt;
     return ResolvedReference{target, ReferenceKind::function,
         std::format("Exclusive code end of {} at 0x{:X}", function.name, target.offset),

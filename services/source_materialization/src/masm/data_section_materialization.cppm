@@ -580,7 +580,6 @@ private:
     bool valid_{};
 };
 
-/// One PE resource data-directory field that stores an image-relative target RVA.
 /// One DWORD from an AMD64 IMAGE_RUNTIME_FUNCTION_ENTRY. EndAddress carries the
 /// corresponding BeginAddress, because its original numerical value may equal another entry.
 struct RuntimeFunctionRvaField final {
@@ -646,6 +645,7 @@ capture_runtime_function_rva_fields(std::uint64_t directory_size, std::uint32_t 
     return fields;
 }
 
+/// One PE resource data-directory field that stores an image-relative target RVA.
 struct ResourceDataRvaField final {
     std::uint32_t field_offset{};
     std::uint32_t target_rva{};

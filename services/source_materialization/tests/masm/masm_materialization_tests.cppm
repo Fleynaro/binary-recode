@@ -4044,7 +4044,7 @@ TEST(MasmMaterializationService, CapturesAddressTakenBodiesWithinTheBoundedInstr
     EXPECT_EQ(captured->function.instructions.back().address.offset, first.offset + 80U);
 }
 
-TEST(MasmReferenceResolver, ResolvesExactlyOnePastFunctionBodyAsAnEntryRelativeAddend) {
+TEST(MasmReferenceResolver, ResolvesExclusiveBodyRangeEndsWithoutEntryRelativeOffsets) {
     const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
     const core::Address body_end{entry.space, 0x14000102FU};
     core::FunctionSnapshot function;
@@ -4052,12 +4052,11 @@ TEST(MasmReferenceResolver, ResolvesExactlyOnePastFunctionBodyAsAnEntryRelativeA
     function.key.entry = entry;
     function.body.add({entry, body_end});
 
-    EXPECT_EQ(masm::function_body_end_boundary_addend(
-                  function, {entry.space, body_end.offset + 1U}),
-              std::optional<std::uint64_t>{0x30U});
-    EXPECT_FALSE(masm::function_body_end_boundary_addend(function, body_end));
-    EXPECT_FALSE(masm::function_body_end_boundary_addend(function, {entry.space, body_end.offset + 2U}));
-    EXPECT_FALSE(masm::function_body_end_boundary_addend(
+    EXPECT_TRUE(masm::is_function_body_end_boundary(
+                  function, {entry.space, body_end.offset + 1U}));
+    EXPECT_FALSE(masm::is_function_body_end_boundary(function, body_end));
+    EXPECT_FALSE(masm::is_function_body_end_boundary(function, {entry.space, body_end.offset + 2U}));
+    EXPECT_FALSE(masm::is_function_body_end_boundary(
         function, {core::AddressSpaceId{"other"}, body_end.offset + 1U}));
     const core::Address boundary{entry.space, body_end.offset + 1U};
     const auto resolved = masm::resolve_function_body_end_reference(function, boundary, "?fn@@YAXXZ");
@@ -4066,6 +4065,19 @@ TEST(MasmReferenceResolver, ResolvesExactlyOnePastFunctionBodyAsAnEntryRelativeA
     EXPECT_EQ(resolved->link_name, masm::function_code_end_link_name("?fn@@YAXXZ", boundary));
     EXPECT_NE(resolved->link_name, masm::function_code_end_link_name("?other@@YAXXZ", boundary));
     EXPECT_FALSE(masm::resolve_function_body_end_reference(function, body_end, "?fn@@YAXXZ"));
+
+    // A split function may own an earlier cold fragment. Its exclusive end must be
+    // named independently, without unsigned subtraction from the main entry.
+    const core::Address cold_begin{entry.space, entry.offset - 0x100U};
+    const core::Address cold_end{entry.space, cold_begin.offset + 0x20U};
+    function.body.add({cold_begin, {entry.space, cold_end.offset - 1U}});
+    EXPECT_TRUE(masm::is_function_body_end_boundary(function, cold_end));
+    EXPECT_TRUE(masm::owns_runtime_function_end(function, cold_begin, cold_end));
+    EXPECT_FALSE(masm::owns_runtime_function_end(function, cold_begin, boundary));
+    const auto cold = masm::resolve_function_body_end_reference(function, cold_end, "?fn@@YAXXZ");
+    ASSERT_TRUE(cold);
+    EXPECT_EQ(cold->addend, 0U);
+    EXPECT_NE(cold->link_name, resolved->link_name);
 }
 
 TEST(MasmMaterializationService, RejectsAddressTakenCodeWithoutAContiguousTerminalBody) {

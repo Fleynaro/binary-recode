@@ -1017,6 +1017,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
     // table end or runtime boundary marker. Query the preceding byte through the same bounded containment index,
     // then accept the owner only when the shared MASM policy confirms an exact body-end boundary.
     std::map<core::Address, core::Address> function_end_target_by_predecessor;
+    std::set<core::Address> ordinary_end_targets;
     for (const auto& target : reference_targets) {
         if (target.offset == 0U || functions_by_entry.contains(target) ||
             containing_functions_by_target.contains(target))
@@ -1024,6 +1025,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
         auto predecessor = target;
         --predecessor.offset;
         function_end_target_by_predecessor.emplace(predecessor, target);
+        ordinary_end_targets.emplace(target);
     }
     // EndAddress can coincide with the next function's entry. Keep its owner separate from
     // ordinary address lookup and use the preceding byte plus BeginAddress to identify it.
@@ -1054,7 +1056,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
                 continue;
             const auto target = function_end_target_by_predecessor.find(batch[owner.address_index]);
             if (target == function_end_target_by_predecessor.end() ||
-                !masm::function_body_end_boundary_addend(owner.function, target->second))
+                !masm::is_function_body_end_boundary(owner.function, target->second))
                 continue;
             if (const auto fields = runtime_end_fields.find(target->second); fields != runtime_end_fields.end())
                 for (const auto& [source_offset, begin] : fields->second) {
@@ -1068,10 +1070,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
                 }
             // Ordinary pointers retain exact-entry precedence; only an EndAddress field may
             // refer to the preceding range when that address is also a function entry.
-            if (functions_by_entry.contains(target->second) ||
-                (containing_functions_by_target.contains(target->second) &&
-                 !masm::function_body_end_boundary_addend(containing_functions_by_target.at(target->second).front(),
-                                                         target->second)))
+            if (!ordinary_end_targets.contains(target->second))
                 continue;
             auto& candidates = containing_functions_by_target[target->second];
             if (std::ranges::none_of(candidates, [&](const auto& candidate) {
@@ -1539,8 +1538,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
             continue;
         const auto& owner = owners.front();
         const auto linkage = interior_function_linkages.find(owner.key.entity.value());
-        if (linkage == interior_function_linkages.end() || target.space != owner.key.entry.space ||
-            target.offset < owner.key.entry.offset)
+        if (linkage == interior_function_linkages.end() || target.space != owner.key.entry.space)
             continue;
         // An exclusive code end is an independent linker symbol. Using the old entry-relative
         // length here would corrupt runtime-function ranges when MASM relaxes a branch.
@@ -1548,7 +1546,9 @@ BackendSourceRpcService::regenerate_masm_data_section(
                 owner, target, linkage->second.link_name)) {
             function_targets.push_back({target, false, owner.namespace_name, boundary->link_name,
                                         boundary->display_name, 0U, owner.key.entity.value()});
-        } else {
+        } else if (target.offset >= owner.key.entry.offset) {
+            // Legacy interior references still need their own emitted instruction labels. Until
+            // that stage, at least do not manufacture an unsigned addend for a preceding range.
             function_targets.push_back({target, false, owner.namespace_name, linkage->second.link_name,
                                         linkage->second.qualified_name, target.offset - owner.key.entry.offset,
                                         owner.key.entity.value()});
