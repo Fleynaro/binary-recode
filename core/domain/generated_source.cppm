@@ -44,8 +44,8 @@ struct GeneratedSourceFile final {
     std::string sort_key{"name"};
     /// Whether namespaces are rendered in contiguous grouped blocks.
     bool group_by_namespace{};
-    /// Whether an implementation file has a generated MASM companion. Unset follows the per-kind default:
-    /// enabled for `.cpp` and disabled for `.h`.
+    /// Whether an implementation file has a generated MASM companion. Populated files need a function-definition
+    /// member; unset keeps the `.cpp` default enabled until membership is known and disables it for `.h` files.
     std::optional<bool> generate_masm;
     /// Explicit order of namespace blocks when present; unlisted namespaces use lexical order.
     std::vector<std::string> namespace_order;
@@ -62,9 +62,19 @@ struct GeneratedSourceFile final {
     return {"generated-source:" + std::string{relative_path}};
 }
 
-/// Resolves the default MASM-companion setting for one generated source file.
+/// Resolves whether a generated implementation has a MASM companion.
 [[nodiscard]] inline bool generated_source_file_generates_masm(const GeneratedSourceFile& file) noexcept {
-    return file.generate_masm.value_or(file.kind == GeneratedSourceFileKind::implementation);
+    if (file.kind != GeneratedSourceFileKind::implementation)
+        return false;
+    const bool has_function_definition = std::ranges::any_of(file.members, [](const GeneratedSourceFileMember& member) {
+        return member.entity_kind == GeneratedSourceEntityKind::function &&
+               member.role == GeneratedSourceEntityRole::definition;
+    });
+    // Empty membership is also used while a function file is being prepared. Preserve its enabled default until
+    // membership is known; a populated globals-only implementation never receives a MASM companion.
+    if (!has_function_definition && !file.members.empty())
+        return false;
+    return file.generate_masm.value_or(true);
 }
 
 /// Maps one global declaration header to its default implementation path.

@@ -180,9 +180,13 @@ TEST_F(BackendServiceIntegrationTest, GenericSourceFileSharesTypeFunctionAndGlob
         "source/file/get", object({{"relativePath", definition_path}}));
     EXPECT_EQ(default_definition.at("fileId").string(), "generated-source:" + definition_path);
     EXPECT_EQ(default_definition.at("kind").string(), "implementation");
-    EXPECT_TRUE(default_definition.at("generateMasm").boolean());
+    EXPECT_FALSE(default_definition.at("generateMasm").boolean());
     EXPECT_TRUE(source_file_has_member(default_definition, "global", global_id, "definition"))
         << default_definition.stringify();
+    auto global_definition_assembly_path = std::filesystem::path{definition_path};
+    global_definition_assembly_path.replace_extension(".asm");
+    EXPECT_FALSE(std::filesystem::exists(project_root_ / "recode" / global_definition_assembly_path))
+        << "A globals-only .cpp must not publish an empty MASM companion";
     const auto default_definition_map = service().handle(
         "source/map", object({{"documentPath", (project_root_ / "recode" / definition_path).string()},
                                {"generatedFileRelativePath", definition_path}}));
