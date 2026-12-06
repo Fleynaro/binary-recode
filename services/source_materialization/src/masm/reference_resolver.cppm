@@ -550,7 +550,7 @@ struct DataSectionReferencePlan final {
                                                          "Mandatory MASM relocation exceeds its section"));
             if (ambiguous || !first.target || first.external) {
                 plan.unresolved_fields.push_back({source_offset, mandatory_width,
-                    "Conflicting or missing mandatory PE relocation target"});
+                    "Conflicting or missing mandatory PE relocation target", first.target_entity, true});
                 cursor = group_end;
                 continue;
             }
@@ -590,7 +590,7 @@ struct DataSectionReferencePlan final {
                 if (!encoding->has_value()) {
                     if (first.required_encoding)
                         plan.unresolved_fields.push_back({source_offset, first.required_encoding->width,
-                            "Mandatory PE relocation does not match its encoded bytes", first.target_entity});
+                            "Mandatory PE relocation does not match its encoded bytes", first.target_entity, true});
                     cursor = group_end;
                     continue;
                 }
@@ -610,13 +610,14 @@ struct DataSectionReferencePlan final {
                                                     static_cast<std::int64_t>(function->addend), function->entity_id});
                     else
                         plan.unresolved_fields.push_back({source_offset, encoding->value().width,
-                            "Function interior target offset exceeds the supported relocation range"});
+                            "Function interior target offset exceeds the supported relocation range",
+                            function->entity_id, first.required_encoding.has_value()});
                 } else if (function != nullptr && !function->external) {
                     plan.unresolved_fields.push_back(
                         {source_offset, encoding->value().width,
                          "Function pointer to " + function->display_name +
                              "; source declaration is not materialized",
-                         function->entity_id});
+                         function->entity_id, first.required_encoding.has_value()});
                 } else {
                     const auto owner_match = global_owner_resolver.resolve(*first.target);
                     switch (owner_match.kind) {
@@ -657,7 +658,7 @@ struct DataSectionReferencePlan final {
                         plan.unresolved_fields.push_back({
                             source_offset, encoding->value().width,
                             "Reference: " + target_address + "; no materialized linker owner is available",
-                            first.target_entity});
+                            first.target_entity, first.required_encoding.has_value()});
                     }
                 }
             }

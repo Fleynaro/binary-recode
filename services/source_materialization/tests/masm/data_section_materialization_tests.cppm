@@ -1072,6 +1072,29 @@ TEST(MasmDataSectionMaterialization, AdvancesPastAnnotationsInsideRelocationStor
     EXPECT_EQ(output->content.find("interior annotation"), std::string::npos);
 }
 
+TEST(MasmDataSectionMaterialization, DoesNotSuppressMandatoryPeFieldsInsideAnotherRelocation) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140020000U};
+    input.original_bytes.resize(16U, 0xabU);
+    input.relocations.push_back({0U, 8U, data_sections::RelocationEncoding::pointer, "?g_target@@3HA",
+                                 data_sections::SymbolKind::global, "target", 0});
+    input.unresolved_reference_fields.push_back({4U, 4U, "mandatory field", {}, true});
+    input.unresolved_reference_fields.push_back({4U, 4U, "weak annotation"});
+    for (int permutation{}; permutation < 2; ++permutation) {
+        const auto output = data_sections::MaterializationService{}.materialize(input);
+        ASSERT_TRUE(output);
+        EXPECT_EQ(output->relocation_count, 0U);
+        EXPECT_EQ(output->raw_byte_count, input.original_bytes.size());
+        EXPECT_TRUE(output->has_materialization_errors);
+        std::ranges::reverse(input.unresolved_reference_fields);
+    }
+    input.non_strict_errors = false;
+    const auto strict = data_sections::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(strict);
+    EXPECT_FALSE(strict->compile_ready);
+}
+
 TEST(MasmDataSectionMaterialization, RelocationReplacesOverlappingOneByteTypedRootComment) {
     data_sections::Input input;
     input.section_name = ".rdata";

@@ -423,6 +423,8 @@ struct UnresolvedReferenceField final {
     std::string description;
     /// Stable project target identity retained even when a usable linker name is unavailable.
     std::string target_entity_id;
+    /// PE metadata establishes a real field, not merely an inferred Listing annotation.
+    bool mandatory{};
 };
 
 /// All bounded facts required to render one initialized data-like region.
@@ -1232,6 +1234,7 @@ public:
             imports_at.try_emplace(slot.offset, std::addressof(slot));
         }
 
+        std::set<std::uint64_t> mandatory_unresolved_offsets;
         for (const auto& reference : input.unresolved_reference_fields) {
             const auto width = static_cast<std::uint64_t>(reference.width);
             if ((width != 4U && width != input.pointer_size) || reference.description.empty() ||
@@ -1247,9 +1250,14 @@ public:
                     core::DiagnosticCode::invalid_argument, "MASM chunk range splits an unresolved reference field"));
             if (reference.offset < render_begin || reference.offset >= render_end)
                 continue;
+            if (reference.mandatory)
+                mandatory_unresolved_offsets.emplace(reference.offset);
             const auto [existing, inserted] =
                 unresolved_references_at.try_emplace(reference.offset, std::addressof(reference));
-            if (!inserted && reference.width > existing->second->width)
+            if (!inserted && (reference.width > existing->second->width ||
+                (reference.width == existing->second->width &&
+                 std::tie(reference.mandatory, reference.description, reference.target_entity_id) >
+                 std::tie(existing->second->mandatory, existing->second->description, existing->second->target_entity_id))))
                 existing->second = std::addressof(reference);
         }
 
@@ -1315,10 +1323,11 @@ public:
                     std::ranges::all_of(first, last, [&](const auto& field) {
                         if (field.kind == FieldKind::relocation)
                             return equivalent_relocation(field);
-                        // A resolved field wholly owns its bytes. Smaller unresolved annotations inside it
-                        // cannot invalidate the proven relocation; partial overlaps remain conflicts below.
-                        return field.kind == FieldKind::unresolved && field.begin >= selected.offset &&
-                               field.end <= selected.offset + selected.width;
+                        // A resolved field can subsume weak interior annotations, but cannot
+                        // erase a missing or conflicting field independently proven by PE metadata.
+                        return field.kind == FieldKind::unresolved &&
+                               !mandatory_unresolved_offsets.contains(field.begin) &&
+                               field.begin >= selected.offset && field.end <= selected.offset + selected.width;
                     })) {
                     const auto best = std::min_element(first, last, [](const auto& left, const auto& right) {
                         if (left.kind != FieldKind::relocation || right.kind != FieldKind::relocation)
