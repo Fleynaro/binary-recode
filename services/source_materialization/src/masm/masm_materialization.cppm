@@ -289,231 +289,6 @@ first_two_masm_operands(std::string_view assembly) {
     return references::parse_unsigned_literal(text);
 }
 
-/// Reads a proven unsigned index upper bound guarded before one indexed memory access.
-/// CMP index, N followed by JA gives N+1 entries; CMP index, N followed by JAE gives N entries.
-[[nodiscard]] inline std::optional<std::size_t> infer_guarded_index_count(
-    std::span<const Instruction> instructions, std::size_t load_index, std::string_view index_register,
-    std::span<const GprMask> zero_extended_before = {}) {
-    constexpr std::size_t maximum_guard_distance{8U};
-    constexpr std::uint64_t maximum_index_count{64U * 1024U};
-    if (load_index >= instructions.size() || index_register.empty())
-        return std::nullopt;
-    const auto mnemonic_of = [](std::string_view assembly) {
-        const auto end = assembly.find_first_of(" \t;");
-        std::string result{assembly.substr(0U, end)};
-        std::ranges::transform(result, result.begin(), [](unsigned char value) {
-            return static_cast<char>(std::toupper(value));
-        });
-        return result;
-    };
-    const auto register_width = [](std::string_view token) -> std::size_t {
-        const auto alias = gpr_alias(token);
-        return alias ? alias->width : 0U;
-    };
-    const auto tracked_register = [](std::string_view value) {
-        auto result = canonical_gpr_register(value);
-        if (result.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string::npos)
-            return std::string{};
-        return result;
-    };
-    const auto contiguous = [](const Instruction& previous, const Instruction& next) {
-        return !previous.bytes.empty() && previous.address.space == next.address.space &&
-               previous.address.offset <= std::numeric_limits<std::uint64_t>::max() - previous.bytes.size() &&
-               previous.address.offset + previous.bytes.size() == next.address.offset;
-    };
-    const auto first_candidate = load_index > maximum_guard_distance ? load_index - maximum_guard_distance : 0U;
-    const auto proves_zero_extended_parent = [&](std::size_t compare_index, std::size_t minimum_index,
-                                                 std::string_view index_base) {
-        // A 32-bit GPR write zero-extends into its 64-bit parent on x64. This lets a 32-bit unsigned guard
-        // bound the same value later used as a 64-bit address index, but only when the reaching definition
-        // proves those upper bits are zero and no alternate control-flow edge bypasses that definition.
-        const auto has_alternate_entry = [&](std::size_t definition_index) {
-            const auto definition_address = instructions[definition_index].address;
-            const auto compare_address = instructions[compare_index].address;
-            for (std::size_t source_index{}; source_index < instructions.size(); ++source_index) {
-                if (source_index >= definition_index && source_index <= compare_index)
-                    continue;
-                const auto& source = instructions[source_index];
-                if (source.branch_target && source.branch_target->space == definition_address.space &&
-                    source.branch_target->offset > definition_address.offset &&
-                    source.branch_target->offset <= compare_address.offset)
-                    return true;
-            }
-            return false;
-        };
-        static constexpr std::array destination_writes{
-            std::string_view{"MOV"}, std::string_view{"MOVZX"}, std::string_view{"MOVSX"},
-            std::string_view{"MOVSXD"}, std::string_view{"LEA"}, std::string_view{"XOR"},
-            std::string_view{"AND"}, std::string_view{"OR"}, std::string_view{"ADD"},
-            std::string_view{"SUB"}, std::string_view{"ADC"}, std::string_view{"SBB"},
-            std::string_view{"SHL"}, std::string_view{"SAL"}, std::string_view{"SHR"},
-            std::string_view{"SAR"}, std::string_view{"ROL"}, std::string_view{"ROR"},
-            std::string_view{"RCL"}, std::string_view{"RCR"}, std::string_view{"IMUL"},
-            std::string_view{"BTS"}, std::string_view{"BTR"}, std::string_view{"BTC"},
-            std::string_view{"XCHG"}, std::string_view{"XADD"}};
-        auto cursor = compare_index;
-        while (cursor > minimum_index) {
-            const auto previous_index = cursor - 1U;
-            const auto& previous = instructions[previous_index];
-            if (!contiguous(previous, instructions[cursor]))
-                return false;
-            const auto mnemonic = mnemonic_of(previous.assembly);
-            if (mnemonic == "CALL" || mnemonic.starts_with("RET") || mnemonic.starts_with("JMP"))
-                return false;
-            if (mnemonic.starts_with('J')) {
-                // Follow only the fallthrough path. A taken conditional branch may leave this straight-line
-                // sequence, but it must not jump into the guard or its reaching definition.
-                if (!previous.branch_target || previous.branch_target->space != instructions[compare_index].address.space ||
-                    previous.branch_target->offset <= instructions[compare_index].address.offset)
-                    return false;
-                cursor = previous_index;
-                continue;
-            }
-            if (mnemonic == "CMP" || mnemonic == "TEST" || mnemonic == "NOP") {
-                cursor = previous_index;
-                continue;
-            }
-
-            const auto operands = first_two_masm_operands(previous.assembly);
-            const bool writes_destination = std::ranges::contains(destination_writes, mnemonic) ||
-                                            mnemonic.starts_with("CMOV") || mnemonic.starts_with("SET");
-            if (!operands || !writes_destination)
-                return false;
-            const auto destination = tracked_register(operands->first);
-            const auto source = tracked_register(operands->second);
-            if ((mnemonic == "XCHG" || mnemonic == "XADD") && source == index_base)
-                return false;
-            if (destination == index_base) {
-                if (register_width(operands->first) != 4U || has_alternate_entry(previous_index))
-                    return false;
-                return true;
-            }
-            cursor = previous_index;
-        }
-        return false;
-    };
-    for (std::size_t compare_index{load_index}; compare_index-- > first_candidate;) {
-        if (mnemonic_of(instructions[compare_index].assembly) != "CMP" || compare_index + 1U >= load_index)
-            continue;
-        const auto compare_operands = first_two_masm_operands(instructions[compare_index].assembly);
-        if (!compare_operands)
-            continue;
-        const auto compared_register = tracked_register(compare_operands->first);
-        const auto compared_width = register_width(compare_operands->first);
-        if (compared_register.empty() || compared_width == 0U)
-            continue;
-        const auto immediate = parse_masm_unsigned_immediate(compare_operands->second);
-        if (!immediate || *immediate >= maximum_index_count)
-            continue;
-
-        const auto& branch = instructions[compare_index + 1U];
-        const auto& guarded_load = instructions[load_index];
-        const bool guarded_load_end_is_valid = guarded_load.bytes.empty() ||
-            guarded_load.address.offset <= std::numeric_limits<std::uint64_t>::max() - guarded_load.bytes.size();
-        if (!contiguous(instructions[compare_index], branch) || !branch.branch_target ||
-            branch.branch_target->space != guarded_load.address.space ||
-            branch.branch_target->offset <= guarded_load.address.offset || !guarded_load_end_is_valid ||
-            (!guarded_load.bytes.empty() && branch.branch_target->offset <
-                                                  guarded_load.address.offset + guarded_load.bytes.size()))
-            continue;
-        const auto branch_mnemonic = mnemonic_of(branch.assembly);
-        const bool greater_than = branch_mnemonic == "JA" || branch_mnemonic == "JNBE";
-        const bool greater_or_equal = branch_mnemonic == "JAE" || branch_mnemonic == "JNB" ||
-                                      branch_mnemonic == "JNC";
-        if (!greater_than && !greater_or_equal)
-            continue;
-        const auto count = greater_than ? *immediate + 1U : *immediate;
-        if (count == 0U || count > maximum_index_count)
-            continue;
-
-        const auto index_base = tracked_register(index_register);
-        const auto index_width = register_width(index_register);
-        if (index_base.empty() || index_width == 0U)
-            continue;
-        bool zero_extension_proven{};
-        if (zero_extended_before.empty()) {
-            zero_extension_proven = proves_zero_extended_parent(compare_index, first_candidate, index_base);
-        } else if (compare_index < zero_extended_before.size()) {
-            if (const auto index_alias = gpr_alias(index_base))
-                zero_extension_proven = (zero_extended_before[compare_index] & index_alias->mask) != 0U;
-        }
-        const bool zero_extended_narrow_index = compared_register == index_base && compared_width == 4U &&
-            index_width == 8U && zero_extension_proven;
-        bool index_is_bounded = compared_register == index_base &&
-                                (compared_width == index_width || zero_extended_narrow_index);
-        bool guard_register_valid{true};
-        bool path_is_linear{true};
-        for (auto cursor = compare_index + 2U; cursor < load_index; ++cursor) {
-            const auto& instruction = instructions[cursor];
-            if (!contiguous(instructions[cursor - 1U], instruction)) {
-                path_is_linear = false;
-                break;
-            }
-            const auto mnemonic = mnemonic_of(instruction.assembly);
-            if (instruction.branch_target || mnemonic.starts_with('J') || mnemonic.starts_with("CALL") ||
-                mnemonic.starts_with("RET")) {
-                path_is_linear = false;
-                break;
-            }
-            if (mnemonic == "NOP")
-                continue;
-            if (mnemonic == "CDQE") {
-                if (!guard_register_valid || compared_register != index_base || compared_width > 4U ||
-                    index_width != 8U) {
-                    path_is_linear = false;
-                    break;
-                }
-                index_is_bounded = true;
-                continue;
-            }
-            const auto operands = first_two_masm_operands(instruction.assembly);
-            if (!operands) {
-                path_is_linear = false;
-                break;
-            }
-            const auto destination = tracked_register(operands->first);
-            if (destination.empty())
-                continue;
-            const auto source = tracked_register(operands->second);
-            const auto destination_width = register_width(operands->first);
-            const auto source_width = register_width(operands->second);
-            if (destination == index_base) {
-                const bool compatible_width = destination_width != 0U && source_width != 0U &&
-                    source_width <= compared_width && destination_width <= index_width &&
-                    (destination_width == index_width || (destination_width == 4U && index_width == 8U));
-                const bool move = mnemonic == "MOV" && compatible_width && destination_width == source_width;
-                const bool sign_extend = mnemonic == "MOVSXD" && destination_width == 8U && source_width == 4U &&
-                    *immediate < (std::uint64_t{1U} << 31U);
-                const bool zero_extend = mnemonic == "MOVZX" && compatible_width &&
-                    destination_width > source_width;
-                const auto source_sign_bit = source_width > 0U && source_width < 8U
-                    ? (std::uint64_t{1U} << (source_width * 8U - 1U)) : std::uint64_t{};
-                const auto maximum_guarded_value = greater_than ? *immediate : *immediate - 1U;
-                const bool sign_extend_small = mnemonic == "MOVSX" && compatible_width &&
-                    destination_width > source_width && source_sign_bit != 0U &&
-                    maximum_guarded_value < source_sign_bit;
-                if (!guard_register_valid || source != compared_register ||
-                    !(move || sign_extend || zero_extend || sign_extend_small)) {
-                    path_is_linear = false;
-                    break;
-                }
-                index_is_bounded = true;
-                continue;
-            }
-            if (destination == compared_register) {
-                guard_register_valid = false;
-                if (destination == index_base)
-                    index_is_bounded = false;
-            }
-        }
-        if (path_is_linear && !contiguous(instructions[load_index - 1U], instructions[load_index]))
-            path_is_linear = false;
-        if (path_is_linear && guard_register_valid && index_is_bounded)
-            return static_cast<std::size_t>(count);
-    }
-    return std::nullopt;
-}
-
 [[nodiscard]] inline std::string normalized_instruction_mnemonic(std::string_view assembly) {
     return normalized_register_token(assembly.substr(0U, assembly.find_first_of(" \t\r\n;#")));
 }
@@ -670,6 +445,157 @@ struct GprEffects final {
 
 [[nodiscard]] inline GprMask zero_extended_gpr_write_mask(const Instruction& instruction) {
     return gpr_effects(instruction).zero_extends;
+}
+
+/// Reads a guarded unsigned bound through a bounded straight-line suffix. Track the width of
+/// each proven register value, rather than assuming a particular compiler's compare/index register pair.
+[[nodiscard]] inline std::optional<std::size_t> infer_guarded_index_count(
+    std::span<const Instruction> instructions, std::size_t load_index, std::string_view index_register,
+    std::span<const GprMask> zero_extended_before = {},
+    std::span<const std::size_t> predecessor_counts = {}) {
+    constexpr std::size_t maximum_guard_distance{8U};
+    constexpr std::uint64_t maximum_index_count{64U * 1024U};
+    const auto index = gpr_alias(index_register);
+    if (load_index >= instructions.size() || !index)
+        return std::nullopt;
+    const auto low_alias = [](std::string_view operand) -> std::optional<GprAlias> {
+        const auto name = normalized_register_token(operand);
+        if (name == "AH" || name == "BH" || name == "CH" || name == "DH")
+            return std::nullopt; // High bytes are not low-width views of the parent.
+        return gpr_alias(name);
+    };
+    const auto contiguous = [](const Instruction& previous, const Instruction& next) {
+        return !previous.bytes.empty() && previous.address.space == next.address.space &&
+               previous.address.offset <= std::numeric_limits<std::uint64_t>::max() - previous.bytes.size() &&
+               previous.address.offset + previous.bytes.size() == next.address.offset;
+    };
+    const auto control_flow = [](std::string_view operation) {
+        return operation.starts_with('J') || operation.starts_with("LOOP") ||
+               operation.starts_with("CALL") || operation.starts_with("RET") ||
+               operation == "UD2" || operation == "HLT" || operation.starts_with("IRET");
+    };
+    // The comparison must dominate its fallthrough suffix, including the load itself.
+    const auto single_entry_suffix = [&](std::size_t first, std::size_t last) {
+        for (auto i = first + 1U; i <= last; ++i) {
+            if (!contiguous(instructions[i - 1U], instructions[i]))
+                return false;
+            if (!predecessor_counts.empty() &&
+                (i >= predecessor_counts.size() || predecessor_counts[i] != 1U))
+                return false;
+        }
+        if (!predecessor_counts.empty())
+            return true;
+        const auto& begin = instructions[first].address;
+        const auto& finish = instructions[last].address;
+        for (const auto& instruction : instructions)
+            if (instruction.branch_target && instruction.branch_target->space == begin.space &&
+                instruction.branch_target->offset > begin.offset &&
+                instruction.branch_target->offset <= finish.offset)
+                return false;
+        return true;
+    };
+    const auto first_candidate = load_index > maximum_guard_distance ? load_index - maximum_guard_distance : 0U;
+    const auto zero_extended = [&](std::size_t compare_index, const GprAlias& compared) {
+        if (!zero_extended_before.empty())
+            return compare_index < zero_extended_before.size() &&
+                   (zero_extended_before[compare_index] & compared.mask) != 0U;
+        // Standalone memory-read classification may not have CFG facts. Use a bounded reaching
+        // definition with the same architectural effects and reject alternate entry points.
+        for (auto i = compare_index; i > first_candidate;) {
+            --i;
+            if (!contiguous(instructions[i], instructions[i + 1U]))
+                return false;
+            const auto& instruction = instructions[i];
+            const auto operation = normalized_instruction_mnemonic(instruction.assembly);
+            if (control_flow(operation)) {
+                if (!operation.starts_with('J') || operation.starts_with("JMP") ||
+                    !instruction.branch_target ||
+                    instruction.branch_target->space != instructions[compare_index].address.space ||
+                    instruction.branch_target->offset <= instructions[compare_index].address.offset)
+                    return false;
+            }
+            const auto effects = gpr_effects(instruction);
+            if (effects.writes & compared.mask)
+                return (effects.zero_extends & compared.mask) != 0U &&
+                       single_entry_suffix(i, compare_index);
+        }
+        return false;
+    };
+
+    for (auto compare_index = load_index; compare_index-- > first_candidate;) {
+        const auto& comparison = instructions[compare_index];
+        if (normalized_instruction_mnemonic(comparison.assembly) != "CMP" || compare_index + 1U >= load_index)
+            continue;
+        const auto operands = first_two_masm_operands(comparison.assembly);
+        if (!operands)
+            continue;
+        const auto compared = low_alias(operands->first);
+        const auto immediate = parse_masm_unsigned_immediate(operands->second);
+        if (!compared || !immediate || *immediate >= maximum_index_count)
+            continue;
+        const auto& branch = instructions[compare_index + 1U];
+        const auto& load = instructions[load_index];
+        const auto operation = normalized_instruction_mnemonic(branch.assembly);
+        const bool greater = operation == "JA" || operation == "JNBE";
+        const bool greater_equal = operation == "JAE" || operation == "JNB" || operation == "JNC";
+        if ((!greater && !greater_equal) || !branch.branch_target ||
+            branch.branch_target->space != load.address.space ||
+            branch.branch_target->offset <= load.address.offset ||
+            load.bytes.size() > std::numeric_limits<std::uint64_t>::max() - load.address.offset ||
+            branch.branch_target->offset < load.address.offset + load.bytes.size() ||
+            !single_entry_suffix(compare_index, load_index))
+            continue;
+        const auto count = greater ? *immediate + 1U : *immediate;
+        if (count == 0U || count > maximum_index_count)
+            continue;
+        const auto maximum = count - 1U;
+
+        // Width of the low part known to be <= maximum, per architectural parent. A narrower
+        // low view is also bounded; arbitrary high-byte views and partial writes are not inferred.
+        std::array<std::uint8_t, 16U> widths{};
+        const auto register_index = [](const GprAlias& alias) {
+            return static_cast<std::size_t>(std::countr_zero(alias.mask));
+        };
+        widths[register_index(*compared)] = compared->width == 4U && zero_extended(compare_index, *compared)
+            ? 8U : compared->width;
+        bool valid = true;
+        for (auto i = compare_index + 2U; i < load_index; ++i) {
+            const auto& instruction = instructions[i];
+            const auto mnemonic = normalized_instruction_mnemonic(instruction.assembly);
+            if (instruction.branch_target || control_flow(mnemonic)) {
+                valid = false;
+                break;
+            }
+            const auto incoming = widths;
+            const auto effects = gpr_effects(instruction);
+            for (std::size_t reg{}; reg < widths.size(); ++reg)
+                if (effects.writes & (GprMask{1U} << reg))
+                    widths[reg] = 0U;
+            auto copy = first_two_masm_operands(instruction.assembly);
+            std::optional<GprAlias> destination;
+            std::optional<GprAlias> source;
+            if (mnemonic == "CDQE" || mnemonic == "CWDE" || mnemonic == "CBW") {
+                destination = gpr_alias(mnemonic == "CDQE" ? "RAX" : mnemonic == "CWDE" ? "EAX" : "AX");
+                source = gpr_alias(mnemonic == "CDQE" ? "EAX" : mnemonic == "CWDE" ? "AX" : "AL");
+            } else if (copy) {
+                destination = low_alias(copy->first);
+                source = low_alias(copy->second);
+            }
+            if (!destination || !source || incoming[register_index(*source)] < source->width)
+                continue;
+            const bool move = mnemonic == "MOV" && destination->width == source->width;
+            const bool zero_extend = mnemonic == "MOVZX" && destination->width > source->width;
+            const bool sign_extend = (mnemonic == "MOVSX" || mnemonic == "MOVSXD" ||
+                                      mnemonic == "CDQE" || mnemonic == "CWDE" || mnemonic == "CBW") &&
+                                     destination->width > source->width && source->width < 8U &&
+                                     maximum < (std::uint64_t{1U} << (source->width * 8U - 1U));
+            if (move || zero_extend || sign_extend)
+                widths[register_index(*destination)] = destination->width == 4U ? 8U : destination->width;
+        }
+        if (valid && widths[register_index(*index)] >= index->width)
+            return static_cast<std::size_t>(count);
+    }
+    return std::nullopt;
 }
 
 /// A validated DWORD load and its zero-extending destination, independent of the following instructions.
@@ -1485,7 +1411,7 @@ public:
                     continue;
                 SwitchTableDispatchCandidate candidate{function_index, load.address, parsed->table.address, {},
                     infer_guarded_index_count(function.instructions, load_index, parsed->table.index_register,
-                                              analysis.zero_extended_before),
+                                              analysis.zero_extended_before, analysis.predecessors),
                     reloaded, jump->address};
                 if (const auto dispatch = references_by_address.find(jump->address);
                     dispatch != references_by_address.end())

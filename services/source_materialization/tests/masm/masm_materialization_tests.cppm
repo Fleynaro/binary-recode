@@ -3038,6 +3038,34 @@ TEST(MasmMaterializationService, Infers64BitSwitchIndexExtentFromZeroExtended32B
     EXPECT_FALSE(partial_write.front().slot_count.has_value());
 }
 
+TEST(MasmCapturePolicy, TransfersGuardedBoundsOnlyThroughProvenRegisterValues) {
+    const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const auto infer = [&](std::string guard, std::string index, const std::vector<std::string>& suffix,
+                           bool bypass = false) {
+        std::vector<masm::Instruction> instructions;
+        auto offset = entry.offset;
+        const auto append = [&](std::string assembly, std::optional<core::Address> target = std::nullopt) {
+            instructions.push_back({{entry.space, offset++}, {0x90U}, std::move(assembly), target, {}});
+        };
+        append(std::move(guard));
+        append("JA fallback", core::Address{entry.space, entry.offset + 0x100U});
+        for (const auto& instruction : suffix)
+            append(instruction);
+        const auto load = instructions.size();
+        append("MOV ECX, DWORD PTR [R9+RAX*4+3000h]");
+        if (bypass)
+            append("JMP load", instructions[load].address);
+        return masm::infer_guarded_index_count(instructions, load, index);
+    };
+    EXPECT_EQ(infer("CMP EAX, 9", "RAX", {"CDQE"}), 10U);
+    EXPECT_FALSE(infer("CMP EDX, 9", "RDX", {"CDQE"}));
+    EXPECT_EQ(infer("CMP EDX, 9", "RAX", {"MOV EAX, EDX", "MOV R10, RAX", "MOV RAX, R10"}), 10U);
+    EXPECT_EQ(infer("CMP RDX, 9", "RDX", {"CMP RDX, 0", "NOP"}), 10U);
+    EXPECT_FALSE(infer("CMP RDX, 9", "RDX", {"XCHG RAX, RDX"}));
+    EXPECT_FALSE(infer("CMP RDX, 9", "RDX", {"NOP"}, true));
+    EXPECT_FALSE(infer("CMP AH, 9", "RAX", {"MOVZX EAX, AL"}));
+}
+
 TEST(MasmMaterializationService, InfersGuardedSwitchExtentAcrossControlFlowToTheGuard) {
     masm::Input input;
     input.implementation_relative_path = "functions/switches.cpp";
