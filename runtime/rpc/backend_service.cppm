@@ -3119,9 +3119,8 @@ private:
             });
         project_state_.facade->set_generated_masm_companion_task_publisher(
             [this](const auto& identity, auto revision, std::string_view fingerprint,
-                   bool source_dependencies_refresh_requested, std::stop_token stop) {
-                return source_rpc_.regenerate_masm_companion(identity, revision, fingerprint,
-                                                              source_dependencies_refresh_requested, stop);
+                   std::stop_token stop) {
+                return source_rpc_.regenerate_masm_companion(identity, revision, fingerprint, stop);
             });
         project_state_.facade->set_generated_masm_data_section_task_publisher(
             [this](const core::MemoryRegion& region, std::string_view artifact_name, auto revision,

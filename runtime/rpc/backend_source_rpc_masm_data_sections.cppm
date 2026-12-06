@@ -1247,27 +1247,6 @@ BackendSourceRpcService::regenerate_masm_data_section(
                 candidates.push_back(owner.function);
         }
     }
-    std::vector<std::string> interior_function_ids;
-    for (const auto& [target, owners] : containing_functions_by_target) {
-        static_cast<void>(target);
-        if (owners.size() == 1U)
-            interior_function_ids.push_back(owners.front().key.entity.value());
-    }
-    std::ranges::sort(interior_function_ids);
-    interior_function_ids.erase(std::unique(interior_function_ids.begin(), interior_function_ids.end()),
-                                interior_function_ids.end());
-    std::map<std::string, core::SourceMaterializationFunctionLinkage, std::less<>> interior_function_linkages;
-    constexpr std::size_t interior_linkage_batch_size{500U};
-    for (std::size_t offset{}; offset < interior_function_ids.size(); offset += interior_linkage_batch_size) {
-        const auto count = std::min(interior_linkage_batch_size, interior_function_ids.size() - offset);
-        const auto linkages = project_provider.source_function_linkages(
-            std::span<const std::string>{interior_function_ids}.subspan(offset, count));
-        if (!linkages)
-            return fail(linkages.error(), "resolve_interior_function_linkages");
-        for (const auto& linkage : *linkages)
-            if (!linkage.link_name.empty())
-                interior_function_linkages.insert_or_assign(linkage.function_id, linkage);
-    }
     std::vector<core::Address> global_targets;
     global_targets.reserve(reference_targets.size());
     for (const auto& target : reference_targets)
@@ -1337,51 +1316,6 @@ BackendSourceRpcService::regenerate_masm_data_section(
         apply_global_symbol_overlays(globals);
         globals_by_id.insert(std::make_move_iterator(globals.begin()), std::make_move_iterator(globals.end()));
     }
-    std::map<std::string, core::SourceMaterializationGlobalLinkage, std::less<>> global_linkages;
-    constexpr std::size_t global_linkage_batch_size{500U};
-    for (std::size_t offset{}; offset < global_identity_ids.size(); offset += global_linkage_batch_size) {
-        const auto count = std::min(global_linkage_batch_size, global_identity_ids.size() - offset);
-        const auto batch = project_provider.source_global_linkages(
-            std::span<const std::string>{global_identity_ids}.subspan(offset, count));
-        if (!batch)
-            return fail(batch.error(), "resolve_global_linkage_metadata");
-        for (const auto& linkage : *batch) {
-            if (linkage.link_name.empty())
-                return fail(core::Error::make(core::DiagnosticCode::unsupported,
-                                              "Generated global ABI cannot be represented for " +
-                                                  linkage.global_id + ": " + linkage.diagnostic),
-                            "resolve_global_linkage_metadata");
-            global_linkages.emplace(linkage.global_id, linkage);
-        }
-    }
-
-    std::vector<std::string> function_ids;
-    function_ids.reserve(functions_by_entry.size());
-    for (const auto& [entry, prototype] : functions_by_entry) {
-        static_cast<void>(entry);
-        if (!prototype.external)
-            function_ids.push_back(prototype.identity.value());
-    }
-    std::ranges::sort(function_ids);
-    function_ids.erase(std::unique(function_ids.begin(), function_ids.end()), function_ids.end());
-    std::map<std::string, core::SourceMaterializationFunctionLinkage, std::less<>> function_linkages;
-    constexpr std::size_t function_linkage_batch_size{500U};
-    for (std::size_t offset{}; offset < function_ids.size(); offset += function_linkage_batch_size) {
-        const auto count = std::min(function_linkage_batch_size, function_ids.size() - offset);
-        const auto batch = project_provider.source_function_linkages(
-            std::span<const std::string>{function_ids}.subspan(offset, count));
-        if (!batch)
-            return fail(batch.error(), "resolve_function_linkage_metadata");
-        for (const auto& linkage : *batch) {
-            if (linkage.link_name.empty())
-                return fail(core::Error::make(core::DiagnosticCode::unsupported,
-                                              "Generated function ABI cannot be represented for " +
-                                                  linkage.function_id + ": " + linkage.diagnostic),
-                            "resolve_function_linkage_metadata");
-            function_linkages.emplace(linkage.function_id, linkage);
-        }
-    }
-
     /// Bounded handoff from generation metadata to relocation rendering.
     std::map<core::Address, masm::DataSectionFunctionTarget> function_links;
     // This snapshot resolves current namespace renames for diagnostics only; generated source files are not loaded.
@@ -1393,61 +1327,27 @@ BackendSourceRpcService::regenerate_masm_data_section(
             type_ids.emplace_back(id);
     };
     for (const auto& [id, global] : globals_by_id) {
-        if (global_linkages.contains(id))
-            add_type_id(global.type_id);
+        static_cast<void>(id);
+        add_type_id(global.type_id);
     }
     for (const auto& root : input.data_objects)
         add_type_id(root.data_type_id);
     for (const auto& [entry, prototype] : functions_by_entry) {
-        if (prototype.external)
-            continue;
-        const auto id = prototype.identity.value();
-        const auto linkage = function_linkages.find(id);
-        if (linkage == function_linkages.end())
-            continue;
-        function_links.emplace(entry,
-                               masm::DataSectionFunctionTarget{entry, false, prototype.namespace_name,
-                                                               linkage->second.link_name,
-                                                               linkage->second.qualified_name, 0U, id});
-    }
-    std::vector<masm::DataSectionFunctionTarget> function_targets;
-    function_targets.reserve(functions_by_entry.size());
-    for (const auto& [entry, prototype] : functions_by_entry) {
-        if (const auto linked = function_links.find(entry); linked != function_links.end()) {
-            function_targets.push_back(linked->second);
-            continue;
+        static_cast<void>(entry);
+        if (!prototype.external && prototype.signature) {
+            add_type_id(prototype.signature->return_type.value());
+            for (const auto& parameter : prototype.signature->parameters)
+                add_type_id(parameter.type.value());
         }
-        auto display_name = prototype.name;
-        if (!prototype.external) {
-            if (const auto rename = context_.source_state.function_renames.find(prototype.identity.value());
-                rename != context_.source_state.function_renames.end())
-                display_name = rename->second.second;
-        }
-        const auto qualified_name = prototype.external
-                                        ? source::TypeRendering::source_qualified_function_name(
-                                              display_name, prototype.namespace_name)
-                                        : source::TypeRendering::source_qualified_function_name(
-                                              display_name, prototype.namespace_name,
-                                              source_text_context.source_namespace_name);
-        function_targets.push_back({entry, prototype.external, prototype.namespace_name, {}, qualified_name, 0U,
-                                    prototype.identity.value()});
     }
     for (const auto& [target, owners] : containing_functions_by_target) {
-        if (owners.size() != 1U)
-            continue;
-        const auto& owner = owners.front();
-        const auto linkage = interior_function_linkages.find(owner.key.entity.value());
-        if (linkage == interior_function_linkages.end() || target.space != owner.key.entry.space ||
-            target.offset < owner.key.entry.offset)
-            continue;
-        function_targets.push_back({target, false, owner.namespace_name, linkage->second.link_name,
-                                    linkage->second.qualified_name, target.offset - owner.key.entry.offset,
-                                    owner.key.entity.value()});
+        static_cast<void>(target);
+        if (owners.size() == 1U && owners.front().signature) {
+            add_type_id(owners.front().signature->return_type.value());
+            for (const auto& parameter : owners.front().signature->parameters)
+                add_type_id(parameter.type.value());
+        }
     }
-    for (const auto& code_target : captured_code_targets)
-        function_targets.push_back({code_target.address, false, {}, code_target.link_name,
-                                    code_target.display_name, 0U, {}});
-    std::ranges::sort(function_targets, {}, &masm::DataSectionFunctionTarget::entry);
     std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> type_cache;
     recode::services::source_materialization::TypeDependencyClosureOptions type_closure_options;
     type_closure_options.maximum_type_count = maximum_masm_data_section_type_descriptors;
@@ -1477,6 +1377,100 @@ BackendSourceRpcService::regenerate_masm_data_section(
     types.erase(std::unique(types.begin(), types.end(),
                             [](const auto& left, const auto& right) { return left.id == right.id; }),
                 types.end());
+
+    const auto resolve_function_linkage = [&](std::string_view id, std::string_view name,
+                                              std::string_view name_space,
+                                              const core::FunctionSignature* signature)
+        -> core::Result<core::SourceMaterializationFunctionLinkage> {
+        auto effective_name = std::string{name};
+        if (const auto rename = context_.source_state.function_renames.find(std::string{id});
+            rename != context_.source_state.function_renames.end())
+            effective_name = rename->second.second;
+        const auto qualified_name = source::TypeRendering::source_qualified_function_name(
+            effective_name, name_space, source_text_context.source_namespace_name);
+        return context_.materialization_service->resolve_function_linkage(
+            core::SourceMaterializationFunctionLinkageRequest{std::string{id}, qualified_name, false, signature}, types);
+    };
+    std::map<std::string, core::SourceMaterializationFunctionLinkage, std::less<>> function_linkages;
+    for (const auto& [entry, prototype] : functions_by_entry) {
+        if (prototype.external)
+            continue;
+        const auto linkage = resolve_function_linkage(prototype.identity.value(), prototype.name,
+                                                      prototype.namespace_name,
+                                                      prototype.signature ? std::addressof(*prototype.signature) : nullptr);
+        if (!linkage || linkage->link_name.empty())
+            return fail(linkage ? core::Error::make(core::DiagnosticCode::unsupported,
+                                                    "Structured function linkage is empty for " +
+                                                        prototype.identity.value())
+                                : linkage.error(),
+                        "resolve_structured_function_linkage");
+        function_linkages.emplace(prototype.identity.value(), *linkage);
+        function_links.emplace(entry, masm::DataSectionFunctionTarget{
+            entry, false, prototype.namespace_name, linkage->link_name, linkage->qualified_name, 0U,
+            prototype.identity.value()});
+    }
+    std::map<std::string, core::SourceMaterializationFunctionLinkage, std::less<>> interior_function_linkages;
+    for (const auto& [target, owners] : containing_functions_by_target) {
+        if (owners.size() != 1U)
+            continue;
+        const auto& owner = owners.front();
+        const auto linkage = resolve_function_linkage(owner.key.entity.value(), owner.name, owner.namespace_name,
+                                                      owner.signature ? std::addressof(*owner.signature) : nullptr);
+        if (!linkage || linkage->link_name.empty())
+            return fail(linkage ? core::Error::make(core::DiagnosticCode::unsupported,
+                                                    "Structured interior-function linkage is empty for " +
+                                                        owner.key.entity.value())
+                                : linkage.error(),
+                        "resolve_structured_interior_function_linkage");
+        interior_function_linkages.insert_or_assign(owner.key.entity.value(), *linkage);
+        static_cast<void>(target);
+    }
+    std::map<std::string, core::SourceMaterializationGlobalLinkage, std::less<>> global_linkages;
+    for (const auto& [id, global] : globals_by_id) {
+        const auto qualified_name = source::TypeRendering::source_global_qualified_name(
+            global.name, global.namespace_name, global.id, source_text_context.source_namespace_name);
+        const auto linkage = context_.materialization_service->resolve_global_linkage(
+            core::SourceMaterializationGlobalLinkageRequest{id, qualified_name, global.type_id, {}, {}, false}, types);
+        if (!linkage || linkage->link_name.empty())
+            return fail(linkage ? core::Error::make(core::DiagnosticCode::unsupported,
+                                                    "Structured global linkage is empty for " + id)
+                                : linkage.error(),
+                        "resolve_structured_global_linkage");
+        global_linkages.emplace(id, *linkage);
+    }
+
+    std::vector<masm::DataSectionFunctionTarget> function_targets;
+    function_targets.reserve(functions_by_entry.size() + containing_functions_by_target.size() +
+                             captured_code_targets.size());
+    for (const auto& [entry, prototype] : functions_by_entry) {
+        if (const auto linked = function_links.find(entry); linked != function_links.end()) {
+            function_targets.push_back(linked->second);
+            continue;
+        }
+        const auto qualified_name = prototype.external
+            ? source::TypeRendering::source_qualified_function_name(prototype.name, prototype.namespace_name)
+            : source::TypeRendering::source_qualified_function_name(
+                  prototype.name, prototype.namespace_name, source_text_context.source_namespace_name);
+        function_targets.push_back({entry, prototype.external, prototype.namespace_name, {}, qualified_name, 0U,
+                                    prototype.identity.value()});
+    }
+    for (const auto& [target, owners] : containing_functions_by_target) {
+        if (owners.size() != 1U)
+            continue;
+        const auto& owner = owners.front();
+        const auto linkage = interior_function_linkages.find(owner.key.entity.value());
+        if (linkage == interior_function_linkages.end() || target.space != owner.key.entry.space ||
+            target.offset < owner.key.entry.offset)
+            continue;
+        function_targets.push_back({target, false, owner.namespace_name, linkage->second.link_name,
+                                    linkage->second.qualified_name, target.offset - owner.key.entry.offset,
+                                    owner.key.entity.value()});
+    }
+    for (const auto& code_target : captured_code_targets)
+        function_targets.push_back({code_target.address, false, {}, code_target.link_name,
+                                    code_target.display_name, 0U, {}});
+    std::ranges::sort(function_targets, {}, &masm::DataSectionFunctionTarget::entry);
+
     const auto object_summary = data_sections::classify_data_object_strings(input.data_objects, types);
     span.attribute("recode.source.masm.section.string_objects",
                    static_cast<std::int64_t>(object_summary.string_count));
@@ -1596,20 +1590,11 @@ BackendSourceRpcService::regenerate_masm_data_section(
                 code_instruction_locations[code_input.functions[function_index].instructions[instruction_index].address]
                     .emplace_back(function_index, instruction_index);
 
-        const auto import_link_name = [](const core::Symbol& symbol) -> std::optional<std::string> {
-            if (symbol.source != core::SymbolSource::import || symbol.name.empty())
-                return std::nullopt;
-            if (symbol.name.starts_with("__imp_"))
-                return symbol.name;
-            if (symbol.kind == core::SymbolKind::external)
-                return "__imp_" + symbol.name;
-            return std::nullopt;
-        };
         const auto external_link_name = [&](std::string_view entity_id,
                                             std::string_view fallback_name) -> std::optional<std::string> {
             if (!entity_id.empty()) {
                 if (const auto symbol = external_symbols.find(entity_id); symbol != external_symbols.end()) {
-                    if (const auto imported = import_link_name(symbol->second))
+                    if (const auto imported = masm::references::import_symbol_link_name(symbol->second))
                         return imported;
                     if (masm::valid_msvc_link_name(symbol->second.external_identity))
                         return symbol->second.external_identity;
@@ -1686,7 +1671,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
                 } else if (reference.target_entity &&
                            external_symbols.contains(reference.target_entity->value())) {
                     const auto& symbol = external_symbols.at(reference.target_entity->value());
-                    if (const auto imported = import_link_name(symbol)) {
+                    if (const auto imported = masm::references::import_symbol_link_name(symbol)) {
                         resolved.kind = masm::ReferenceKind::import_pointer;
                         resolved.link_name = *imported;
                         resolved.display_name = symbol.name;

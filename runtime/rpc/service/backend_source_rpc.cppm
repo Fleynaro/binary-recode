@@ -211,19 +211,13 @@ public:
                                                              bool defer_masm_companion,
                                                              std::stop_token stop);
 
-    /// Regenerates one `.cpp` file's MASM companion from its current stable managed source bytes.
-    /// @param source_dependencies_refresh_requested Whether the durable task has already queued a source-only refresh.
-    /// @return `true` when complete, `false` while referenced C++ linker identities are being published.
-    [[nodiscard]] core::Result<bool> regenerate_masm_companion(const core::SourceFileIdentity& identity,
+    /// Regenerates one `.cpp` file's MASM companion from analyzed function and Listing snapshots.
+    [[nodiscard]] core::Result<void> regenerate_masm_companion(const core::SourceFileIdentity& identity,
                                                                  std::uint64_t requested_revision,
                                                                  std::string_view input_fingerprint,
-                                                                 bool source_dependencies_refresh_requested,
                                                                  std::stop_token stop);
 
 private:
-    /// Internal RPC code used to hand a dependency-wait outcome back from the MASM materializer callback.
-    static constexpr std::int64_t masm_dependency_pending_error_code{-32003};
-
     /// Applies one source-location update from a fresh project snapshot. The public handler retries only when its
     /// bounded dependency/layout snapshot became stale before commit.
     [[nodiscard]] JsonValue generated_source_entity_location_set_once(
@@ -296,8 +290,7 @@ private:
 
     /// Regenerates or removes the adjacent MASM fallback for one just-published implementation file.
     /// Query and working-set bounds are scoped to the indexed members of that `.cpp` file.
-    void publish_masm_companion(const core::SourceMaterializedFile& source_file,
-                                bool schedule_missing_dependencies = true) const;
+    void publish_masm_companion(std::string_view source_file_id, std::string_view layout_relative_path) const;
 
     /// Removes one stale file generation without deleting a path that still has a current owner.
     /// @param identity Typed owner whose projection row no longer exists.

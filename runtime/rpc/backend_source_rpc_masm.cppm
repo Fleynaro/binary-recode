@@ -283,13 +283,12 @@ core::Result<detail::AddressTakenCodeTargetListingCapture> detail::capture_addre
     return capture;
 }
 
-void BackendSourceRpcService::publish_masm_companion(const core::SourceMaterializedFile& source_file,
-                                                      bool schedule_missing_dependencies) const {
-    if (source_file.file_kind != core::GeneratedSourceFileKind::implementation ||
-        std::filesystem::path{source_file.relative_path}.extension() != ".cpp")
+void BackendSourceRpcService::publish_masm_companion(std::string_view source_file_id,
+                                                      std::string_view layout_relative_path) const {
+    if (std::filesystem::path{layout_relative_path}.extension() != ".cpp")
         return;
 
-    auto companion_path = std::filesystem::path{source_file.relative_path};
+    auto companion_path = std::filesystem::path{layout_relative_path};
     companion_path.replace_extension(".asm");
     if (!context_.project_state.facade)
         throw RpcError{-32001, "A project must be open before publishing a MASM companion."};
@@ -304,8 +303,30 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     if (!query)
         throw RpcError{-32001, "Unable to pin the generated source layout for its MASM companion."};
     source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query, context_.project_state.facade};
+    const auto source_text_context = generated_source_text_context(query, {}, false, false);
+    const auto function_name = [&](const core::FunctionSnapshot& function) {
+        auto effective_name = function.name;
+        if (const auto rename = context_.source_state.function_renames.find(function.key.entity.value());
+            rename != context_.source_state.function_renames.end())
+            effective_name = rename->second.second;
+        return source::TypeRendering::source_qualified_function_name(
+            effective_name, function.namespace_name, source_text_context.source_namespace_name);
+    };
+    std::vector<core::DataTypeDescriptor> types;
+    std::unordered_map<std::string, std::string> link_names_by_entity;
+    const auto append_type_closure = [&](std::span<const std::string> roots) {
+        const auto closure = project_provider.data_type_closure_checked(roots, masm::capture_limits.types);
+        if (!closure)
+            throw RpcError{-32001, "Unable to load structured MASM type closure: " + closure.error().message};
+        types.insert(types.end(), closure->begin(), closure->end());
+        std::ranges::sort(types, {}, &core::DataTypeDescriptor::id);
+        types.erase(std::unique(types.begin(), types.end(), [](const auto& left, const auto& right) {
+                        return left.id == right.id;
+                    }),
+                    types.end());
+    };
     const auto selection = project_provider.select_masm_file_layout(
-        source_file.file_id, source_file.relative_path, masm::capture_limits.functions);
+        source_file_id, layout_relative_path, masm::capture_limits.functions);
     if (!selection)
         throw RpcError{-32001, "Unable to select the source layout for its MASM companion: " +
                                    selection.error().message};
@@ -331,7 +352,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         telemetry::Span span{"source.file.masm.global_definition_capture", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "source"};
         constexpr std::size_t maximum_memory_region_range_page_size{512U};
-        span.attribute("recode.source.masm.path", source_file.relative_path);
+        span.attribute("recode.source.masm.path", layout_relative_path);
         span.attribute("recode.source.masm.global_definition_candidate_count",
                        static_cast<std::int64_t>(definition_global_ids.size()));
         std::vector<masm::GlobalDefinition> definitions;
@@ -405,28 +426,27 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             return definitions;
         }
 
-        std::map<std::string, core::SourceMaterializationGlobalLinkage, std::less<>> linkages_by_id;
-        constexpr std::size_t linkage_batch_size{500U};
-        std::vector<std::string> executable_global_ids;
-        executable_global_ids.reserve(candidates.size());
+        std::vector<std::string> global_type_roots;
+        global_type_roots.reserve(candidates.size());
         for (const auto& candidate : candidates)
-            executable_global_ids.push_back(candidate.id);
-        std::ranges::sort(executable_global_ids);
-        executable_global_ids.erase(std::unique(executable_global_ids.begin(), executable_global_ids.end()),
-                                    executable_global_ids.end());
-        for (std::size_t offset{}; offset < executable_global_ids.size(); offset += linkage_batch_size) {
-            const auto count = std::min(linkage_batch_size, executable_global_ids.size() - offset);
-            const auto linkages = project_provider.source_global_linkages(
-                std::span<const std::string>{executable_global_ids}.subspan(offset, count));
-            if (!linkages)
-                throw RpcError{-32001, "Unable to resolve executable global linker identities for MASM: " +
-                                           linkages.error().message};
-            for (const auto& linkage : *linkages) {
-                if (linkage.link_name.empty() || !masm::valid_msvc_link_name(linkage.link_name))
-                    throw RpcError{-32001, "Executable global has no valid generated MASM linker identity: " +
-                                               linkage.global_id + ": " + linkage.diagnostic};
-                linkages_by_id.emplace(linkage.global_id, linkage);
-            }
+            if (!candidate.symbol.type_id.empty())
+                global_type_roots.push_back(candidate.symbol.type_id);
+        append_type_closure(global_type_roots);
+        std::map<std::string, std::string, std::less<>> link_names_by_id;
+        for (const auto& candidate : candidates) {
+            const auto qualified_name = source::TypeRendering::source_global_qualified_name(
+                candidate.symbol.name, candidate.symbol.namespace_name, candidate.symbol.id,
+                source_text_context.source_namespace_name);
+            const core::SourceMaterializationGlobalLinkageRequest request{
+                candidate.id, qualified_name, candidate.symbol.type_id, {}, {}, false};
+            const auto linkage = context_.materialization_service->resolve_global_linkage(request, types);
+            if (!linkage || linkage->link_name.empty())
+                throw RpcError{-32001, "Unable to resolve structured MASM global linker identity for " +
+                                           candidate.id + ": " +
+                                           (linkage ? std::string{"the materializer returned an empty name"}
+                                                    : linkage.error().message)};
+            link_names_by_id.emplace(candidate.id, linkage->link_name);
+            link_names_by_entity.insert_or_assign(candidate.id, linkage->link_name);
         }
 
         std::map<core::Address, std::uint64_t> minimum_extents_by_address;
@@ -532,13 +552,13 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
 
         definitions.reserve(candidates.size());
         for (const auto& candidate : candidates) {
-            const auto linkage = linkages_by_id.find(candidate.id);
+            const auto link_name = link_names_by_id.find(candidate.id);
             const auto bytes = bytes_by_address.find(candidate.address);
-            if (linkage == linkages_by_id.end() || bytes == bytes_by_address.end())
+            if (link_name == link_names_by_id.end() || bytes == bytes_by_address.end())
                 throw RpcError{-32001, "Executable MASM global definition metadata is incomplete for " + candidate.id};
             const auto alignment = static_cast<std::uint32_t>(std::bit_floor(
                 std::min<std::size_t>(16U, bytes->second.size())));
-            definitions.push_back({candidate.address, linkage->second.link_name, bytes->second,
+            definitions.push_back({candidate.address, link_name->second, bytes->second,
                                    std::max(1U, alignment), candidate.region.permissions.writable});
         }
         span.attribute("recode.source.masm.global_definition_count", static_cast<std::int64_t>(definitions.size()));
@@ -548,6 +568,35 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         span.result("executable_global_definitions_captured");
         return definitions;
     };
+    auto selected_functions = project_provider.load_masm_functions(function_ids);
+    if (!selected_functions)
+        throw RpcError{-32001, "Unable to resolve MASM function members: " + selected_functions.error().message};
+    auto functions = std::move(*selected_functions);
+    std::vector<std::string> function_type_roots;
+    for (const auto& function : functions)
+        if (function.signature) {
+            function_type_roots.push_back(function.signature->return_type.value());
+            for (const auto& parameter : function.signature->parameters)
+                function_type_roots.push_back(parameter.type.value());
+        }
+    append_type_closure(function_type_roots);
+    std::vector<core::SourceMaterializationFunctionLinkage> function_linkages;
+    function_linkages.reserve(functions.size());
+    for (const auto& function : functions) {
+        const auto qualified_name = function_name(function);
+        const core::SourceMaterializationFunctionLinkageRequest request{
+            function.key.entity.value(), qualified_name, false,
+            function.signature ? std::addressof(*function.signature) : nullptr};
+        const auto linkage = context_.materialization_service->resolve_function_linkage(request, types);
+        if (!linkage || linkage->link_name.empty())
+            throw RpcError{-32001, "Unable to resolve structured MASM function linker identity for " +
+                                       function.key.entity.value() + ": " +
+                                       (linkage ? std::string{"the materializer returned an empty name"}
+                                                : linkage.error().message)};
+        link_names_by_entity.insert_or_assign(function.key.entity.value(), linkage->link_name);
+        function_linkages.push_back(*linkage);
+    }
+
     // Remove an older generation before capture so a failed regeneration cannot leave a stale sidecar selected by
     // materialized_sources.json.
     remove_companion();
@@ -558,7 +607,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     if (function_ids.empty()) {
         // Global-only translation units still own executable-section linker symbols in an assembly-only build.
         masm::Input empty_input;
-        empty_input.implementation_relative_path = source_file.relative_path;
+        empty_input.implementation_relative_path = std::string{layout_relative_path};
         empty_input.preferred_image_base = context_.query_state.preferred_image_base;
         empty_input.non_strict_errors = context_.masm_non_strict_errors;
         empty_input.global_definitions = std::move(global_definitions);
@@ -571,36 +620,17 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         return;
     }
 
-    auto selected_functions = project_provider.load_masm_functions(function_ids);
-    if (!selected_functions)
-        throw RpcError{-32001, "Unable to resolve MASM function members: " +
-                                   selected_functions.error().message};
-    auto functions = std::move(*selected_functions);
-
-    auto function_linkages = source_file.function_linkages;
-    if (function_linkages.empty() && !source_file.assembly_only) {
-        const auto persisted = project_provider.source_file_function_linkages(source_file.source_identity);
-        if (!persisted)
-            throw RpcError{-32001, "Unable to read generated function linker metadata: " + persisted.error().message};
-        function_linkages = *persisted;
-    }
-    if (source_file.assembly_only) {
-        // No C++ source or ABI declaration is emitted in this mode. Use deterministic private procedure labels
-        // derived from analyzed function entry addresses so references remain local to each assembly object.
-        function_linkages.reserve(functions.size());
-        for (const auto& function : functions)
-            function_linkages.push_back({function.key.entity.value(), {},
-                                         masm::local_function_link_name(function.key.entry, "function-asm"), false, {}});
-    }
     telemetry::Span masm_span{"source.file.masm", telemetry::current_operation_id(),
                               telemetry::SpanKind::internal, "source"};
-    masm_span.attribute("recode.source.masm.path", source_file.relative_path);
+    masm_span.attribute("recode.source.masm.path", layout_relative_path);
+    masm_span.attribute("recode.source.masm.linkage_source", "function_snapshots");
+    masm_span.attribute("recode.source.masm.cpp_source_read", false);
     std::optional<telemetry::Span> capture_span{std::in_place, "source.file.masm.capture",
                                                 telemetry::current_operation_id(),
                                                 telemetry::SpanKind::internal, "source"};
-    capture_span->attribute("recode.source.masm.path", source_file.relative_path);
+    capture_span->attribute("recode.source.masm.path", layout_relative_path);
     masm::Input input;
-    input.implementation_relative_path = source_file.relative_path;
+        input.implementation_relative_path = std::string{layout_relative_path};
     input.preferred_image_base = context_.query_state.preferred_image_base;
     input.non_strict_errors = context_.masm_non_strict_errors;
     input.global_definitions = std::move(global_definitions);
@@ -609,19 +639,10 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     masm::InstructionLocationIndex instruction_locations;
     std::size_t instruction_count{};
     std::size_t instruction_bytes{};
-    const auto source_text_context = generated_source_text_context(query, {}, false, false);
-    const auto function_name = [&](const core::FunctionSnapshot& function) {
-        auto effective_name = function.name;
-        if (const auto rename = context_.source_state.function_renames.find(function.key.entity.value());
-            rename != context_.source_state.function_renames.end())
-            effective_name = rename->second.second;
-        return source::TypeRendering::source_qualified_function_name(
-            effective_name, function.namespace_name, source_text_context.source_namespace_name);
-    };
     std::optional<telemetry::Span> instruction_capture_span{std::in_place,
         "source.file.masm.instruction_capture", telemetry::current_operation_id(),
         telemetry::SpanKind::internal, "source"};
-    instruction_capture_span->attribute("recode.source.masm.path", source_file.relative_path);
+    instruction_capture_span->attribute("recode.source.masm.path", layout_relative_path);
     const masm::MaterializationService materialization_service;
     std::size_t unknown_instruction_count{};
     std::size_t unknown_instruction_redecoded_count{};
@@ -705,7 +726,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     std::optional<telemetry::Span> layout_span{std::in_place,
         "source.file.masm.instruction_layout_recovery", telemetry::current_operation_id(),
         telemetry::SpanKind::internal, "source"};
-    layout_span->attribute("recode.source.masm.path", source_file.relative_path);
+    layout_span->attribute("recode.source.masm.path", layout_relative_path);
     const auto instruction_gaps = materialization_service.find_instruction_gaps(input, functions);
     layout_span->attribute("recode.source.masm.gap_candidate_count",
                            static_cast<std::int64_t>(instruction_gaps.size()));
@@ -842,37 +863,26 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     instruction_capture_span->result("instructions_captured");
     instruction_capture_span.reset();
 
-    // Function link identities were produced with the exact emitted C++ ABI and persisted with this source
-    // generation. MASM must not rediscover them by parsing the generated declaration.
+    // Function link identities use analyzed names, namespaces, and entry addresses, independent of C++ materialization.
     telemetry::Span linkage_span{"source.file.masm.linkage_metadata", telemetry::current_operation_id(),
                                  telemetry::SpanKind::internal, "source"};
-    linkage_span.attribute("recode.source.masm.path", source_file.relative_path);
-    linkage_span.attribute("recode.source.masm.file_generation",
-                           static_cast<std::int64_t>(source_file.generation));
+    linkage_span.attribute("recode.source.masm.path", layout_relative_path);
     linkage_span.attribute("recode.source.masm.function_count", static_cast<std::int64_t>(functions.size()));
     linkage_span.attribute("recode.source.masm.linkage_row_count",
                            static_cast<std::int64_t>(function_linkages.size()));
     std::optional<telemetry::Span> linker_identity_span{std::in_place, "source.file.masm.linker_identity",
         telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
-    linker_identity_span->attribute("recode.source.masm.path", source_file.relative_path);
-    std::vector<core::DataTypeDescriptor> types;
-
+    linker_identity_span->attribute("recode.source.masm.path", layout_relative_path);
     const auto linked_functions = materialization_service.apply_function_linkages(input, function_linkages);
     if (!linked_functions) {
         linkage_span.fail(linked_functions.error(), "function_linkage_assignment_failed");
         throw RpcError{-32001, linked_functions.error().message};
     }
     linkage_span.attribute("recode.source.masm.linkage_diagnostic_count", std::int64_t{0});
-    linkage_span.result("same_generation_linker_identities_applied");
-    std::unordered_map<std::string, std::string> link_names_by_entity;
-    link_names_by_entity.reserve(input.functions.size());
+    linkage_span.result("structured_linker_identities_applied");
+    link_names_by_entity.reserve(link_names_by_entity.size() + input.functions.size());
     for (const auto& function : input.functions)
         link_names_by_entity.emplace(function.entity_id, function.msvc_link_name);
-    if (source_file.assembly_only)
-        for (auto& function : input.functions) {
-            function.public_definition = false;
-            function.emit_private_definition = true;
-        }
     linker_identity_span->attribute("recode.source.masm.type_closure_count", static_cast<std::int64_t>(types.size()));
     linker_identity_span->attribute("recode.source.masm.function_link_name_count",
                                     static_cast<std::int64_t>(input.functions.size()));
@@ -880,7 +890,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     linker_identity_span.reset();
 
     auto reference_capture = recode::runtime::source_materialization::capture_masm_references(
-        query, reference_addresses, source_file.relative_path);
+        query, reference_addresses, layout_relative_path);
     if (!reference_capture)
         throw RpcError{-32001, "Unable to capture bounded MASM references: " + reference_capture.error().message};
     references_by_address = std::move(reference_capture->references_by_address);
@@ -947,7 +957,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     std::optional<telemetry::Span> switch_table_span{std::in_place,
         "source.file.masm.switch_table_resolution", telemetry::current_operation_id(),
         telemetry::SpanKind::internal, "source"};
-    switch_table_span->attribute("recode.source.masm.path", source_file.relative_path);
+    switch_table_span->attribute("recode.source.masm.path", layout_relative_path);
     for (const auto& candidate : switch_candidates)
         switch_starts.emplace(candidate.table);
     switch_table_span->attribute("recode.source.masm.candidate_count",
@@ -1356,7 +1366,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 recovered_instruction_addresses.end());
             if (!recovered_instruction_addresses.empty()) {
                 const auto recovered_references = recode::runtime::source_materialization::capture_masm_references(
-                    query, recovered_instruction_addresses, source_file.relative_path);
+                    query, recovered_instruction_addresses, layout_relative_path);
                 if (!recovered_references)
                     throw RpcError{-32001, "Unable to capture references in recovered MASM switch case blocks: " +
                                                recovered_references.error().message};
@@ -1540,7 +1550,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     telemetry::Span address_taken_code_span{"source.file.masm.address_taken_code_targets",
                                              telemetry::current_operation_id(),
                                              telemetry::SpanKind::internal, "source"};
-    address_taken_code_span.attribute("recode.source.masm.path", source_file.relative_path);
+    address_taken_code_span.attribute("recode.source.masm.path", layout_relative_path);
     address_taken_code_span.attribute("recode.source.masm.candidate_count",
                                       static_cast<std::int64_t>(address_taken_code_candidates.size()));
     std::vector<core::Address> address_taken_code_addresses(address_taken_code_candidates.begin(),
@@ -1628,7 +1638,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             }
             telemetry::log(telemetry::Severity::warning, "source",
                            "MASM could not prove a bounded terminal body for an address-taken executable target",
-                           std::array{telemetry::Field{"recode.source.file.relative_path", source_file.relative_path},
+                    std::array{telemetry::Field{"recode.source.file.relative_path", std::string{layout_relative_path}},
                                       telemetry::Field{"recode.source.masm.code_target_address",
                                                        static_cast<std::int64_t>(address.offset)}});
             continue;
@@ -1778,7 +1788,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
 
     std::optional<telemetry::Span> read_only_capture_span{std::in_place, "source.file.masm.read_only_capture",
         telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
-    read_only_capture_span->attribute("recode.source.masm.path", source_file.relative_path);
+    read_only_capture_span->attribute("recode.source.masm.path", layout_relative_path);
     std::map<core::Address, masm::MemoryReadRequirements> memory_reads;
     std::set<std::pair<core::Address, core::Address>> copy_read_edges;
     std::size_t guarded_indexed_read_count{};
@@ -1996,7 +2006,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     std::optional<telemetry::Span> global_resolution_span{std::in_place,
         "source.file.masm.global_resolution", telemetry::current_operation_id(),
         telemetry::SpanKind::internal, "source"};
-    global_resolution_span->attribute("recode.source.masm.path", source_file.relative_path);
+    global_resolution_span->attribute("recode.source.masm.path", layout_relative_path);
     global_resolution_span->attribute("recode.source.masm.address_target_count",
                                       static_cast<std::int64_t>(reference_target_addresses.size()));
     // Load bounded ownership candidates. A preceding candidate only owns a reference inside its declared storage.
@@ -2084,8 +2094,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                        selected_symbols.error().message};
         referenced_symbols.insert(referenced_symbols.end(), selected_symbols->begin(), selected_symbols->end());
     }
-    // Definitions reuse ABI identities produced by the same source generation. A stored external_identity can name
-    // the original binary symbol rather than the generated C++ definition, so generated identities take precedence.
     std::vector<std::string> referenced_function_ids;
     for (const auto& function : referenced_functions)
         if (!link_names_by_entity.contains(function.key.entity.value()) && !function.external &&
@@ -2098,121 +2106,13 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     telemetry::Span referenced_linkage_span{"source.file.masm.referenced_linkage_resolution",
                                              telemetry::current_operation_id(),
                                              telemetry::SpanKind::internal, "source"};
-    referenced_linkage_span.attribute("recode.source.masm.path", source_file.relative_path);
+    referenced_linkage_span.attribute("recode.source.masm.path", layout_relative_path);
     referenced_linkage_span.attribute("recode.source.masm.referenced_function_count",
                                       static_cast<std::int64_t>(referenced_function_ids.size()));
-    constexpr std::size_t function_linkage_batch_size{500U};
-    for (std::size_t offset{}; !source_file.assembly_only && offset < referenced_function_ids.size();
-         offset += function_linkage_batch_size) {
-        const auto count = std::min(function_linkage_batch_size, referenced_function_ids.size() - offset);
-        const auto linkages = project_provider.source_function_linkages(
-            std::span<const std::string>{referenced_function_ids}.subspan(offset, count));
-        if (!linkages)
-            throw RpcError{-32001, "Unable to resolve generated linker identities for MASM references: " +
-                                       linkages.error().message};
-        referenced_function_linkage_count += linkages->size();
-        for (const auto& linkage : *linkages) {
-            if (linkage.link_name.empty())
-                throw RpcError{-32001, "Unable to resolve the generated ABI linker identity for " +
-                                           linkage.function_id + ": " + linkage.diagnostic};
-            link_names_by_entity.insert_or_assign(linkage.function_id, linkage.link_name);
-        }
-    }
-    if (source_file.assembly_only)
-        for (const auto& function : referenced_functions)
-            if (!function.external && !function.body.ranges().empty())
-                link_names_by_entity.try_emplace(function.key.entity.value(),
-                    masm::local_function_link_name(function.key.entry, "function-asm"));
-    std::vector<std::string> missing_function_linkages;
-    for (const auto& function_id : referenced_function_ids)
-        if (!link_names_by_entity.contains(function_id))
-            missing_function_linkages.push_back(function_id);
-    referenced_linkage_span.attribute("recode.source.masm.current_linkage_count",
-                                      static_cast<std::int64_t>(referenced_function_linkage_count));
-    referenced_linkage_span.attribute("recode.source.masm.missing_linkage_count",
-                                      static_cast<std::int64_t>(missing_function_linkages.size()));
-    if (!missing_function_linkages.empty()) {
-        // Link names must come from the generation that emits each C++ definition. A referenced function without a
-        // current row has not finished C++ source materialization yet. First publish the bounded referenced-function
-        // source closure, then let that coordinator generate its MASM companions after all of those C++ linkage rows
-        // are current. This avoids retry cycles while still producing companions for every called function.
-        if (schedule_missing_dependencies) {
-            const auto queued = context_.project_state.facade->enqueue_decompilation_refresh(
-                {}, missing_function_linkages, false, 0, {}, true, 0U, {}, {}, true, false);
-            if (!queued) {
-                const core::Error diagnostic = core::Error::make(
-                    core::DiagnosticCode::resource_unavailable,
-                    "MASM companion is waiting for referenced function linker metadata", queued.error().message);
-                referenced_linkage_span.fail(diagnostic, "referenced_source_refresh_enqueue");
-                throw RpcError{-32001, diagnostic.message + ": " + diagnostic.remediation};
-            }
-            referenced_linkage_span.attribute("recode.source.masm.refresh_coordinator_queued", true);
-            telemetry::log(
-                telemetry::Severity::warning, "source",
-                "MASM companion is waiting for current linker metadata from referenced functions",
-                std::array{telemetry::Field{"recode.source.file.identity", source_file.source_identity.id},
-                           telemetry::Field{"recode.source.file.relative_path", source_file.relative_path},
-                           telemetry::Field{"recode.source.masm.missing_linkage_count",
-                                            static_cast<std::int64_t>(missing_function_linkages.size())}});
-            referenced_linkage_span.result("referenced_source_materialization_queued");
-        } else {
-            referenced_linkage_span.attribute("recode.source.masm.refresh_coordinator_queued", false);
-            referenced_linkage_span.result("referenced_source_materialization_still_pending");
-        }
-        throw RpcError{masm_dependency_pending_error_code,
-                       "MASM companion regeneration is waiting for source materialization of " +
-                           std::to_string(missing_function_linkages.size()) + " referenced function(s)."};
-    }
-    referenced_linkage_span.result("current_linker_identities_loaded");
     std::vector<std::string> referenced_type_ids;
     for (const auto& symbol : referenced_symbols)
         if (symbol.data_type)
             referenced_type_ids.push_back(symbol.data_type->value());
-    std::ranges::sort(referenced_type_ids);
-    referenced_type_ids.erase(std::unique(referenced_type_ids.begin(), referenced_type_ids.end()),
-                              referenced_type_ids.end());
-    std::unordered_set<std::string> known_type_ids;
-    known_type_ids.reserve(types.size() + referenced_type_ids.size());
-    for (const auto& type : types)
-        known_type_ids.emplace(type.id);
-    for (std::size_t cursor{}; cursor < referenced_type_ids.size();) {
-        if (types.size() >= masm::capture_limits.types)
-            throw RpcError{-32001, "MASM reference type closure exceeds its 16384-descriptor bound."};
-        const auto remaining = std::min(core::contracts::maximum_project_model_type_descriptor_lookup_count,
-                                        referenced_type_ids.size() - cursor);
-        std::vector<std::string> batch;
-        batch.reserve(remaining);
-        for (const auto& id : std::span<const std::string>{referenced_type_ids}.subspan(cursor, remaining))
-            if (!id.empty() && !known_type_ids.contains(id))
-                batch.push_back(id);
-        cursor += remaining;
-        if (batch.empty())
-            continue;
-        const auto selected_types = project_provider.data_types_by_identity_checked(batch);
-        if (!selected_types)
-            throw RpcError{-32001, "Unable to read MASM reference type descriptors: " +
-                                       selected_types.error().message};
-        for (const auto& type : *selected_types) {
-            if (known_type_ids.emplace(type.id).second)
-                types.push_back(type);
-            if (!type.element_type.empty() && !known_type_ids.contains(type.element_type))
-                referenced_type_ids.push_back(type.element_type);
-            if (type.function_signature) {
-                const auto& signature = *type.function_signature;
-                if (!signature.return_type.empty() && !known_type_ids.contains(signature.return_type))
-                    referenced_type_ids.push_back(signature.return_type);
-                for (const auto& parameter : signature.parameters)
-                    if (!parameter.type_id.empty() && !known_type_ids.contains(parameter.type_id))
-                        referenced_type_ids.push_back(parameter.type_id);
-            }
-        }
-    }
-    std::ranges::sort(types, {}, &core::DataTypeDescriptor::id);
-    types.erase(std::unique(types.begin(), types.end(), [](const auto& left, const auto& right) {
-                    return left.id == right.id;
-                }),
-                types.end());
-
     std::vector<std::string> referenced_global_ids(reference_global_symbol_ids.begin(),
                                                     reference_global_symbol_ids.end());
     for (const auto& symbol : referenced_symbols)
@@ -2232,67 +2132,69 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         referenced_globals_by_id.insert(std::make_move_iterator(globals.begin()),
                                         std::make_move_iterator(globals.end()));
     }
-    std::map<std::string, core::SourceMaterializationGlobalLinkage, std::less<>> global_linkages_by_id;
-    constexpr std::size_t global_linkage_batch_size{500U};
-    for (std::size_t offset{}; offset < referenced_global_ids.size(); offset += global_linkage_batch_size) {
-        const auto count = std::min(global_linkage_batch_size, referenced_global_ids.size() - offset);
-        const auto linkages = project_provider.source_global_linkages(
-            std::span<const std::string>{referenced_global_ids}.subspan(offset, count));
-        if (!linkages)
-            throw RpcError{-32001, "Unable to resolve generated global linker identities for MASM references: " +
-                                       linkages.error().message};
-        for (const auto& linkage : *linkages) {
-            if (linkage.link_name.empty())
-                throw RpcError{-32001, "Unable to resolve the generated ABI linker identity for " +
-                                           linkage.global_id + ": " + linkage.diagnostic};
-            link_names_by_entity.insert_or_assign(linkage.global_id, linkage.link_name);
-            global_linkages_by_id.emplace(linkage.global_id, linkage);
-        }
+    for (const auto& [id, global] : referenced_globals_by_id) {
+        static_cast<void>(id);
+        if (!global.type_id.empty())
+            referenced_type_ids.push_back(global.type_id);
     }
-    const auto is_import_symbol = [](const core::Symbol& symbol) {
-        return symbol.source == core::SymbolSource::import &&
-               (symbol.kind == core::SymbolKind::external ||
-                (symbol.kind == core::SymbolKind::data && symbol.name.starts_with("__imp_")));
-    };
-    const auto import_link_name = [](const core::Symbol& symbol) -> std::optional<std::string> {
-        if (symbol.source != core::SymbolSource::import || symbol.name.empty())
-            return std::nullopt;
-        if (symbol.kind == core::SymbolKind::data && symbol.name.starts_with("__imp_"))
-            return symbol.name;
-        if (symbol.kind != core::SymbolKind::external)
-            return std::nullopt;
-        if (symbol.name.starts_with("__imp_"))
-            return symbol.name;
-        return "__imp_" + symbol.name;
-    };
-    std::unordered_set<std::string> external_function_ids;
     for (const auto& function : referenced_functions)
-        if (function.external || function.body.ranges().empty())
-            external_function_ids.emplace(function.key.entity.value());
-    std::size_t mapped_import_symbol_count{};
-    for (const auto& symbol : referenced_symbols)
-        if (const auto link_name = import_link_name(symbol)) {
-            link_names_by_entity.try_emplace(symbol.id.value(), *link_name);
-            ++mapped_import_symbol_count;
-        } else if (!external_function_ids.contains(symbol.id.value()) &&
-                   symbol.kind != core::SymbolKind::label && symbol.kind != core::SymbolKind::data &&
-                   masm::valid_msvc_link_name(symbol.external_identity)) {
-            link_names_by_entity.try_emplace(symbol.id.value(), symbol.external_identity);
+        if (function.signature) {
+            referenced_type_ids.push_back(function.signature->return_type.value());
+            for (const auto& parameter : function.signature->parameters)
+                referenced_type_ids.push_back(parameter.type.value());
         }
-    masm_span.attribute("recode.source.masm.import_symbol_count",
-                        static_cast<std::int64_t>(mapped_import_symbol_count));
+    append_type_closure(referenced_type_ids);
+
+    for (const auto& function : referenced_functions) {
+        if (function.external || function.body.ranges().empty() ||
+            link_names_by_entity.contains(function.key.entity.value()))
+            continue;
+        const auto qualified_name = function_name(function);
+        const core::SourceMaterializationFunctionLinkageRequest request{
+            function.key.entity.value(), qualified_name, false,
+            function.signature ? std::addressof(*function.signature) : nullptr};
+        const auto linkage = context_.materialization_service->resolve_function_linkage(request, types);
+        if (!linkage || linkage->link_name.empty())
+            throw RpcError{-32001, "Unable to resolve structured MASM function linker identity for " +
+                                       function.key.entity.value() + ": " +
+                                       (linkage ? std::string{"the materializer returned an empty name"}
+                                                : linkage.error().message)};
+        if (link_names_by_entity.try_emplace(function.key.entity.value(), linkage->link_name).second)
+            ++referenced_function_linkage_count;
+    }
+    std::vector<std::string> missing_function_linkages;
+    for (const auto& function_id : referenced_function_ids)
+        if (!link_names_by_entity.contains(function_id))
+            missing_function_linkages.push_back(function_id);
+    referenced_linkage_span.attribute("recode.source.masm.current_linkage_count",
+                                      static_cast<std::int64_t>(referenced_function_linkage_count));
+    referenced_linkage_span.attribute("recode.source.masm.missing_linkage_count",
+                                      static_cast<std::int64_t>(missing_function_linkages.size()));
+    if (!missing_function_linkages.empty())
+        throw RpcError{-32001, "Unable to resolve referenced function snapshots for " +
+                                   std::to_string(missing_function_linkages.size()) + " MASM symbol(s)."};
+    referenced_linkage_span.result("structured_function_snapshots_loaded");
+
     std::unordered_map<std::string, const core::Symbol*> referenced_symbols_by_id;
     referenced_symbols_by_id.reserve(referenced_symbols.size());
     for (const auto& symbol : referenced_symbols)
         referenced_symbols_by_id.emplace(symbol.id.value(), std::addressof(symbol));
+    std::unordered_set<std::string> external_function_ids;
+    for (const auto& function : referenced_functions)
+        if (function.external)
+            external_function_ids.emplace(function.key.entity.value());
     const auto has_import_symbol_at = [&](const core::Address& address) {
         const auto ids = reference_symbol_ids_by_address.find(address);
-        if (ids == reference_symbol_ids_by_address.end())
-            return false;
-        return std::ranges::any_of(ids->second, [&](const std::string& id) {
-            const auto symbol = referenced_symbols_by_id.find(id);
-            return symbol != referenced_symbols_by_id.end() && is_import_symbol(*symbol->second);
-        });
+        if (ids != reference_symbol_ids_by_address.end() &&
+            std::ranges::any_of(ids->second, [&](const std::string& id) {
+                const auto symbol = referenced_symbols_by_id.find(id);
+                return symbol != referenced_symbols_by_id.end() &&
+                       masm::references::is_import_symbol(*symbol->second);
+            }))
+            return true;
+        const auto function = function_ids_by_reference_address.find(address);
+        return function != function_ids_by_reference_address.end() &&
+               external_function_ids.contains(function->second);
     };
     const auto unique_import_symbol_at = [&](const core::Address& address) -> const core::Symbol* {
         const auto ids = reference_symbol_ids_by_address.find(address);
@@ -2301,7 +2203,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         const core::Symbol* result{};
         for (const auto& id : ids->second) {
             const auto symbol = referenced_symbols_by_id.find(id);
-            if (symbol == referenced_symbols_by_id.end() || !is_import_symbol(*symbol->second))
+            if (symbol == referenced_symbols_by_id.end() ||
+                !masm::references::is_import_symbol(*symbol->second))
                 continue;
             if (result != nullptr)
                 return nullptr;
@@ -2310,6 +2213,43 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         return result;
     };
 
+    std::map<std::string, std::string, std::less<>> global_link_names_by_id;
+    for (const auto& [id, global] : referenced_globals_by_id) {
+        if (global.space.empty())
+            continue;
+        const core::Address global_address{core::AddressSpaceId{global.space}, global.address};
+        // Imported IAT slots are provided by the selected import library, not by a generated global definition.
+        // Their type may intentionally be opaque in the analyzed snapshot, so retain the imported symbol identity
+        // resolved below instead of asking the ordinary data-object mangler to invent a typed definition name.
+        if (has_import_symbol_at(global_address))
+            continue;
+        const auto global_symbol = referenced_symbols_by_id.find(id);
+        if (global_symbol != referenced_symbols_by_id.end() &&
+            global_symbol->second->kind == core::SymbolKind::label)
+            continue;
+        const auto qualified_name = source::TypeRendering::source_global_qualified_name(
+            global.name, global.namespace_name, global.id, source_text_context.source_namespace_name);
+        const core::SourceMaterializationGlobalLinkageRequest request{
+            id, qualified_name, global.type_id, {}, {}, false};
+        const auto linkage = context_.materialization_service->resolve_global_linkage(request, types);
+        if (!linkage || linkage->link_name.empty())
+            throw RpcError{-32001, "Unable to resolve structured MASM global linker identity for " + id + ": " +
+                                       (linkage ? std::string{"the materializer returned an empty name"}
+                                                : linkage.error().message)};
+        link_names_by_entity.insert_or_assign(id, linkage->link_name);
+        global_link_names_by_id.emplace(id, linkage->link_name);
+    }
+    std::size_t mapped_import_symbol_count{};
+    for (const auto& symbol : referenced_symbols)
+        if (const auto link_name = masm::references::import_symbol_link_name(symbol)) {
+            link_names_by_entity.insert_or_assign(symbol.id.value(), *link_name);
+            ++mapped_import_symbol_count;
+        } else if (symbol.kind != core::SymbolKind::label && symbol.kind != core::SymbolKind::data &&
+                   masm::valid_msvc_link_name(symbol.external_identity)) {
+            link_names_by_entity.try_emplace(symbol.id.value(), symbol.external_identity);
+        }
+    masm_span.attribute("recode.source.masm.import_symbol_count",
+                        static_cast<std::int64_t>(mapped_import_symbol_count));
     std::unordered_map<std::string, std::string> readable_reference_names_by_id;
     for (const auto& function : referenced_functions)
         readable_reference_names_by_id.emplace(function.key.entity.value(), function_name(function));
@@ -2324,12 +2264,12 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     global_resolution_span->attribute("recode.source.masm.global_symbol_count",
                                       static_cast<std::int64_t>(referenced_globals_by_id.size()));
     global_resolution_span->attribute("recode.source.masm.global_declaration_count",
-                                      static_cast<std::int64_t>(global_linkages_by_id.size()));
+                                      static_cast<std::int64_t>(global_link_names_by_id.size()));
 
     std::vector<masm::GlobalOwnerCandidate> global_owner_candidates;
     global_owner_candidates.reserve(referenced_globals_by_id.size());
     for (const auto& [id, global] : referenced_globals_by_id)
-        if (link_names_by_entity.contains(id) && global_linkages_by_id.contains(id))
+        if (link_names_by_entity.contains(id) && global_link_names_by_id.contains(id))
             global_owner_candidates.push_back(
                 {id, core::Address{core::AddressSpaceId{global.space}, global.address}, global.size});
     const auto global_owner_candidate_count = global_owner_candidates.size();
@@ -2365,7 +2305,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     telemetry::Span global_owner_resolution_span{"source.file.masm.global_owner_resolution",
                                                  telemetry::current_operation_id(),
                                                  telemetry::SpanKind::internal, "source"};
-    global_owner_resolution_span.attribute("recode.source.masm.path", source_file.relative_path);
+    global_owner_resolution_span.attribute("recode.source.masm.path", layout_relative_path);
     std::size_t global_owner_lookup_count{};
     std::size_t global_owner_exact_match_count{};
     std::size_t global_owner_interior_match_count{};
@@ -2405,7 +2345,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
 
     telemetry::Span copied_data_span{"source.file.masm.copied_data_ownership", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
-    copied_data_span.attribute("recode.source.masm.path", source_file.relative_path);
+    copied_data_span.attribute("recode.source.masm.path", layout_relative_path);
     std::map<core::Address, std::string> local_read_only_labels;
     std::erase_if(input.read_only_data, [&](const masm::ReadOnlyData& copy) {
         if (has_import_symbol_at(copy.source_address))
@@ -2620,7 +2560,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     global_owner_resolution_span.result("references_resolved");
     telemetry::Span render_span{"source.file.masm.render", telemetry::current_operation_id(),
                                 telemetry::SpanKind::internal, "source"};
-    render_span.attribute("recode.source.masm.path", source_file.relative_path);
+    render_span.attribute("recode.source.masm.path", layout_relative_path);
     render_span.attribute("recode.source.masm.function_count", static_cast<std::int64_t>(input.functions.size()));
     render_span.attribute("recode.source.masm.instruction_count", static_cast<std::int64_t>(instruction_count));
     render_span.attribute("recode.source.masm.read_only_range_count",
@@ -2642,7 +2582,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         if (address_begin == std::string::npos || address_end == std::string::npos)
             continue;
         const std::array fields{
-            telemetry::Field{"recode.source.masm.path", source_file.relative_path},
+            telemetry::Field{"recode.source.masm.path", std::string{layout_relative_path}},
             telemetry::Field{"recode.source.masm.source_address",
                              diagnostic.substr(address_begin + 4U, address_end - address_begin - 4U)}};
         render_span.event("copied_address_unresolved", fields);
@@ -2650,7 +2590,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     }
     if (unresolved_address_fields != 0)
         telemetry::log(telemetry::Severity::warning, "source", "MASM retained unresolved copied address fields",
-                       std::array{telemetry::Field{"recode.source.masm.path", source_file.relative_path},
+                       std::array{telemetry::Field{"recode.source.masm.path", std::string{layout_relative_path}},
                                   telemetry::Field{"recode.source.masm.unresolved_address_field_count",
                                                    static_cast<std::int64_t>(unresolved_address_fields)}});
     const auto diagnostic_event_count = std::min(output->diagnostics.size(), masm::capture_limits.diagnostic_events);
@@ -2659,7 +2599,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         const auto bounded_diagnostic = std::string{std::string_view{diagnostic}.substr(0U,
             masm::capture_limits.diagnostic_bytes)};
         const std::array fields{
-            telemetry::Field{"recode.source.masm.path", std::string{source_file.relative_path}},
+            telemetry::Field{"recode.source.masm.path", std::string{layout_relative_path}},
             telemetry::Field{"recode.source.masm.diagnostic_index", static_cast<std::int64_t>(index)},
             telemetry::Field{"recode.source.masm.diagnostic", bounded_diagnostic},
             telemetry::Field{"recode.source.masm.diagnostic_truncated",

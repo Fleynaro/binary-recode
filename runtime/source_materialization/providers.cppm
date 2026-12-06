@@ -2006,6 +2006,69 @@ public:
     [[nodiscard]] auto data_types_by_identity_checked(std::span<const std::string> ids) const {
         return query_->data_types_by_identity_checked(ids);
     }
+    /// Loads only the transitive type graph rooted by one bounded set of stable project type identities.
+    /// Primitive/transient signature spellings are intentionally left to the caller's mangler.
+    [[nodiscard]] core::Result<std::vector<core::DataTypeDescriptor>> data_type_closure_checked(
+        std::span<const std::string> roots, std::size_t maximum_type_count = 16'384U) const {
+        constexpr std::size_t batch_size{core::contracts::maximum_project_model_type_descriptor_lookup_count};
+        if (maximum_type_count == 0U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "A project type closure requires a positive type budget"));
+
+        std::vector<std::string> pending;
+        pending.reserve(std::min(roots.size(), maximum_type_count));
+        std::unordered_set<std::string> requested;
+        requested.reserve(std::min(roots.size() * 2U, maximum_type_count));
+        const auto enqueue = [&](std::string_view id) {
+            if ((!id.starts_with("type.") && !id.starts_with("ghidra.type.")) ||
+                !requested.emplace(id).second)
+                return true;
+            if (requested.size() > maximum_type_count)
+                return false;
+            pending.emplace_back(id);
+            return true;
+        };
+        for (const auto& root : roots)
+            if (!enqueue(root))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "Project type closure exceeds its configured type budget"));
+
+        std::vector<core::DataTypeDescriptor> types;
+        types.reserve(std::min(pending.size(), maximum_type_count));
+        for (std::size_t cursor{}; cursor < pending.size();) {
+            const auto count = std::min(batch_size, pending.size() - cursor);
+            const auto selected = query_->data_types_by_identity_checked(
+                std::span<const std::string>{pending}.subspan(cursor, count));
+            if (!selected)
+                return std::unexpected(selected.error());
+            cursor += count;
+            for (const auto& type : *selected) {
+                types.push_back(type);
+                if (!type.element_type.empty() && !enqueue(type.element_type))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Project type closure exceeds its configured type budget"));
+                if (type.function_signature) {
+                    const auto& signature = *type.function_signature;
+                    if (!signature.return_type.empty() && !enqueue(signature.return_type))
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "Project type closure exceeds its configured type budget"));
+                    for (const auto& parameter : signature.parameters)
+                        if (!parameter.type_id.empty() && !enqueue(parameter.type_id))
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::resource_unavailable,
+                                "Project type closure exceeds its configured type budget"));
+                }
+            }
+        }
+        std::ranges::sort(types, {}, &core::DataTypeDescriptor::id);
+        types.erase(std::unique(types.begin(), types.end(), [](const auto& left, const auto& right) {
+                        return left.id == right.id;
+                    }),
+                    types.end());
+        return types;
+    }
     [[nodiscard]] auto source_file_function_linkages(const core::SourceFileIdentity& identity) const {
         return runtime_access_->source_file_function_linkages(identity);
     }

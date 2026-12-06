@@ -7,9 +7,24 @@ import recode.core.diagnostics;
 import recode.core.function;
 import recode.core.memory_region;
 import recode.core.reference;
+import recode.core.symbol;
 import recode.source_materialization.masm.data_sections;
 
 export namespace recode::source_materialization::masm::references {
+
+/// Identifies imported project symbols, including import labels whose normalized kind is not `external`.
+[[nodiscard]] inline bool is_import_symbol(const core::Symbol& symbol) noexcept {
+    return symbol.source == core::SymbolSource::import && !symbol.name.empty();
+}
+
+/// Returns the MSVC import-address-table symbol for a structured imported symbol identity.
+[[nodiscard]] inline std::optional<std::string> import_symbol_link_name(const core::Symbol& symbol) {
+    if (!is_import_symbol(symbol))
+        return std::nullopt;
+    if (symbol.name.starts_with("__imp_"))
+        return symbol.name;
+    return "__imp_" + symbol.name;
+}
 
 /// Candidate selected by the shared sorted address lookup, before a consumer applies its extent/section policy.
 struct NearestAddress final {

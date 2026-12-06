@@ -1654,7 +1654,31 @@ TEST(MsvcNameMangler, MatchesTheMSVCX64FreeFunctionPointerMethodAndGlobalSpellin
     const auto global = masm::MsvcNameMangler{}.global("n::g", "type.int4", types);
     ASSERT_TRUE(global) << global.error().message;
     EXPECT_EQ(*global, "?g@n@@3HA");
-    EXPECT_FALSE(masm::MsvcNameMangler{}.function("n::unknown", nullptr, types));
+    const auto unknown_signature = masm::MsvcNameMangler{}.function("n::unknown", nullptr, types);
+    ASSERT_TRUE(unknown_signature) << unknown_signature.error().message;
+    EXPECT_EQ(*unknown_signature, "?unknown@n@@YAXXZ");
+}
+
+TEST(MasmReferenceResolver, TreatsImportedLabelsAsImportAddressTableSymbols) {
+    core::Symbol imported_label;
+    imported_label.id = core::EntityId{"Symbols:import-label"};
+    imported_label.name = "heap_graph_published";
+    imported_label.kind = core::SymbolKind::label;
+    imported_label.source = core::SymbolSource::import;
+
+    EXPECT_TRUE(masm::references::is_import_symbol(imported_label));
+    const auto label_link_name = masm::references::import_symbol_link_name(imported_label);
+    ASSERT_TRUE(label_link_name);
+    EXPECT_EQ(*label_link_name, "__imp_heap_graph_published");
+
+    imported_label.name = "__imp_heap_graph_published";
+    const auto decorated_link_name = masm::references::import_symbol_link_name(imported_label);
+    ASSERT_TRUE(decorated_link_name);
+    EXPECT_EQ(*decorated_link_name, "__imp_heap_graph_published");
+
+    imported_label.source = core::SymbolSource::analysis;
+    EXPECT_FALSE(masm::references::is_import_symbol(imported_label));
+    EXPECT_FALSE(masm::references::import_symbol_link_name(imported_label));
 }
 
 TEST(MsvcNameMangler, ResolvesRecoveredBuiltinAliasesAndPdbVoidPointerForFunctionParameters) {

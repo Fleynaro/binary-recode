@@ -36,7 +36,8 @@ private:
 public:
     /// Decorates one ordinary function using the free-function form emitted by C++ materialization.
     /// @param qualified_name Exact emitted function spelling, optionally namespace-qualified with `::`.
-    /// @param signature Recovered return and parameter types; must be non-null.
+    /// @param signature Recovered return and parameter types; null means the project has no prototype yet and uses
+    /// the stable `void function()` linker spelling until structured ABI facts become available.
     /// @param types Type descriptors used to resolve canonical identities; transient spellings are also supported.
     /// @return The x64 MSVC linker name, or an unsupported diagnostic for an unrepresentable signature.
     /// The source renderer spells recovered `thiscall` receivers as explicit parameters inside namespaces.
@@ -46,8 +47,6 @@ public:
         const auto parts = split_qualified_name(qualified_name);
         if (parts.empty())
             return unsupported("Function name is empty or not a canonical qualified C++ identifier");
-        if (signature == nullptr)
-            return unsupported("An exact function signature is required to produce an MSVC linker identity");
         TypeEncodingContext context;
         std::string result{"?"};
         result += parts.back();
@@ -58,6 +57,15 @@ public:
             context.name_back_references.emplace_back(parts[index]);
         }
         result += "@@YA";
+
+        // A missing prototype is normal before native decompilation has recovered a function signature. The
+        // assembler still needs a stable COFF identity, so use the conventional empty-prototype spelling while
+        // keeping the analyzed function name and namespace exactly as captured. Once a typed signature exists,
+        // the normal path below emits its full ABI suffix.
+        if (signature == nullptr) {
+            result += "XXZ";
+            return result;
+        }
 
         const auto return_code = function_return_type_code(signature->return_type.value(), types, context);
         if (!return_code)

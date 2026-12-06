@@ -785,6 +785,12 @@ TEST(SourceMaterializationService, ResolvesFunctionLinkageFromTypedEmittedAbi) {
     EXPECT_EQ(cpp_linkage->link_name, "?run@n@@YAHH@Z");
     EXPECT_FALSE(cpp_linkage->c_linkage);
 
+    const auto unavailable_signature_linkage = renderer.resolve_function_linkage(
+        core::SourceMaterializationFunctionLinkageRequest{"function.unknown-signature", "n::run", false, nullptr},
+        types);
+    ASSERT_TRUE(unavailable_signature_linkage) << unavailable_signature_linkage.error().message;
+    EXPECT_EQ(unavailable_signature_linkage->link_name, "?run@n@@YAXXZ");
+
     const auto c_linkage = renderer.resolve_function_linkage(
         core::SourceMaterializationFunctionLinkageRequest{"function.2", "n::run", true, nullptr}, types);
     ASSERT_TRUE(c_linkage) << c_linkage.error().message;
