@@ -71,6 +71,35 @@ TEST(MasmDataSectionMaterialization, MatchesAbsoluteReferenceOnlyWhenAllPointerB
         data_sections::match_reference_field_encoding(std::span{pointer_bytes}.first(7U), target, image_base, 8U));
 }
 
+TEST(MasmDataSectionMaterialization, CapturesAmd64RuntimeFunctionFieldsWithExclusiveEndRole) {
+    const std::array<std::uint8_t, 24U> directory{
+        0x00U, 0x10U, 0U, 0U, 0x30U, 0x10U, 0U, 0U, 0x00U, 0x40U, 0U, 0U,
+        0x30U, 0x10U, 0U, 0U, 0x50U, 0x10U, 0U, 0U, 0x10U, 0x40U, 0U, 0U};
+    const data_sections::ByteReader reader = [&](std::uint64_t offset, std::span<std::uint8_t> out)
+        -> core::Result<void> {
+        std::ranges::copy(std::span{directory}.subspan(static_cast<std::size_t>(offset), out.size()), out.begin());
+        return {};
+    };
+    const auto full = data_sections::capture_runtime_function_rva_fields(directory.size(), 0x5000U,
+                                                                          0U, directory.size(), reader);
+    ASSERT_TRUE(full);
+    ASSERT_EQ(full->size(), 6U);
+    EXPECT_FALSE((*full)[0].range_begin_rva);
+    EXPECT_EQ((*full)[1].target_rva, 0x1030U);
+    EXPECT_EQ((*full)[1].range_begin_rva, 0x1000U);
+    EXPECT_EQ((*full)[2].target_rva, 0x4000U);
+    EXPECT_EQ((*full)[3].target_rva, (*full)[1].target_rva);
+    EXPECT_FALSE((*full)[3].range_begin_rva);
+    const auto partial = data_sections::capture_runtime_function_rva_fields(directory.size(), 0x5000U,
+                                                                             4U, 16U, reader);
+    ASSERT_TRUE(partial);
+    ASSERT_EQ(partial->size(), 3U);
+    EXPECT_EQ(partial->front().field_offset, 4U);
+    EXPECT_EQ(partial->back().field_offset, 12U);
+    EXPECT_FALSE(data_sections::capture_runtime_function_rva_fields(directory.size(), 0x5000U, 5U, 16U, reader));
+    EXPECT_FALSE(data_sections::capture_runtime_function_rva_fields(directory.size() - 1U, 0x5000U, 0U, 12U, reader));
+}
+
 TEST(MasmDataSectionMaterialization, CapturesResourceLeafRvaFieldsWithoutReadingPayloads) {
     std::array<std::uint8_t, 64U> directory{};
     directory[14U] = 1U; // Root has one ID entry.

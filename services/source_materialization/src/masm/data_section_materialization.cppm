@@ -581,6 +581,71 @@ private:
 };
 
 /// One PE resource data-directory field that stores an image-relative target RVA.
+/// One DWORD from an AMD64 IMAGE_RUNTIME_FUNCTION_ENTRY. EndAddress carries the
+/// corresponding BeginAddress, because its original numerical value may equal another entry.
+struct RuntimeFunctionRvaField final {
+    std::uint64_t field_offset{};
+    std::uint32_t target_rva{};
+    std::optional<std::uint32_t> range_begin_rva;
+};
+
+/// Read only exception records intersecting the current capture range. All offsets here are
+/// relative to the exception directory, not to the PE section containing it.
+[[nodiscard]] inline core::Result<std::vector<RuntimeFunctionRvaField>>
+capture_runtime_function_rva_fields(std::uint64_t directory_size, std::uint32_t image_size,
+                                    std::uint64_t capture_begin, std::uint64_t capture_end,
+                                    const ByteReader& read_bytes, std::stop_token stop = {}) {
+    constexpr std::uint64_t record_size{12U};
+    if (directory_size % record_size != 0U || capture_begin > capture_end ||
+        capture_end > directory_size || directory_size > maximum_section_bytes || !read_bytes)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+            "Invalid AMD64 exception-directory capture range"));
+    std::vector<RuntimeFunctionRvaField> fields;
+    if (capture_begin == capture_end)
+        return fields;
+    constexpr std::size_t window_size{64U * 1024U};
+    BoundedByteWindow window{static_cast<std::size_t>(directory_size), window_size, read_bytes};
+    const auto dword = [](std::span<const std::uint8_t> bytes, std::size_t offset) {
+        std::uint32_t result{};
+        for (std::size_t i{}; i < 4U; ++i)
+            result |= static_cast<std::uint32_t>(bytes[offset + i]) << (8U * i);
+        return result;
+    };
+    for (auto record = capture_begin - capture_begin % record_size; record < capture_end;
+         record += record_size) {
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                "AMD64 exception-directory capture cancelled"));
+        const auto bytes = window.read(record, record_size, window_size);
+        if (!bytes)
+            return std::unexpected(bytes.error());
+        const auto begin = dword(*bytes, 0U);
+        const auto end = dword(*bytes, 4U);
+        const auto unwind = dword(*bytes, 8U);
+        if (begin == 0U && end == 0U && unwind == 0U)
+            continue; // Zero padding has no runtime-function semantics.
+        if (begin == 0U || begin >= end || end > image_size || unwind == 0U || unwind >= image_size)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                "Invalid AMD64 RUNTIME_FUNCTION entry"));
+        const std::array values{
+            RuntimeFunctionRvaField{record, begin, {}},
+            RuntimeFunctionRvaField{record + 4U, end, begin},
+            RuntimeFunctionRvaField{record + 8U, unwind, {}}};
+        for (const auto& field : values) {
+            if (field.field_offset >= capture_end || field.field_offset + 4U <= capture_begin)
+                continue;
+            if (field.field_offset < capture_begin || field.field_offset + 4U > capture_end)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                    "MASM capture splits an AMD64 runtime-function RVA field"));
+            if (fields.size() >= maximum_reference_candidates)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                    "AMD64 exception directory exceeds the bounded reference budget"));
+            fields.push_back(field);
+        }
+    }
+    return fields;
+}
+
 struct ResourceDataRvaField final {
     std::uint32_t field_offset{};
     std::uint32_t target_rva{};

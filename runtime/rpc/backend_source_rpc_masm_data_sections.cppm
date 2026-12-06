@@ -31,6 +31,8 @@ struct PeRelocationCapture final {
     std::uint32_t image_size{};
     std::uint32_t resource_directory_rva{};
     std::uint32_t resource_directory_size{};
+    std::uint32_t exception_directory_rva{};
+    std::uint32_t exception_directory_size{};
     std::uint32_t tls_directory_rva{};
     std::uint32_t tls_directory_structure_size{};
     std::uint32_t directory_rva{};
@@ -151,6 +153,7 @@ struct PeRelocationCapture final {
     const std::size_t directory_count_offset = pe32_plus ? 108U : 92U;
     const std::size_t directory_table_offset = pe32_plus ? 112U : 96U;
     constexpr std::size_t resource_directory_index{2U};
+    constexpr std::size_t exception_directory_index{3U};
     constexpr std::size_t base_relocation_directory_index{5U};
     constexpr std::size_t tls_directory_index{9U};
     if (optional_bytes.size() < directory_table_offset || optional_bytes.size() < directory_count_offset + 4U)
@@ -182,6 +185,21 @@ struct PeRelocationCapture final {
             return fail(core::Error::make(core::DiagnosticCode::projection_failure,
                                           "PE resource directory has an invalid mapped-image extent"),
                         "validate_resource_directory");
+    }
+    // AMD64 uses three DWORD RVAs per runtime-function entry. ARM64 has a different
+    // exception format; do not interpret it using the x64 schema merely because it is PE32+.
+    if (pe32_plus && read_u16(coff_bytes, 4U) == 0x8664U && directory_count > exception_directory_index) {
+        const auto offset = directory_table_offset + exception_directory_index * 8U;
+        capture.exception_directory_rva = read_u32(optional_bytes, offset);
+        capture.exception_directory_size = read_u32(optional_bytes, offset + 4U);
+        if ((capture.exception_directory_rva == 0U) != (capture.exception_directory_size == 0U) ||
+            (capture.exception_directory_rva != 0U &&
+             (capture.exception_directory_rva >= capture.image_size ||
+              capture.exception_directory_size > capture.image_size - capture.exception_directory_rva ||
+              capture.exception_directory_size > data_sections::maximum_section_bytes ||
+              capture.exception_directory_size % 12U != 0U)))
+            return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                "Invalid AMD64 exception-directory extent"), "validate_exception_directory");
     }
     if (directory_count > tls_directory_index) {
         const auto tls_entry_offset = directory_table_offset + tls_directory_index * 8U;
@@ -453,6 +471,47 @@ struct PeRelocationCapture final {
     span.attribute("recode.source.masm.section.resource_rva_candidate_count",
                    static_cast<std::int64_t>(candidates.size()));
     span.result(candidates.empty() ? "no_resource_rva_fields_in_section_part" : "captured_resource_rva_fields");
+    return candidates;
+}
+
+/// Recover all runtime-function RVAs directly from the PE directory, even if Listing
+/// did not create any xrefs. The section name is irrelevant; the data directory is authoritative.
+[[nodiscard]] core::Result<std::vector<masm::DataSectionReferenceCandidate>> exception_reference_candidates(
+    const source_materialization::ProjectSourceMaterializationQueryProvider& provider,
+    const core::MemoryRegion& region, const core::AddressRange& capture_range,
+    const PeRelocationCapture& capture, std::stop_token stop) {
+    std::vector<masm::DataSectionReferenceCandidate> candidates;
+    if (capture.exception_directory_size == 0U)
+        return candidates;
+    const auto directory_begin = capture.image_base + capture.exception_directory_rva;
+    const auto directory_end = directory_begin + capture.exception_directory_size;
+    if (capture_range.start.offset >= directory_end || capture_range.end.offset < directory_begin)
+        return candidates;
+    const auto begin = std::max(directory_begin, capture_range.start.offset) - directory_begin;
+    const auto end = std::min(directory_end - 1U, capture_range.end.offset) - directory_begin + 1U;
+    const data_sections::ByteReader reader = [&](std::uint64_t offset,
+                                                 std::span<std::uint8_t> destination) -> core::Result<void> {
+        const auto bytes = read_masm_image_bytes(provider,
+            {region.range.start.space, directory_begin + offset}, destination.size(), "PE exception directory");
+        if (!bytes)
+            return std::unexpected(bytes.error());
+        std::ranges::copy(bytes->view(), destination.begin());
+        return {};
+    };
+    const auto fields = data_sections::capture_runtime_function_rva_fields(
+        capture.exception_directory_size, capture.image_size, begin, end, reader, stop);
+    if (!fields)
+        return std::unexpected(fields.error());
+    candidates.reserve(fields->size());
+    for (const auto& field : *fields) {
+        std::optional<core::Address> range_begin;
+        if (field.range_begin_rva)
+            range_begin = core::Address{region.range.start.space, capture.image_base + *field.range_begin_rva};
+        candidates.push_back({directory_begin + field.field_offset - region.range.start.offset,
+            core::Address{region.range.start.space, capture.image_base + field.target_rva},
+            {}, {}, false, data_sections::ReferenceFieldEncoding{4U, data_sections::RelocationEncoding::image_relative},
+            range_begin});
+    }
     return candidates;
 }
 
@@ -808,7 +867,12 @@ BackendSourceRpcService::regenerate_masm_data_section(
         project_provider, region, capture_range, section_size, *pe_relocations, stop);
     if (!resource_candidates)
         return fail(resource_candidates.error(), "resolve_pe_resource_rva_targets");
-    const auto additional_candidate_count = relocation_candidates->size() + resource_candidates->size();
+    const auto exception_candidates = exception_reference_candidates(
+        project_provider, region, capture_range, *pe_relocations, stop);
+    if (!exception_candidates)
+        return fail(exception_candidates.error(), "resolve_pe_exception_rva_targets");
+    const auto additional_candidate_count =
+        relocation_candidates->size() + resource_candidates->size() + exception_candidates->size();
     if (additional_candidate_count > data_sections::maximum_reference_candidates -
                                          std::min(reference_candidates.size(),
                                                   data_sections::maximum_reference_candidates))
@@ -819,6 +883,10 @@ BackendSourceRpcService::regenerate_masm_data_section(
                                  relocation_candidates->end());
     reference_candidates.insert(reference_candidates.end(), resource_candidates->begin(),
                                  resource_candidates->end());
+    reference_candidates.insert(reference_candidates.end(), exception_candidates->begin(),
+                                 exception_candidates->end());
+    reference_span.attribute("recode.source.masm.section.pe_exception_rva_candidates",
+                             static_cast<std::int64_t>(exception_candidates->size()));
     reference_span.attribute("recode.source.masm.section.pe_relocation_candidates",
                              static_cast<std::int64_t>(relocation_candidates->size()));
     reference_span.attribute("recode.source.masm.section.pe_resource_rva_candidates",
@@ -838,7 +906,8 @@ BackendSourceRpcService::regenerate_masm_data_section(
         [](const auto& left, const auto& right) {
             return left.source_offset == right.source_offset && left.target == right.target &&
                    left.target_entity == right.target_entity && left.location_name == right.location_name &&
-                   left.external == right.external && left.required_encoding == right.required_encoding;
+                   left.external == right.external && left.required_encoding == right.required_encoding &&
+                   left.runtime_function_begin == right.runtime_function_begin;
         }), reference_candidates.end());
     reference_span.attribute("recode.source.masm.section.reference_count",
                              static_cast<std::int64_t>(reference_candidates.size()));
@@ -956,6 +1025,17 @@ BackendSourceRpcService::regenerate_masm_data_section(
         --predecessor.offset;
         function_end_target_by_predecessor.emplace(predecessor, target);
     }
+    // EndAddress can coincide with the next function's entry. Keep its owner separate from
+    // ordinary address lookup and use the preceding byte plus BeginAddress to identify it.
+    std::map<core::Address, std::vector<std::pair<std::uint64_t, core::Address>>> runtime_end_fields;
+    std::map<std::uint64_t, std::vector<core::FunctionSnapshot>> runtime_end_owners;
+    for (const auto& candidate : *exception_candidates)
+        if (candidate.runtime_function_begin && candidate.target && candidate.target->offset != 0U) {
+            runtime_end_fields[*candidate.target].emplace_back(candidate.source_offset, *candidate.runtime_function_begin);
+            auto predecessor = *candidate.target;
+            --predecessor.offset;
+            function_end_target_by_predecessor.try_emplace(predecessor, *candidate.target);
+        }
     std::vector<core::Address> function_end_predecessors;
     function_end_predecessors.reserve(function_end_target_by_predecessor.size());
     for (const auto& [predecessor, target] : function_end_target_by_predecessor) {
@@ -975,6 +1055,23 @@ BackendSourceRpcService::regenerate_masm_data_section(
             const auto target = function_end_target_by_predecessor.find(batch[owner.address_index]);
             if (target == function_end_target_by_predecessor.end() ||
                 !masm::function_body_end_boundary_addend(owner.function, target->second))
+                continue;
+            if (const auto fields = runtime_end_fields.find(target->second); fields != runtime_end_fields.end())
+                for (const auto& [source_offset, begin] : fields->second) {
+                    if (!masm::owns_runtime_function_end(owner.function, begin, target->second))
+                        continue;
+                    auto& candidates = runtime_end_owners[source_offset];
+                    if (std::ranges::none_of(candidates, [&](const auto& candidate) {
+                            return candidate.key.entity == owner.function.key.entity;
+                        }))
+                        candidates.push_back(owner.function);
+                }
+            // Ordinary pointers retain exact-entry precedence; only an EndAddress field may
+            // refer to the preceding range when that address is also a function entry.
+            if (functions_by_entry.contains(target->second) ||
+                (containing_functions_by_target.contains(target->second) &&
+                 !masm::function_body_end_boundary_addend(containing_functions_by_target.at(target->second).front(),
+                                                         target->second)))
                 continue;
             auto& candidates = containing_functions_by_target[target->second];
             if (std::ranges::none_of(candidates, [&](const auto& candidate) {
@@ -1253,6 +1350,11 @@ BackendSourceRpcService::regenerate_masm_data_section(
         if (owners.size() == 1U)
             interior_function_ids.push_back(owners.front().key.entity.value());
     }
+    for (const auto& [source_offset, owners] : runtime_end_owners) {
+        static_cast<void>(source_offset);
+        if (owners.size() == 1U)
+            interior_function_ids.push_back(owners.front().key.entity.value());
+    }
     std::ranges::sort(interior_function_ids);
     interior_function_ids.erase(std::unique(interior_function_ids.begin(), interior_function_ids.end()),
                                 interior_function_ids.end());
@@ -1456,6 +1558,23 @@ BackendSourceRpcService::regenerate_masm_data_section(
         function_targets.push_back({code_target.address, false, {}, code_target.link_name,
                                     code_target.display_name, 0U, {}});
     std::ranges::sort(function_targets, {}, &masm::DataSectionFunctionTarget::entry);
+    std::map<std::uint64_t, masm::DataSectionFunctionTarget> runtime_end_targets;
+    for (const auto& candidate : *exception_candidates) {
+        if (!candidate.runtime_function_begin || !candidate.target)
+            continue;
+        const auto owners = runtime_end_owners.find(candidate.source_offset);
+        if (owners == runtime_end_owners.end() || owners->second.size() != 1U)
+            continue;
+        const auto& owner = owners->second.front();
+        const auto linkage = interior_function_linkages.find(owner.key.entity.value());
+        if (linkage == interior_function_linkages.end())
+            continue;
+        if (const auto boundary = masm::resolve_function_body_end_reference(
+                owner, *candidate.target, linkage->second.link_name))
+            runtime_end_targets.emplace(candidate.source_offset, masm::DataSectionFunctionTarget{
+                *candidate.target, false, owner.namespace_name, boundary->link_name,
+                boundary->display_name, 0U, owner.key.entity.value()});
+    }
     std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> type_cache;
     recode::services::source_materialization::TypeDependencyClosureOptions type_closure_options;
     type_closure_options.maximum_type_count = maximum_masm_data_section_type_descriptors;
@@ -1833,7 +1952,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
                                                          "Project memory returned incomplete MASM reference bytes"));
             std::ranges::copy(values, destination.begin());
             return {};
-        });
+        }, runtime_end_targets);
     if (!overlays)
         return fail(overlays.error(), "plan_section_relocations");
     input.relocations = std::move(overlays->relocations);

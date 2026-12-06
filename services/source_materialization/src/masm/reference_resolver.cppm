@@ -393,6 +393,9 @@ struct DataSectionReferenceCandidate final {
     bool external{};
     /// Authoritative field shape supplied by a PE relocation or metadata schema, not inferred from an xref.
     std::optional<section_materializer::ReferenceFieldEncoding> required_encoding;
+    /// Only EndAddress has this role. It names the preceding runtime-function interval,
+    /// not whichever symbol happens to start at the same original address.
+    std::optional<core::Address> runtime_function_begin;
 };
 
 /// Function facts needed to select a generated relocation target without querying project state.
@@ -431,6 +434,17 @@ struct DataSectionFunctionTarget final {
                                                              const core::Address& boundary) {
     return section_materializer::assembler_link_name(
         std::format("?__recode_code_end_{}_{:x}", function_link_name, boundary.offset));
+}
+
+/// The snapshot must own the whole runtime-function interval within one contiguous body range.
+/// A neighbouring function at EndAddress is not an owner of that interval.
+[[nodiscard]] inline bool owns_runtime_function_end(const core::FunctionSnapshot& function,
+                                                     const core::Address& begin, const core::Address& end) {
+    if (begin.space != end.space || begin.offset >= end.offset)
+        return false;
+    return std::ranges::any_of(function.body.ranges(), [&](const core::AddressRange& range) {
+        return range.contains(begin) && range.end.space == end.space && range.end.offset == end.offset - 1U;
+    });
 }
 
 /// Build a relocation to an exclusive body boundary rather than to entry + original byte count.
@@ -473,7 +487,8 @@ struct DataSectionReferencePlan final {
     std::vector<DataGlobalOwnerCandidate> global_owners,
     const std::map<core::Address, core::MemoryRegion>& target_memory_regions, std::size_t section_size,
     std::uint8_t pointer_size, std::uint64_t preferred_image_base,
-    const section_materializer::ByteReader& read_bytes) {
+    const section_materializer::ByteReader& read_bytes,
+    const std::map<std::uint64_t, DataSectionFunctionTarget>& runtime_end_targets = {}) {
     if (section_size == 0U || read_bytes == nullptr || (pointer_size != 4U && pointer_size != 8U))
         return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                  "MASM data-section reference planning requires a bounded section reader"));
@@ -543,20 +558,29 @@ struct DataSectionReferencePlan final {
             ++group_end;
         // Reconcile compatible evidence instead of treating missing entity/encoding hints as contradictions.
         auto first = references[cursor];
+        // A PE EndAddress role is authoritative even if an ordinary xref to the next
+        // function entry arrived first. Keep the source-field identity through resolution.
+        for (const auto& current : references.subspan(cursor, group_end - cursor))
+            if (current.runtime_function_begin) {
+                first = current;
+                break;
+            }
         bool ambiguous{};
         std::uint8_t mandatory_width = first.required_encoding ? first.required_encoding->width : 0U;
-        for (const auto& current : references.subspan(cursor + 1U, group_end - cursor - 1U)) {
+        for (const auto& current : references.subspan(cursor, group_end - cursor)) {
             if (current.required_encoding)
                 mandatory_width = std::max(mandatory_width, current.required_encoding->width);
             ambiguous |= first.external != current.external ||
                          (first.target && current.target && first.target != current.target) ||
-                         (!first.target_entity.empty() && !current.target_entity.empty() &&
-                          first.target_entity != current.target_entity) ||
+                         (!first.runtime_function_begin && !first.target_entity.empty() &&
+                          !current.target_entity.empty() && first.target_entity != current.target_entity) ||
+                         (first.runtime_function_begin && current.runtime_function_begin &&
+                          first.runtime_function_begin != current.runtime_function_begin) ||
                          (first.required_encoding && current.required_encoding &&
                           first.required_encoding != current.required_encoding);
             if (!first.target)
                 first.target = current.target;
-            if (first.target_entity.empty())
+            if (!first.runtime_function_begin && first.target_entity.empty())
                 first.target_entity = current.target_entity;
             if (!first.required_encoding)
                 first.required_encoding = current.required_encoding;
@@ -578,7 +602,22 @@ struct DataSectionReferencePlan final {
         }
         if (!ambiguous && source_offset <= section_size && 4U <= section_size - source_offset) {
             const auto* external = find_external(first.target_entity);
-            const auto* function = first.target ? find_function(*first.target) : nullptr;
+            const DataSectionFunctionTarget* function{};
+            if (first.runtime_function_begin) {
+                const auto end = runtime_end_targets.find(source_offset);
+                if (end != runtime_end_targets.end() && first.target && end->second.entry == *first.target &&
+                    end->second.addend == 0U && !end->second.external && !end->second.link_name.empty())
+                    function = std::addressof(end->second);
+                else {
+                    // Never fall back to entry + offset or the next function entry for EndAddress.
+                    plan.unresolved_fields.push_back({source_offset, 4U,
+                        "No emitted exclusive boundary for AMD64 RUNTIME_FUNCTION EndAddress", {}, true});
+                    cursor = group_end;
+                    continue;
+                }
+            } else if (first.target) {
+                function = find_function(*first.target);
+            }
             const bool imported_function = function != nullptr && function->external;
             if (!first.required_encoding &&
                 (first.external || imported_function || (external != nullptr && external->external))) {

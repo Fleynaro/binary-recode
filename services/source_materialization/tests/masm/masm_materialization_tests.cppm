@@ -4540,6 +4540,49 @@ TEST(MasmCapturePolicy, PlansDataSectionRelocationsImportsAndUnresolvedFieldsFro
 }
 
 
+TEST(MasmReferenceResolver, ResolvesRuntimeFunctionEndSeparatelyFromAdjacentFunctionEntry) {
+    namespace ds = recode::source_materialization::masm::data_sections;
+    constexpr std::uint64_t base{0x140000000U};
+    const core::Address begin{core::AddressSpaceId{"ram"}, base + 0x1000U};
+    const core::Address end{begin.space, base + 0x1030U};
+    core::FunctionSnapshot owner;
+    owner.key.entry = begin;
+    owner.key.entity = core::EntityId{"fn.first"};
+    owner.body.add({begin, {begin.space, end.offset - 1U}});
+    ASSERT_TRUE(masm::owns_runtime_function_end(owner, begin, end));
+    const auto boundary = masm::resolve_function_body_end_reference(owner, end, "?first@@YAXXZ");
+    ASSERT_TRUE(boundary);
+    const ds::ReferenceFieldEncoding rva{4U, ds::RelocationEncoding::image_relative};
+    const std::array<std::uint8_t, 8U> bytes{0x30U, 0x10U, 0U, 0U, 0x30U, 0x10U, 0U, 0U};
+    const std::vector<masm::DataSectionReferenceCandidate> references{
+        {0U, end, "fn.next", {}, false},
+        {0U, end, {}, {}, false, rva, begin},
+        {4U, end, "fn.next", {}, false, rva}};
+    const std::vector<masm::DataSectionFunctionTarget> functions{
+        {end, false, {}, "?next@@YAXXZ", "next", 0U, "fn.next"}};
+    const std::map<std::uint64_t, masm::DataSectionFunctionTarget> ends{
+        {0U, {end, false, {}, boundary->link_name, boundary->display_name, 0U, "fn.first"}}};
+    const ds::ByteReader reader = [&](std::uint64_t offset, std::span<std::uint8_t> out) -> core::Result<void> {
+        std::ranges::copy(std::span{bytes}.subspan(static_cast<std::size_t>(offset), out.size()), out.begin());
+        return {};
+    };
+    const auto resolved = masm::plan_data_section_reference_overlays(
+        references, functions, {}, {}, {}, bytes.size(), 8U, base, reader, ends);
+    ASSERT_TRUE(resolved);
+    ASSERT_EQ(resolved->relocations.size(), 2U);
+    EXPECT_EQ(resolved->relocations[0].target_link_name, boundary->link_name);
+    EXPECT_EQ(resolved->relocations[0].target_entity_id, "fn.first");
+    EXPECT_EQ(resolved->relocations[0].addend, 0);
+    EXPECT_EQ(resolved->relocations[1].target_link_name, "?next@@YAXXZ");
+    const auto missing = masm::plan_data_section_reference_overlays(
+        references, functions, {}, {}, {}, bytes.size(), 8U, base, reader);
+    ASSERT_TRUE(missing);
+    ASSERT_EQ(missing->relocations.size(), 1U);
+    ASSERT_EQ(missing->unresolved_fields.size(), 1U);
+    EXPECT_TRUE(missing->unresolved_fields.front().mandatory);
+    EXPECT_EQ(missing->unresolved_fields.front().offset, 0U);
+}
+
 TEST(MasmReferenceResolver, PreservesMandatoryPeFieldEncodingAndDiagnosesMissingEvidence) {
     namespace ds = recode::source_materialization::masm::data_sections;
     const core::Address target{core::AddressSpaceId{"ram"}, 0x140001000U};
