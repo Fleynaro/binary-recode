@@ -581,11 +581,13 @@ private:
 };
 
 /// One DWORD from an AMD64 IMAGE_RUNTIME_FUNCTION_ENTRY. EndAddress carries the
-/// corresponding BeginAddress, because its original numerical value may equal another entry.
+/// corresponding BeginAddress, and BeginAddress carries its corresponding exclusive end.
+/// These roles are not interchangeable with ordinary pointers to the same original RVA.
 struct RuntimeFunctionRvaField final {
     std::uint64_t field_offset{};
     std::uint32_t target_rva{};
     std::optional<std::uint32_t> range_begin_rva;
+    std::optional<std::uint32_t> range_end_rva;
 };
 
 /// Read only exception records intersecting the current capture range. All offsets here are
@@ -627,7 +629,7 @@ capture_runtime_function_rva_fields(std::uint64_t directory_size, std::uint32_t 
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                 "Invalid AMD64 RUNTIME_FUNCTION entry"));
         const std::array values{
-            RuntimeFunctionRvaField{record, begin, {}},
+            RuntimeFunctionRvaField{record, begin, {}, end},
             RuntimeFunctionRvaField{record + 4U, end, begin},
             RuntimeFunctionRvaField{record + 8U, unwind, {}}};
         for (const auto& field : values) {

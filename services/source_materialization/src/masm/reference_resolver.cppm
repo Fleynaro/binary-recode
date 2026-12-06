@@ -396,6 +396,13 @@ struct DataSectionReferenceCandidate final {
     /// Only EndAddress has this role. It names the preceding runtime-function interval,
     /// not whichever symbol happens to start at the same original address.
     std::optional<core::Address> runtime_function_begin;
+    /// BeginAddress carries its matching exclusive end. Both fields must resolve to the same
+    /// owned code interval, independently of other symbols at the original numerical address.
+    std::optional<core::Address> runtime_function_end;
+
+    [[nodiscard]] bool is_runtime_function_boundary() const noexcept {
+        return runtime_function_begin.has_value() || runtime_function_end.has_value();
+    }
 };
 
 /// Function facts needed to select a generated relocation target without querying project state.
@@ -429,6 +436,26 @@ struct DataSectionFunctionTarget final {
                                                              const core::Address& boundary) {
     return section_materializer::assembler_link_name(
         std::format("?__recode_code_end_{}_{:x}", function_link_name, boundary.offset));
+}
+
+/// A range-start identity is distinct from the procedure entry, particularly when a cold
+/// fragment is emitted before the main entry. Never derive it from a stale original addend.
+[[nodiscard]] inline std::string function_code_start_link_name(std::string_view function_link_name,
+                                                               const core::Address& boundary) {
+    return section_materializer::assembler_link_name(
+        std::format("?__recode_code_start_{}_{:x}", function_link_name, boundary.offset));
+}
+
+[[nodiscard]] inline std::optional<ResolvedReference> resolve_function_body_start_reference(
+    const core::FunctionSnapshot& function, const core::Address& target, std::string_view function_link_name) {
+    if (function_link_name.empty() || target.space != function.key.entry.space ||
+        !std::ranges::any_of(function.body.ranges(), [&](const core::AddressRange& range) {
+            return range.start == target;
+        }))
+        return std::nullopt;
+    return ResolvedReference{target, ReferenceKind::function,
+        std::format("Code range start of {} at 0x{:X}", function.name, target.offset),
+        function_code_start_link_name(function_link_name, target), 0U};
 }
 
 /// The snapshot must own the whole runtime-function interval within one contiguous body range.
@@ -483,7 +510,7 @@ struct DataSectionReferencePlan final {
     const std::map<core::Address, core::MemoryRegion>& target_memory_regions, std::size_t section_size,
     std::uint8_t pointer_size, std::uint64_t preferred_image_base,
     const section_materializer::ByteReader& read_bytes,
-    const std::map<std::uint64_t, DataSectionFunctionTarget>& runtime_end_targets = {}) {
+    const std::map<std::uint64_t, DataSectionFunctionTarget>& runtime_boundary_targets = {}) {
     if (section_size == 0U || read_bytes == nullptr || (pointer_size != 4U && pointer_size != 8U))
         return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                  "MASM data-section reference planning requires a bounded section reader"));
@@ -553,10 +580,10 @@ struct DataSectionReferencePlan final {
             ++group_end;
         // Reconcile compatible evidence instead of treating missing entity/encoding hints as contradictions.
         auto first = references[cursor];
-        // A PE EndAddress role is authoritative even if an ordinary xref to the next
-        // function entry arrived first. Keep the source-field identity through resolution.
+        // A PE code-boundary role is authoritative even if an ordinary xref arrived first.
+        // Keep the source-field identity through resolution, not just its numerical address.
         for (const auto& current : references.subspan(cursor, group_end - cursor))
-            if (current.runtime_function_begin) {
+            if (current.is_runtime_function_boundary()) {
                 first = current;
                 break;
             }
@@ -567,15 +594,16 @@ struct DataSectionReferencePlan final {
                 mandatory_width = std::max(mandatory_width, current.required_encoding->width);
             ambiguous |= first.external != current.external ||
                          (first.target && current.target && first.target != current.target) ||
-                         (!first.runtime_function_begin && !first.target_entity.empty() &&
+                         (!first.is_runtime_function_boundary() && !first.target_entity.empty() &&
                           !current.target_entity.empty() && first.target_entity != current.target_entity) ||
-                         (first.runtime_function_begin && current.runtime_function_begin &&
-                          first.runtime_function_begin != current.runtime_function_begin) ||
+                         (first.is_runtime_function_boundary() && current.is_runtime_function_boundary() &&
+                          (first.runtime_function_begin != current.runtime_function_begin ||
+                           first.runtime_function_end != current.runtime_function_end)) ||
                          (first.required_encoding && current.required_encoding &&
                           first.required_encoding != current.required_encoding);
             if (!first.target)
                 first.target = current.target;
-            if (!first.runtime_function_begin && first.target_entity.empty())
+            if (!first.is_runtime_function_boundary() && first.target_entity.empty())
                 first.target_entity = current.target_entity;
             if (!first.required_encoding)
                 first.required_encoding = current.required_encoding;
@@ -598,15 +626,17 @@ struct DataSectionReferencePlan final {
         if (!ambiguous && source_offset <= section_size && 4U <= section_size - source_offset) {
             const auto* external = find_external(first.target_entity);
             const DataSectionFunctionTarget* function{};
-            if (first.runtime_function_begin) {
-                const auto end = runtime_end_targets.find(source_offset);
-                if (end != runtime_end_targets.end() && first.target && end->second.entry == *first.target &&
-                    end->second.addend == 0U && !end->second.external && !end->second.link_name.empty())
-                    function = std::addressof(end->second);
+            if (first.is_runtime_function_boundary()) {
+                const auto boundary = runtime_boundary_targets.find(source_offset);
+                if (boundary != runtime_boundary_targets.end() && first.target && boundary->second.entry == *first.target &&
+                    boundary->second.addend == 0U && !boundary->second.external && !boundary->second.link_name.empty())
+                    function = std::addressof(boundary->second);
                 else {
-                    // Never fall back to entry + offset or the next function entry for EndAddress.
+                    // A stale entry-relative addend is never a valid fallback for either boundary.
                     plan.unresolved_fields.push_back({source_offset, 4U,
-                        "No emitted exclusive boundary for AMD64 RUNTIME_FUNCTION EndAddress", {}, true});
+                        first.runtime_function_begin
+                            ? "No emitted exclusive boundary for AMD64 RUNTIME_FUNCTION EndAddress"
+                            : "No emitted code start for AMD64 RUNTIME_FUNCTION BeginAddress", {}, true});
                     cursor = group_end;
                     continue;
                 }

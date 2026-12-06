@@ -47,6 +47,9 @@ struct Function final {
     /// not offsets to add to a relocated procedure. The renderer exports zero-size labels only at
     /// actual emitted instruction ends; it must never invent a boundary in an undecoded byte range.
     std::vector<core::Address> code_end_boundaries;
+    /// Starts of the same owned ranges. Export separate anchors at actual instruction starts,
+    /// even if the main procedure symbol happens to be emitted at another fragment.
+    std::vector<core::Address> code_start_boundaries;
 };
 
 /// One source-owned global whose definition must be present in an assembly-only build.
@@ -2066,32 +2069,48 @@ public:
             std::set<core::Address> remaining_code_ends(function.code_end_boundaries.begin(),
                                                         function.code_end_boundaries.end());
             std::set<core::Address> emitted_code_ends;
-            if (!remaining_code_ends.empty())
+            std::set<core::Address> remaining_code_starts(function.code_start_boundaries.begin(),
+                                                          function.code_start_boundaries.end());
+            std::set<core::Address> emitted_code_starts;
+            if (!remaining_code_ends.empty() || !remaining_code_starts.empty())
                 for (const auto& instruction : function.instructions) {
                     if (instruction.bytes.empty() ||
                         instruction.bytes.size() > std::numeric_limits<std::uint64_t>::max() - instruction.address.offset)
                         continue;
+                    if (remaining_code_starts.erase(instruction.address))
+                        emitted_code_starts.emplace(instruction.address);
                     const core::Address end{instruction.address.space,
                                             instruction.address.offset + instruction.bytes.size()};
                     if (remaining_code_ends.erase(end))
                         emitted_code_ends.emplace(end);
                 }
-            for (const auto& boundary : remaining_code_ends) {
-                const auto message = "Missing decoded code-end boundary at " + address_text(boundary) +
-                                     " for " + function.entity_id;
-                output.diagnostics.push_back(message);
-                output.has_materialization_errors = true;
-                code << assembler_error_directive(message, input.non_strict_errors);
-            }
+            const auto report_missing = [&](const auto& boundaries, std::string_view role) {
+                for (const auto& boundary : boundaries) {
+                    const auto message = std::format("Missing decoded code-{} boundary at {} for {}",
+                        role, address_text(boundary), function.entity_id);
+                    output.diagnostics.push_back(message);
+                    output.has_materialization_errors = true;
+                    code << assembler_error_directive(message, input.non_strict_errors);
+                }
+            };
+            report_missing(remaining_code_ends, "end");
+            report_missing(remaining_code_starts, "start");
 
             code << "ALIGN 16\n";
-            for (const auto& boundary : emitted_code_ends) {
-                const auto name = function_code_end_link_name(function.msvc_link_name, boundary);
-                if (!public_names.emplace(name).second)
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
-                        "Duplicate MASM code-end linker symbol: " + name));
-                code << "PUBLIC " << name << '\n';
-            }
+            const auto declare_boundaries = [&](const auto& boundaries, auto name_for) -> core::Result<void> {
+                for (const auto& boundary : boundaries) {
+                    const auto name = name_for(function.msvc_link_name, boundary);
+                    if (!public_names.emplace(name).second)
+                        return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                            "Duplicate MASM code-boundary linker symbol: " + name));
+                    code << "PUBLIC " << name << '\n';
+                }
+                return {};
+            };
+            if (const auto declared = declare_boundaries(emitted_code_ends, function_code_end_link_name); !declared)
+                return std::unexpected(declared.error());
+            if (const auto declared = declare_boundaries(emitted_code_starts, function_code_start_link_name); !declared)
+                return std::unexpected(declared.error());
             if (function.public_definition)
                 code << "PUBLIC " << assembler_link_name << '\n';
             code << assembler_link_name << " PROC";
@@ -2143,6 +2162,8 @@ public:
                         "An instruction has an invalid x86 encoding length in " + function.entity_id));
                 // A field emitted outside PROC needs file scope. Ordinary labels remain scoped so overlapping
                 // Listing bodies do not each try to define the same file-scope identity.
+                if (emitted_code_starts.erase(instruction.address))
+                    code << function_code_start_link_name(function.msvc_link_name, instruction.address) << "::\n";
                 code << label_for(instruction.address)
                      << (remaining_instruction_labels.erase(instruction.address) != 0U ? "::\n" : ":\n");
                 const bool local_branch_target = instruction.branch_target &&

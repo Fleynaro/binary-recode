@@ -505,12 +505,15 @@ struct PeRelocationCapture final {
     candidates.reserve(fields->size());
     for (const auto& field : *fields) {
         std::optional<core::Address> range_begin;
+        std::optional<core::Address> range_end;
         if (field.range_begin_rva)
             range_begin = core::Address{region.range.start.space, capture.image_base + *field.range_begin_rva};
+        if (field.range_end_rva)
+            range_end = core::Address{region.range.start.space, capture.image_base + *field.range_end_rva};
         candidates.push_back({directory_begin + field.field_offset - region.range.start.offset,
             core::Address{region.range.start.space, capture.image_base + field.target_rva},
             {}, {}, false, data_sections::ReferenceFieldEncoding{4U, data_sections::RelocationEncoding::image_relative},
-            range_begin});
+            range_begin, range_end});
     }
     return candidates;
 }
@@ -907,7 +910,8 @@ BackendSourceRpcService::regenerate_masm_data_section(
             return left.source_offset == right.source_offset && left.target == right.target &&
                    left.target_entity == right.target_entity && left.location_name == right.location_name &&
                    left.external == right.external && left.required_encoding == right.required_encoding &&
-                   left.runtime_function_begin == right.runtime_function_begin;
+                   left.runtime_function_begin == right.runtime_function_begin &&
+                   left.runtime_function_end == right.runtime_function_end;
         }), reference_candidates.end());
     reference_span.attribute("recode.source.masm.section.reference_count",
                              static_cast<std::int64_t>(reference_candidates.size()));
@@ -1029,15 +1033,22 @@ BackendSourceRpcService::regenerate_masm_data_section(
     }
     // EndAddress can coincide with the next function's entry. Keep its owner separate from
     // ordinary address lookup and use the preceding byte plus BeginAddress to identify it.
-    std::map<core::Address, std::vector<std::pair<std::uint64_t, core::Address>>> runtime_end_fields;
-    std::map<std::uint64_t, std::vector<core::FunctionSnapshot>> runtime_end_owners;
-    for (const auto& candidate : *exception_candidates)
-        if (candidate.runtime_function_begin && candidate.target && candidate.target->offset != 0U) {
-            runtime_end_fields[*candidate.target].emplace_back(candidate.source_offset, *candidate.runtime_function_begin);
-            auto predecessor = *candidate.target;
-            --predecessor.offset;
-            function_end_target_by_predecessor.try_emplace(predecessor, *candidate.target);
-        }
+    std::map<core::Address, std::vector<std::pair<std::uint64_t, core::Address>>> runtime_boundary_fields;
+    std::map<std::uint64_t, std::vector<core::FunctionSnapshot>> runtime_boundary_owners;
+    // Resolve both fields through the same interval owner lookup, including when the
+    // companion field is outside the current section chunk.
+    for (const auto& candidate : *exception_candidates) {
+        if (!candidate.is_runtime_function_boundary() || !candidate.target)
+            continue;
+        const auto begin = candidate.runtime_function_begin.value_or(*candidate.target);
+        const auto end = candidate.runtime_function_end.value_or(*candidate.target);
+        if (begin.space != end.space || begin.offset >= end.offset)
+            continue;
+        runtime_boundary_fields[end].emplace_back(candidate.source_offset, begin);
+        auto predecessor = end;
+        --predecessor.offset;
+        function_end_target_by_predecessor.try_emplace(predecessor, end);
+    }
     std::vector<core::Address> function_end_predecessors;
     function_end_predecessors.reserve(function_end_target_by_predecessor.size());
     for (const auto& [predecessor, target] : function_end_target_by_predecessor) {
@@ -1058,11 +1069,11 @@ BackendSourceRpcService::regenerate_masm_data_section(
             if (target == function_end_target_by_predecessor.end() ||
                 !masm::is_function_body_end_boundary(owner.function, target->second))
                 continue;
-            if (const auto fields = runtime_end_fields.find(target->second); fields != runtime_end_fields.end())
+            if (const auto fields = runtime_boundary_fields.find(target->second); fields != runtime_boundary_fields.end())
                 for (const auto& [source_offset, begin] : fields->second) {
                     if (!masm::owns_runtime_function_end(owner.function, begin, target->second))
                         continue;
-                    auto& candidates = runtime_end_owners[source_offset];
+                    auto& candidates = runtime_boundary_owners[source_offset];
                     if (std::ranges::none_of(candidates, [&](const auto& candidate) {
                             return candidate.key.entity == owner.function.key.entity;
                         }))
@@ -1349,7 +1360,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
         if (owners.size() == 1U)
             interior_function_ids.push_back(owners.front().key.entity.value());
     }
-    for (const auto& [source_offset, owners] : runtime_end_owners) {
+    for (const auto& [source_offset, owners] : runtime_boundary_owners) {
         static_cast<void>(source_offset);
         if (owners.size() == 1U)
             interior_function_ids.push_back(owners.front().key.entity.value());
@@ -1558,20 +1569,22 @@ BackendSourceRpcService::regenerate_masm_data_section(
         function_targets.push_back({code_target.address, false, {}, code_target.link_name,
                                     code_target.display_name, 0U, {}});
     std::ranges::sort(function_targets, {}, &masm::DataSectionFunctionTarget::entry);
-    std::map<std::uint64_t, masm::DataSectionFunctionTarget> runtime_end_targets;
+    std::map<std::uint64_t, masm::DataSectionFunctionTarget> runtime_boundary_targets;
     for (const auto& candidate : *exception_candidates) {
-        if (!candidate.runtime_function_begin || !candidate.target)
+        if (!candidate.is_runtime_function_boundary() || !candidate.target)
             continue;
-        const auto owners = runtime_end_owners.find(candidate.source_offset);
-        if (owners == runtime_end_owners.end() || owners->second.size() != 1U)
+        const auto owners = runtime_boundary_owners.find(candidate.source_offset);
+        if (owners == runtime_boundary_owners.end() || owners->second.size() != 1U)
             continue;
         const auto& owner = owners->second.front();
         const auto linkage = interior_function_linkages.find(owner.key.entity.value());
         if (linkage == interior_function_linkages.end())
             continue;
-        if (const auto boundary = masm::resolve_function_body_end_reference(
-                owner, *candidate.target, linkage->second.link_name))
-            runtime_end_targets.emplace(candidate.source_offset, masm::DataSectionFunctionTarget{
+        const auto boundary = candidate.runtime_function_begin
+            ? masm::resolve_function_body_end_reference(owner, *candidate.target, linkage->second.link_name)
+            : masm::resolve_function_body_start_reference(owner, *candidate.target, linkage->second.link_name);
+        if (boundary)
+            runtime_boundary_targets.emplace(candidate.source_offset, masm::DataSectionFunctionTarget{
                 *candidate.target, false, owner.namespace_name, boundary->link_name,
                 boundary->display_name, 0U, owner.key.entity.value()});
     }
@@ -1952,7 +1965,7 @@ BackendSourceRpcService::regenerate_masm_data_section(
                                                          "Project memory returned incomplete MASM reference bytes"));
             std::ranges::copy(values, destination.begin());
             return {};
-        }, runtime_end_targets);
+        }, runtime_boundary_targets);
     if (!overlays)
         return fail(overlays.error(), "plan_section_relocations");
     input.relocations = std::move(overlays->relocations);

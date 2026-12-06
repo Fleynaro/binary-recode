@@ -85,6 +85,10 @@ TEST(MasmDataSectionMaterialization, CapturesAmd64RuntimeFunctionFieldsWithExclu
     ASSERT_TRUE(full);
     ASSERT_EQ(full->size(), 6U);
     EXPECT_FALSE((*full)[0].range_begin_rva);
+    EXPECT_EQ((*full)[0].range_end_rva, 0x1030U);
+    EXPECT_FALSE((*full)[1].range_end_rva);
+    EXPECT_FALSE((*full)[2].range_end_rva);
+    EXPECT_EQ((*full)[3].range_end_rva, 0x1050U);
     EXPECT_EQ((*full)[1].target_rva, 0x1030U);
     EXPECT_EQ((*full)[1].range_begin_rva, 0x1000U);
     EXPECT_EQ((*full)[2].target_rva, 0x4000U);

@@ -300,6 +300,7 @@ TEST(MasmMaterializationService, ExportsExclusiveCodeEndAfterRelaxedInstructionB
     first.instructions = {{start, {0xEBU, 0U}, "JMP 140002000h", {},
         {{external, masm::ReferenceKind::function, "external", "?external@@YAXXZ"}}}};
     first.code_end_boundaries = {end};
+    first.code_start_boundaries = {start};
     masm::Function second;
     second.entity_id = "fn.second";
     second.display_name = "second";
@@ -311,12 +312,17 @@ TEST(MasmMaterializationService, ExportsExclusiveCodeEndAfterRelaxedInstructionB
     ASSERT_TRUE(output);
     const auto name = masm::function_code_end_link_name(first.msvc_link_name, end);
     EXPECT_NE(output->content.find("PUBLIC " + name + "\n"), std::string::npos);
+    const auto start_name = masm::function_code_start_link_name(first.msvc_link_name, start);
+    EXPECT_NE(output->content.find("PUBLIC " + start_name + "\n"), std::string::npos);
+    const auto start_label = output->content.find(start_name + "::\n");
+    ASSERT_NE(start_label, std::string::npos);
     const auto jump = output->content.find("JMP NEAR PTR ?external@@YAXXZ\n");
     const auto label = output->content.find(name + "::\n");
     const auto next = output->content.find("?second@@YAXXZ PROC");
     ASSERT_NE(jump, std::string::npos);
     ASSERT_NE(label, std::string::npos);
     ASSERT_NE(next, std::string::npos);
+    EXPECT_LT(start_label, jump);
     EXPECT_LT(jump, label);
     EXPECT_LT(label, next);
     EXPECT_EQ(output->widened_branch_count, 1U);
@@ -4076,6 +4082,12 @@ TEST(MasmReferenceResolver, ResolvesExclusiveBodyRangeEndsWithoutEntryRelativeOf
     EXPECT_FALSE(masm::owns_runtime_function_end(function, cold_begin, boundary));
     const auto cold = masm::resolve_function_body_end_reference(function, cold_end, "?fn@@YAXXZ");
     ASSERT_TRUE(cold);
+    const auto cold_start = masm::resolve_function_body_start_reference(function, cold_begin, "?fn@@YAXXZ");
+    ASSERT_TRUE(cold_start);
+    EXPECT_EQ(cold_start->addend, 0U);
+    EXPECT_NE(cold_start->link_name, cold->link_name);
+    EXPECT_FALSE(masm::resolve_function_body_start_reference(
+        function, {cold_begin.space, cold_begin.offset + 1U}, "?fn@@YAXXZ"));
     EXPECT_EQ(cold->addend, 0U);
     EXPECT_NE(cold->link_name, resolved->link_name);
 }
@@ -4593,6 +4605,39 @@ TEST(MasmReferenceResolver, ResolvesRuntimeFunctionEndSeparatelyFromAdjacentFunc
     ASSERT_EQ(missing->unresolved_fields.size(), 1U);
     EXPECT_TRUE(missing->unresolved_fields.front().mandatory);
     EXPECT_EQ(missing->unresolved_fields.front().offset, 0U);
+}
+
+TEST(MasmReferenceResolver, RuntimeFunctionBeginRequiresAnEmittedRangeStartNotAnInteriorAddend) {
+    namespace ds = recode::source_materialization::masm::data_sections;
+    constexpr std::uint64_t base{0x140000000U};
+    const core::Address begin{core::AddressSpaceId{"ram"}, base + 0x1000U};
+    const core::Address end{begin.space, begin.offset + 0x30U};
+    const ds::ReferenceFieldEncoding rva{4U, ds::RelocationEncoding::image_relative};
+    const std::array<std::uint8_t, 4U> bytes{0U, 0x10U, 0U, 0U};
+    const std::vector<masm::DataSectionReferenceCandidate> references{
+        {0U, begin, "fn.guessed", {}, false},
+        {0U, begin, {}, {}, false, rva, {}, end}};
+    const std::vector<masm::DataSectionFunctionTarget> functions{
+        {begin, false, {}, "?guessed@@YAXXZ", "guessed", 0x20U, "fn.guessed"}};
+    const auto name = masm::function_code_start_link_name("?owner@@YAXXZ", begin);
+    const std::map<std::uint64_t, masm::DataSectionFunctionTarget> boundaries{
+        {0U, {begin, false, {}, name, "range start", 0U, "fn.owner"}}};
+    const ds::ByteReader reader = [&](std::uint64_t offset, std::span<std::uint8_t> out) -> core::Result<void> {
+        std::ranges::copy(std::span{bytes}.subspan(static_cast<std::size_t>(offset), out.size()), out.begin());
+        return {};
+    };
+    const auto plan = masm::plan_data_section_reference_overlays(
+        references, functions, {}, {}, {}, bytes.size(), 8U, base, reader, boundaries);
+    ASSERT_TRUE(plan);
+    ASSERT_EQ(plan->relocations.size(), 1U);
+    EXPECT_EQ(plan->relocations.front().target_link_name, name);
+    EXPECT_EQ(plan->relocations.front().addend, 0);
+    const auto missing = masm::plan_data_section_reference_overlays(
+        references, functions, {}, {}, {}, bytes.size(), 8U, base, reader);
+    ASSERT_TRUE(missing);
+    EXPECT_TRUE(missing->relocations.empty());
+    ASSERT_EQ(missing->unresolved_fields.size(), 1U);
+    EXPECT_TRUE(missing->unresolved_fields.front().mandatory);
 }
 
 TEST(MasmReferenceResolver, PreservesMandatoryPeFieldEncodingAndDiagnosesMissingEvidence) {
