@@ -846,8 +846,11 @@ TEST(SourceMaterializationTextRewrite, AdaptsNativeCharacterPointerReturnWithout
 }
 
 TEST(SourceMaterializationTextRewrite, AdaptsExplicitPointerArgumentsAndPointerResults) {
-    std::string text = "void f(void_t* opaque) { undefined1** result; "
-                       "result = api::get((undefined1**)0x1234); api::callback(opaque); }";
+    std::string text = "void f(void_t* opaque) {\n"
+                       "  undefined1** result;\n"
+                       "  result = api::get((undefined1**)0x1234);\n"
+                       "  api::callback(opaque);\n"
+                       "}";
     core::SourceMaterializationImportedFunctionCall get;
     get.call_name = "api::get";
     get.exact_direct_call = true;
