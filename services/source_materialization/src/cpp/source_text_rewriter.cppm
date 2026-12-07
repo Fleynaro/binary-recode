@@ -5300,8 +5300,13 @@ public:
                 (is_pointer_width_integer_type(variable->type_spelling) ||
                  (resolve_pointer_width_integer && resolve_pointer_width_integer(name)));
         };
+        struct CallResultAssignment final {
+            std::string target;
+            bool resolve_emitted_type{};
+        };
         const auto find_direct_assignment_target = [&](std::size_t expression_start,
-                                                       std::string_view return_pointer_type) -> std::optional<std::string> {
+            const core::SourceMaterializationImportedFunctionCall& binding) -> std::optional<CallResultAssignment> {
+            const auto& return_pointer_type = binding.return_pointer_type;
             if (expression_start > source.size())
                 return std::nullopt;
             const auto boundary = source.find_last_of(";{}(", expression_start == 0U ? 0U : expression_start - 1U);
@@ -5331,10 +5336,8 @@ public:
             if ((std::isalpha(static_cast<unsigned char>(target.front())) == 0 && target.front() != '_') ||
                 !std::ranges::all_of(target, [&](char value) { return is_identifier(value); }))
                 return std::nullopt;
-            if (is_integral_local(target) && is_pointer_width_integer_local(target))
-                return std::string{target};
-            if (return_pointer_type.empty())
-                return std::nullopt;
+            if (binding.pointer_return && is_integral_local(target) && is_pointer_width_integer_local(target))
+                return CallResultAssignment{std::string{target}, false};
             const auto local = std::ranges::find(local_variables, target, &DeclaredVariable::name);
             if (local == local_variables.end() || local->is_array)
                 return std::nullopt;
@@ -5347,9 +5350,27 @@ public:
             const auto destination = compact(local->type_spelling);
             const auto returned = compact(return_pointer_type);
             if ((!destination.ends_with('*') && (!resolve_pointer_target || !resolve_pointer_target(target))) ||
-                destination == returned || destination == "void*" || destination == "void_t*")
+                destination == "void*" || destination == "void_t*")
                 return std::nullopt;
-            return std::string{target};
+            // A weak native prototype can still disagree with the declaration that a different
+            // source-publication worker emits. Raw scalar/opaque pointees have no class hierarchy
+            // adjustment to recover. For this narrow boundary use the actual C++ result type,
+            // even when the native prototype predicts that no conversion is needed.
+            auto raw_pointee = std::string_view{destination};
+            if (raw_pointee.ends_with('*')) {
+                while (raw_pointee.ends_with('*')) raw_pointee.remove_suffix(1U);
+                const bool raw_pointer = is_integral_type(raw_pointee) || raw_pointee == "void" ||
+                                         raw_pointee == "void_t";
+                const auto result_identity = compact(binding.return_type_id);
+                const bool known_nonvoid = !result_identity.empty() && result_identity != "void" &&
+                    result_identity != "void_t" && result_identity != "type.void";
+                if (raw_pointer && binding.exact_direct_call && known_nonvoid &&
+                    (!binding.pointer_return || returned.empty() || destination == returned))
+                    return CallResultAssignment{std::string{target}, true};
+            }
+            if (!binding.pointer_return || returned.empty() || destination == returned)
+                return std::nullopt;
+            return CallResultAssignment{std::string{target}, false};
         };
         const auto find_call_close = [&](std::size_t opening_parenthesis) -> std::optional<std::size_t> {
             if (opening_parenthesis >= source.size() || source[opening_parenthesis] != '(')
@@ -6389,10 +6410,10 @@ public:
                     const bool qualify_call = (!already_qualified || global_unqualified_symbol) &&
                                               binding != bindings.end() && !binding->exact_direct_call &&
                                               binding->call_name != imported_name;
-                    std::optional<std::string> pointer_result_target;
+                    std::optional<CallResultAssignment> pointer_result_target;
                     if (binding != bindings.end()) {
-                        if (binding->pointer_return)
-                            pointer_result_target = find_direct_assignment_target(qualified_start, binding->return_pointer_type);
+                        if (binding->pointer_return || binding->exact_direct_call)
+                            pointer_result_target = find_direct_assignment_target(qualified_start, *binding);
                         changed |= cast_import_call_arguments(call_start, *binding, true);
                     }
                     if (qualify_call) {
@@ -6413,7 +6434,9 @@ public:
                             // Limit this conversion to a complete assignment statement. Nested calls, comparisons,
                             // and larger arithmetic expressions keep their original expression semantics.
                             if (after_call < source.size() && source[after_call] == ';') {
-                                const auto prefix = "reinterpret_cast<decltype(" + *pointer_result_target + ")>(";
+                                const auto prefix = std::string{pointer_result_target->resolve_emitted_type
+                                    ? "::re::address_result_cast<decltype(" : "reinterpret_cast<decltype("} +
+                                    pointer_result_target->target + ")>(";
                                 source.insert(qualified_start, prefix);
                                 source.insert(*call_close + prefix.size() + 1U, ")");
                                 cursor = *call_close + prefix.size() + 2U;

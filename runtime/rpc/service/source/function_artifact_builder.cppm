@@ -2181,7 +2181,14 @@ public:
                 binding.pointer_pointee_type_spellings = {"void"};
                 binding.pointer_width_scalar_parameters = {false};
             }
-            if (binding.pointer_return || (return_type && return_type->kind == core::DataTypeKind::unknown) ||
+            // Retain non-void result identities even if the bounded type lookup cannot classify the
+            // return as a pointer. A raw-pointer assignment can resolve that boundary against the
+            // actual generated C++ declaration rather than an incomplete native prototype.
+            const bool nonvoid_result = !binding.return_type_id.empty() &&
+                binding.return_type_id != "type.void" && binding.return_type_id != "void" &&
+                binding.return_type_id != "void_t" &&
+                (!return_type || return_type->kind != core::DataTypeKind::void_type);
+            if (binding.pointer_return || nonvoid_result ||
                 std::ranges::any_of(binding.pointer_parameters, std::identity{}) ||
                 std::ranges::any_of(binding.pointer_width_scalar_parameters, std::identity{})) {
                 source_request.imported_function_calls.push_back(std::move(binding));

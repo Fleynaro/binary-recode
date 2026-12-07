@@ -970,6 +970,39 @@ TEST(SourceMaterializationTextRewrite, AdaptsExplicitPointerArgumentsAndPointerR
     EXPECT_NE(text.find("api::callback(reinterpret_cast<code*>(opaque))"), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, ResolvesRawCallResultAgainstActualEmittedDeclaration) {
+    std::string text = "void f() {\n"
+                       "  undefined8* frame;\n  undefined1** locale;\n  Object* object;\n"
+                       "  frame = create_frame();\n"
+                       "  locale = api::update_locale();\n"
+                       "  object = typed_object();\n"
+                       "  frame = unbound();\n"
+                       "}";
+    core::SourceMaterializationImportedFunctionCall frame;
+    frame.call_name = "create_frame";
+    frame.exact_direct_call = true;
+    frame.pointer_return = true;
+    frame.return_pointer_type = "undefined8*";
+    frame.return_type_id = "type.frame.pointer";
+    auto locale = frame;
+    locale.call_name = "api::update_locale";
+    locale.pointer_return = false;
+    locale.return_pointer_type.clear();
+    locale.return_type_id = "type.undefined8";
+    auto object = frame;
+    object.call_name = "typed_object";
+    object.return_pointer_type = "Object*";
+    const std::array bindings{frame, locale, object};
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, bindings));
+    EXPECT_NE(text.find("frame = ::re::address_result_cast<decltype(frame)>(create_frame());"),
+              std::string::npos) << text;
+    EXPECT_NE(text.find("locale = ::re::address_result_cast<decltype(locale)>(api::update_locale());"),
+              std::string::npos) << text;
+    EXPECT_NE(text.find("object = typed_object();"), std::string::npos) << text;
+    EXPECT_NE(text.find("frame = unbound();"), std::string::npos) << text;
+    EXPECT_FALSE(source::SourceTextRewriter::rewrite_imported_function_calls(text, bindings)) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, AdaptsNativePointerLoadsAndAddressLabelCaseAtCalls) {
     std::string text = "void f(int8 base, void_t* callback) {\n"
                        "  acrt::consume(*(undefined1***)(base + 0x120));\n"
