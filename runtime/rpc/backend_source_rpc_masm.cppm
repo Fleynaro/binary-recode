@@ -733,7 +733,7 @@ void BackendSourceRpcService::publish_masm_companion(std::string_view source_fil
                               reference_addresses.end());
     const auto initially_captured_reference_addresses = reference_addresses;
     const auto initial_reference_capture = recode::runtime::source_materialization::capture_masm_references(
-        query, initially_captured_reference_addresses, source_file.relative_path);
+        query, initially_captured_reference_addresses, layout_relative_path);
     if (!initial_reference_capture)
         throw RpcError{-32001, "Unable to capture bounded MASM references: " +
                                    initial_reference_capture.error().message};

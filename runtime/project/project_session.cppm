@@ -2805,9 +2805,10 @@ make_regenerate_masm_companion_task_request(const RegenerateMasmCompanionTask& t
                                             std::uint64_t forced_generation_id = 0U) {
     const auto resource_key = source_file_task_resource_key(task.identity);
     const nlohmann::json parameters{{"fileId", task.identity.id}};
-    // Bump when snapshot capture or link-name semantics change so completed artifacts are regenerated.
+    // Bump when materialization inputs or the serialized handler payload changes so persisted tasks
+    // cannot retain an obsolete payload under an otherwise unchanged logical identity.
     const auto input_fingerprint = recode::core::sha256_digest_hex(
-        "masm-companion-regeneration-v6;" + resource_key + ";" + std::to_string(project_revision) + ";" +
+        "masm-companion-regeneration-v7;" + resource_key + ";" + std::to_string(project_revision) + ";" +
         std::to_string(source_overlay_revision) + ";" + std::to_string(forced_generation_id));
     return {.queue_name = "masm_companion_generation",
             .task_kind = "regenerate_masm_companion",

@@ -130,6 +130,55 @@ TEST(RuntimeTaskQueue, SourceFileOwnerRecoveryCoalescesExecutionPolicyChanges) {
     ASSERT_EQ(history->size(), 1U);
 }
 
+/// A handler payload schema change must replace the persisted input when its generation fingerprint advances.
+TEST(RuntimeTaskQueue, ChangedMasmCompanionFingerprintReplacesCompletedPayload) {
+    ScopedTaskQueueDirectory directory{"masm-companion-payload-version"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("masm_companion_generation", 1U));
+
+    task_queue::TaskRequest request{
+        .queue_name = "masm_companion_generation",
+        .task_kind = "regenerate_masm_companion",
+        .deduplication_key = "source-file:legacy-companion",
+        .function_identity = "source-file:legacy-companion",
+        .payload_json =
+            R"({"fileId":"generated-source:functions/example/f.cpp","schemaVersion":2,"sourceDependenciesRefreshRequested":true})",
+        .input_fingerprint = "masm-companion-regeneration-v6",
+        .requested_revision = 7U,
+        .priority = 10,
+        .parameters_json = R"({"fileId":"generated-source:functions/example/f.cpp"})",
+        .restart_if_terminal = true,
+        .retry_failed_terminal_only = true,
+    };
+    const auto inserted = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+    ASSERT_EQ(inserted->size(), 1U);
+    const auto first = (*store)->claim_next("masm_companion_generation", "legacy-masm-worker",
+                                            std::chrono::seconds{30});
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    ASSERT_TRUE(first->has_value());
+    const auto old_run_id = first->value().current_run_id;
+    ASSERT_TRUE((*store)->complete(first->value().task_id, first->value().active_run_id,
+                                   "legacy-masm-worker", "masm_companion_regenerated"));
+
+    request.payload_json =
+        R"({"fileId":"generated-source:functions/example/f.cpp","schemaVersion":1})";
+    request.input_fingerprint = "masm-companion-regeneration-v7";
+    const auto refreshed = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(refreshed) << (refreshed ? "" : refreshed.error().message);
+    ASSERT_EQ(refreshed->size(), 1U);
+    EXPECT_EQ(refreshed->front().task_id, inserted->front().task_id);
+    EXPECT_TRUE(refreshed->front().new_run);
+
+    const auto current = (*store)->read_task(inserted->front().task_id);
+    ASSERT_TRUE(current) << (current ? "" : current.error().message);
+    EXPECT_EQ(current->status, "pending");
+    EXPECT_EQ(current->payload_json, request.payload_json);
+    EXPECT_EQ(current->input_fingerprint, request.input_fingerprint);
+    EXPECT_NE(current->current_run_id, old_run_id);
+}
+
 /// A one-shot full regeneration must restart completed MASM work without making later ordinary refreshes look new.
 TEST(RuntimeTaskQueue, ForcedMasmGenerationTokenDoesNotChangeSectionInputIdentity) {
     ScopedTaskQueueDirectory directory{"masm-generation-token-is-execution-policy"};
