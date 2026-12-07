@@ -236,6 +236,11 @@ public:
     /// An unknown byte scalar has an explicit representation-preserving conversion to pointer types.
     [[nodiscard]] bool is_unknown_byte_operand(std::string_view expression) const {
         expression = trim(expression);
+        // A cast inserted during ABI repair can itself produce an unknown-byte wrapper. A subsequent
+        // pointer conversion must invoke that wrapper's explicit operator, not reinterpret_cast the class.
+        if (const auto cast = SourceTextRewriter::complete_named_cast_result_type(expression);
+            !cast.empty() && is_unknown_byte_type(cast))
+            return true;
         // A native LOAD through an explicit scalar pointer proves the loaded value type,
         // even when its address is an arithmetic expression rather than a variable root.
         if (expression.starts_with('*')) {

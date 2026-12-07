@@ -921,6 +921,9 @@ TEST(SourceMaterializationTextRewrite, RepairsAlreadyCastedDirectCallArguments) 
     EXPECT_NE(text.find("reinterpret_cast<undefined8*>(static_cast<undefined8>(raw))"), std::string::npos) << text;
     EXPECT_FALSE(source::SourceTextRewriter::rewrite_imported_function_calls(
         text, std::span<const core::SourceMaterializationImportedFunctionCall>{&binding, 1U})) << text;
+    EXPECT_EQ(source::SourceTextRewriter::complete_named_cast_result_type("static_cast<undefined8>(raw)"),
+              "undefined8");
+    EXPECT_TRUE(source::SourceTextRewriter::complete_named_cast_result_type("static_cast<int4*>(p) + 1").empty());
 }
 
 TEST(SourceMaterializationTextRewrite, AdaptsExactDirectPointerArithmeticArguments) {
