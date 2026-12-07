@@ -5510,8 +5510,32 @@ public:
             if (expression.starts_with('(')) {
                 const auto close = expression.find(')');
                 if (close != std::string_view::npos && close + 1U < expression.size()) {
+                    auto operand = expression.substr(close + 1U);
+                    const auto operand_first = operand.find_first_not_of(" \t\r\n");
+                    if (operand_first == std::string_view::npos) return std::nullopt;
+                    operand.remove_prefix(operand_first);
+                    // A cast at the beginning of a larger expression does not establish its
+                    // result type (e.g. (T*)a - b or (T*)a != b).
+                    bool complete_operand{};
+                    if (operand.starts_with('(')) {
+                        std::size_t depth{};
+                        for (std::size_t cursor{}; cursor < operand.size();) {
+                            const auto skip = skip_call_comment_or_literal(operand, cursor);
+                            if (skip != cursor) { cursor = skip; continue; }
+                            const auto ch = operand[cursor++];
+                            if (ch == '(') ++depth;
+                            else if (ch == ')' && --depth == 0U) {
+                                complete_operand = cursor == operand.size();
+                                break;
+                            }
+                        }
+                    } else {
+                        complete_operand = std::ranges::all_of(operand, [](unsigned char ch) {
+                            return std::isalnum(ch) != 0 || ch == '_' || ch == ':';
+                        });
+                    }
                     auto type = trim_type(expression.substr(1U, close - 1U));
-                    if (type.ends_with('*') &&
+                    if (complete_operand && type.ends_with('*') &&
                         std::ranges::all_of(type, [](unsigned char ch) {
                             return std::isalnum(ch) != 0 || ch == '_' || ch == ':' || ch == '*';
                         })) {

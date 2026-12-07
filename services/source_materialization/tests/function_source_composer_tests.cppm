@@ -284,7 +284,7 @@ TEST(SourceMaterializationFunctionSource, ConvertsUnknownByteCallResultUsingCano
     request.imported_function_calls.push_back(std::move(binding));
     const auto result = renderer.compose_function_source(std::move(request));
     ASSERT_TRUE(result) << (result ? "" : result.error().message);
-    EXPECT_NE(result->find("static_cast<uint2*>( native_call() )"), std::string::npos) << *result;
+    EXPECT_NE(result->source.find("static_cast<uint2*>( native_call() )"), std::string::npos) << result->source;
 }
 
 TEST(SourceMaterializationFunctionSource, RejectsUnsafeIncludePathsAndBudgetViolations) {
