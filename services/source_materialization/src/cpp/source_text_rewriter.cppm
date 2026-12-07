@@ -5495,6 +5495,32 @@ public:
             remove_prefix("volatile");
             return type;
         };
+        // A complete generated named cast establishes its own result type. Do not look through
+        // the cast and accidentally use the native operand's type for a subsequent ABI repair.
+        const auto complete_named_cast_type = [&](std::string_view expression) -> std::string {
+            const auto first = expression.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos) return {};
+            expression = expression.substr(first, expression.find_last_not_of(" \t\r\n") - first + 1U);
+            if (!expression.starts_with("static_cast<") && !expression.starts_with("reinterpret_cast<") &&
+                !expression.starts_with("const_cast<"))
+                return {};
+            const auto angle = expression.find('<');
+            const auto end = named_cast_type_end(expression, angle, 0U);
+            if (!end) return {};
+            const auto open = expression.find_first_not_of(" \t\r\n", *end + 1U);
+            if (open == std::string_view::npos || expression[open] != '(') return {};
+            std::size_t depth{};
+            for (auto i = open; i < expression.size();) {
+                const auto skip = skip_call_comment_or_literal(expression, i);
+                if (skip != i) { i = skip; continue; }
+                const auto ch = expression[i++];
+                if (ch == '(') ++depth;
+                else if (ch == ')' && --depth == 0U)
+                    return i == expression.size() ? trim_type(expression.substr(angle + 1U, *end - angle - 1U))
+                                                  : std::string{};
+            }
+            return {};
+        };
         const auto local_pointer_pointee = [&](std::string_view expression) -> std::optional<std::string> {
             const auto first = expression.find_first_not_of(" \t\r\n");
             if (first == std::string_view::npos)
@@ -5511,6 +5537,13 @@ public:
                 const auto next = expression.find_first_not_of(" \t\r\n");
                 if (next == std::string_view::npos) return std::nullopt;
                 expression.remove_prefix(next);
+            }
+            if (auto type = complete_named_cast_type(expression); !type.empty()) {
+                for (std::size_t level{}; level <= dereferences; ++level) {
+                    if (!type.ends_with('*')) return std::nullopt;
+                    type.pop_back();
+                }
+                return type;
             }
             // A complete native pointer cast proves the argument's type even when its operand is
             // an absolute address rather than a named local. Avoid treating a grouped expression as a type.
@@ -5592,7 +5625,7 @@ public:
                 return {};
             if (source_pointee == "void" || source_pointee == "void_t")
                 return target_pointee == "code" ? "reinterpret_cast" : "static_cast";
-            if (target_pointee.ends_with('*') && source_pointee.ends_with('*'))
+            if (target_pointee.ends_with('*') || source_pointee.ends_with('*'))
                 return "reinterpret_cast";
             if (is_integral_type(target_pointee) && is_integral_type(source_pointee))
                 return "reinterpret_cast";
@@ -5608,7 +5641,8 @@ public:
             expression = expression.substr(0U, last + 1U);
             if (expression.empty())
                 return false;
-            if (is_integral_local(expression) || is_nonzero_integer_literal(expression) ||
+            if (is_integral_type(complete_named_cast_type(expression)) ||
+                is_integral_local(expression) || is_nonzero_integer_literal(expression) ||
                 is_zero_integer_literal(expression) ||
                 (resolve_integral_expression && resolve_integral_expression(expression)))
                 return true;

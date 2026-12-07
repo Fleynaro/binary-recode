@@ -235,6 +235,37 @@ public:
 
     /// An unknown byte scalar has an explicit representation-preserving conversion to pointer types.
     [[nodiscard]] bool is_unknown_byte_operand(std::string_view expression) const {
+        expression = trim(expression);
+        // A native LOAD through an explicit scalar pointer proves the loaded value type,
+        // even when its address is an arithmetic expression rather than a variable root.
+        if (expression.starts_with('*')) {
+            const auto address = trim(expression.substr(1U));
+            if (address.starts_with('(')) {
+                const auto close = address.find(')');
+                if (close != std::string_view::npos) {
+                    auto type = trim(address.substr(1U, close - 1U));
+                    const auto operand = trim(address.substr(close + 1U));
+                    if (type.ends_with('*') && !operand.empty()) {
+                        type = trim(type.substr(0U, type.size() - 1U));
+                        bool complete_address = std::ranges::all_of(operand, [](unsigned char ch) {
+                            return std::isalnum(ch) != 0 || ch == '_' || ch == ':';
+                        });
+                        if (operand.starts_with('(')) {
+                            std::size_t depth{};
+                            for (std::size_t i{}; i < operand.size(); ++i) {
+                                if (operand[i] == '(') ++depth;
+                                else if (operand[i] == ')' && --depth == 0U) {
+                                    complete_address = i + 1U == operand.size();
+                                    break;
+                                }
+                            }
+                        }
+                        if (complete_address && is_unknown_byte_type(type))
+                            return true;
+                    }
+                }
+            }
+        }
         auto root = root_type(expression);
         if (!root.descriptor && root.pointer_depth == 0U && root.array_rank == 0U) {
             // Recognize a complete direct call expression, not a call embedded in larger arithmetic.

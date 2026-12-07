@@ -901,6 +901,28 @@ TEST(SourceMaterializationTextRewrite, RepairsQualifiedAddressLabelsAndNativeInt
     EXPECT_NE(text.find("api::FUN_140001abc(input)"), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, RepairsAlreadyCastedDirectCallArguments) {
+    std::string text = "void f(int8 raw, undefined4* p) {\n"
+                       "  consume(static_cast<undefined4*>(static_cast<void*>(p)), "
+                       "static_cast<undefined8>(raw));\n"
+                       "  consume(static_cast<int4*>(static_cast<void*>(p)), "
+                       "reinterpret_cast<undefined8*>(raw));\n"
+                       "}";
+    core::SourceMaterializationImportedFunctionCall binding;
+    binding.call_name = "consume";
+    binding.exact_direct_call = true;
+    binding.parameter_type_spellings = {"int4*", "undefined8*"};
+    binding.pointer_parameters = {true, true};
+    binding.typed_object_pointer_parameters = {true, true};
+    binding.pointer_pointee_type_spellings = {"int4", "undefined8"};
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, std::span<const core::SourceMaterializationImportedFunctionCall>{&binding, 1U}));
+    EXPECT_NE(text.find("reinterpret_cast<int4*>(static_cast<undefined4*>"), std::string::npos) << text;
+    EXPECT_NE(text.find("reinterpret_cast<undefined8*>(static_cast<undefined8>(raw))"), std::string::npos) << text;
+    EXPECT_FALSE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, std::span<const core::SourceMaterializationImportedFunctionCall>{&binding, 1U})) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, AdaptsExactDirectPointerArithmeticArguments) {
     std::string text = "void f() {\n"
                        "  undefined8* pointers[4];\n"
