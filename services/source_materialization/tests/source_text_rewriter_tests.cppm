@@ -827,6 +827,16 @@ TEST(SourceMaterializationTextRewrite, AdaptsPointerArgumentsAtExactDirectCallsO
 }
 
 /// Keeps ordinary object-to-void pointer conversions implicit instead of adding casts to compatible calls.
+TEST(SourceMaterializationTextRewrite, AdaptsStringLiteralAtExplicitIndirectCallBoundary) {
+    std::string text = "void f() { (*::re::unverified_call_target("
+        "reinterpret_cast<int4 (*)(int8,char*)>(callback)))(1,L\"m\"); "
+        "auto ptr = reinterpret_cast<int4 (*)(int8,char*)>(callback); }";
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_explicit_indirect_string_literal_arguments(text));
+    EXPECT_NE(text.find("1,reinterpret_cast<char*>(const_cast<wchar_t*>(L\"m\"))"), std::string::npos) << text;
+    EXPECT_NE(text.find("auto ptr = reinterpret_cast<int4 (*)(int8,char*)>(callback)"), std::string::npos) << text;
+    EXPECT_FALSE(source::SourceTextRewriter::rewrite_explicit_indirect_string_literal_arguments(text));
+}
+
 TEST(SourceMaterializationTextRewrite, AdaptsNativeCharacterPointerReturnWithoutSignature) {
     std::string text = "char* __fastcall f() { return \"hello\"; }";
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_native_character_string_returns(text));

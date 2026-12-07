@@ -6964,8 +6964,25 @@ public:
     [[nodiscard]] static bool rewrite_character_string_literal_arguments(
         std::string& source, std::size_t body_start, const core::FunctionSnapshot& callee,
         std::string_view source_name_alias, const std::vector<std::string>& parameter_type_spellings) {
-        if (body_start >= source.size() || !callee.signature || parameter_type_spellings.empty() ||
-            parameter_type_spellings.size() > 512U || source.size() > 16U * 1024U * 1024U)
+        return rewrite_character_literal_call_boundaries(source, body_start, &callee,
+                                                         source_name_alias, parameter_type_spellings);
+    }
+
+    /// An explicitly typed indirect call already carries its formal parameter types in the cast.
+    /// Preserve the literal's original bytes (including UTF-16); adapt only the C++ pointer conversion.
+    [[nodiscard]] static bool rewrite_explicit_indirect_string_literal_arguments(std::string& source) {
+        const auto body = function_definition_body_open(source);
+        if (body == std::string::npos)
+            return false;
+        return rewrite_character_literal_call_boundaries(source, body + 1U, nullptr, {}, {});
+    }
+
+    [[nodiscard]] static bool rewrite_character_literal_call_boundaries(
+        std::string& source, std::size_t body_start, const core::FunctionSnapshot* callee,
+        std::string_view source_name_alias, const std::vector<std::string>& parameter_type_spellings) {
+        if (body_start >= source.size() || source.size() > 16U * 1024U * 1024U ||
+            (callee && (!callee->signature || parameter_type_spellings.empty() ||
+                        parameter_type_spellings.size() > 512U)))
             return false;
 
         const auto normalize_name = [](std::string_view value) {
@@ -6980,16 +6997,18 @@ public:
             return normalized;
         };
         std::set<std::string, std::less<>> candidate_names;
-        const auto function_identifier = TypeRendering::source_function_identifier(callee.name);
-        const auto qualified_function_name =
-            TypeRendering::source_qualified_function_name(callee.name, callee.namespace_name);
-        for (const auto spelling : {std::string_view{callee.name}, source_name_alias,
-                                    std::string_view{function_identifier}, std::string_view{qualified_function_name}}) {
-            if (!spelling.empty()) {
-                candidate_names.emplace(normalize_name(spelling));
-                const auto separator = spelling.rfind("::");
-                if (separator != std::string_view::npos && separator + 2U < spelling.size())
-                    candidate_names.emplace(normalize_name(spelling.substr(separator + 2U)));
+        if (callee) {
+            const auto function_identifier = TypeRendering::source_function_identifier(callee->name);
+            const auto qualified_function_name =
+                TypeRendering::source_qualified_function_name(callee->name, callee->namespace_name);
+            for (const auto spelling : {std::string_view{callee->name}, source_name_alias,
+                                        std::string_view{function_identifier}, std::string_view{qualified_function_name}}) {
+                if (!spelling.empty()) {
+                    candidate_names.emplace(normalize_name(spelling));
+                    const auto separator = spelling.rfind("::");
+                    if (separator != std::string_view::npos && separator + 2U < spelling.size())
+                        candidate_names.emplace(normalize_name(spelling.substr(separator + 2U)));
+                }
             }
         }
 
@@ -7082,21 +7101,7 @@ public:
             }
             return offset;
         };
-        static_cast<void>(for_each_code_identifier(source, [&](std::size_t token_start, std::size_t token_end) {
-            if (token_start < body_start ||
-                !candidate_names.contains(normalize_name(std::string_view{source}.substr(
-                    token_start, token_end - token_start))))
-                return true;
-            auto opening = token_end;
-            while (opening < source.size() && std::isspace(static_cast<unsigned char>(source[opening])) != 0)
-                ++opening;
-            auto before = token_start;
-            while (before > body_start && std::isspace(static_cast<unsigned char>(source[before - 1U])) != 0)
-                --before;
-            if (opening == source.size() || source[opening] != '(' ||
-                (before > body_start && (source[before - 1U] == '.' || source[before - 1U] == '>')))
-                return true;
-
+        const auto rewrite_arguments = [&](std::size_t opening, const std::vector<std::string>& formal_types) {
             std::vector<std::pair<std::size_t, std::size_t>> arguments;
             auto argument_begin = opening + 1U;
             std::size_t parentheses{};
@@ -7137,8 +7142,8 @@ public:
                 }
                 ++cursor;
             }
-            for (std::size_t index{}; index < arguments.size() && index < parameter_type_spellings.size(); ++index) {
-                const auto target_type = mutable_pointer_target(parameter_type_spellings[index]);
+            for (std::size_t index{}; index < arguments.size() && index < formal_types.size(); ++index) {
+                const auto target_type = mutable_pointer_target(formal_types[index]);
                 if (!target_type)
                     continue;
                 auto [begin, end] = arguments[index];
@@ -7171,8 +7176,96 @@ public:
                                   std::string{argument} + "))";
                 edits.push_back({begin, end, std::move(replacement)});
             }
-            return true;
-        }));
+        };
+        if (callee) {
+            static_cast<void>(for_each_code_identifier(source, [&](std::size_t token_start, std::size_t token_end) {
+                if (token_start < body_start ||
+                    !candidate_names.contains(normalize_name(std::string_view{source}.substr(
+                        token_start, token_end - token_start))))
+                    return true;
+                auto opening = token_end;
+                while (opening < source.size() && std::isspace(static_cast<unsigned char>(source[opening])) != 0)
+                    ++opening;
+                auto before = token_start;
+                while (before > body_start && std::isspace(static_cast<unsigned char>(source[before - 1U])) != 0)
+                    --before;
+                if (opening == source.size() || source[opening] != '(' ||
+                    (before > body_start && (source[before - 1U] == '.' || source[before - 1U] == '>')))
+                    return true;
+    
+                rewrite_arguments(opening, parameter_type_spellings);
+                return true;
+            }));
+        } else {
+            // Only the explicit unverified-target wrapper is recognized here. A bare named cast
+            // can be a function-pointer assignment and must not be confused with a call.
+            static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+                if (start < body_start || std::string_view{source}.substr(start, end - start) != "reinterpret_cast")
+                    return true;
+                const auto previous = source.find_last_not_of(" \t\r\n", start - 1U);
+                if (previous == std::string::npos || source[previous] != '(' || previous == 0U)
+                    return true;
+                const auto wrapper_end = source.find_last_not_of(" \t\r\n", previous - 1U);
+                constexpr std::string_view wrapper{"::re::unverified_call_target"};
+                if (wrapper_end == std::string::npos || wrapper_end + 1U < wrapper.size() ||
+                    std::string_view{source}.substr(wrapper_end + 1U - wrapper.size(), wrapper.size()) != wrapper)
+                    return true;
+                const auto angle = source.find_first_not_of(" \t\r\n", end);
+                if (angle == std::string::npos || source[angle] != '<')
+                    return true;
+                const auto close_angle = named_cast_type_end(source, angle, start);
+                if (!close_angle)
+                    return true;
+                auto type = std::string_view{source}.substr(angle + 1U, *close_angle - angle - 1U);
+                const auto first_paren = type.find('(');
+                const auto declarator_end = first_paren == std::string_view::npos ? first_paren : type.find(')', first_paren);
+                if (declarator_end == std::string_view::npos ||
+                    type.substr(first_paren + 1U, declarator_end - first_paren - 1U).find('*') == std::string_view::npos)
+                    return true;
+                const auto formals_start = type.find_first_not_of(" \t\r\n", declarator_end + 1U);
+                const auto formals_end = type.find_last_not_of(" \t\r\n");
+                if (formals_start == std::string_view::npos || formals_end == std::string_view::npos ||
+                    type[formals_start] != '(' || type[formals_end] != ')' || formals_start >= formals_end)
+                    return true;
+                const auto formals = type.substr(formals_start + 1U, formals_end - formals_start - 1U);
+                // Nested callback/array/template declarators need a full type parser; decline them rather
+                // than splitting a comma in a nested type as an argument boundary.
+                if (formals.find_first_of("()[]<>") != std::string_view::npos)
+                    return true;
+                std::vector<std::string> formal_types;
+                std::size_t begin{};
+                while (begin <= formals.size() && formal_types.size() < 512U) {
+                    const auto comma = formals.find(',', begin);
+                    formal_types.emplace_back(formals.substr(begin, comma == std::string_view::npos ?
+                        std::string_view::npos : comma - begin));
+                    if (comma == std::string_view::npos) break;
+                    begin = comma + 1U;
+                }
+                const auto operand = source.find_first_not_of(" \t\r\n", *close_angle + 1U);
+                if (operand == std::string::npos || source[operand] != '(')
+                    return true;
+                std::size_t depth{1U};
+                auto cursor = operand + 1U;
+                for (; cursor < source.size() && depth != 0U;) {
+                    const auto next = skip_non_code(cursor);
+                    if (next != cursor) { cursor = next; continue; }
+                    if (source[cursor] == '(') ++depth;
+                    else if (source[cursor] == ')') --depth;
+                    ++cursor;
+                }
+                if (depth != 0U) return true;
+                // Close the unverified-target helper and the parenthesized dereference.
+                for (unsigned i{}; i < 2U; ++i) {
+                    cursor = source.find_first_not_of(" \t\r\n", cursor);
+                    if (cursor == std::string::npos || source[cursor] != ')') return true;
+                    ++cursor;
+                }
+                cursor = source.find_first_not_of(" \t\r\n", cursor);
+                if (cursor != std::string::npos && source[cursor] == '(')
+                    rewrite_arguments(cursor, formal_types);
+                return true;
+            }));
+        }
         if (edits.empty())
             return false;
         std::ranges::sort(edits, [](const Edit& left, const Edit& right) { return left.begin > right.begin; });

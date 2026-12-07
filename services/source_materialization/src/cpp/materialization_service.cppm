@@ -2038,6 +2038,7 @@ public:
         }
         static_cast<void>(SourceTextRewriter::rewrite_erased_indirect_calls(
             request.source, request.maximum_output_bytes, request.typed_function_pointer_parameters));
+        static_cast<void>(SourceTextRewriter::rewrite_explicit_indirect_string_literal_arguments(request.source));
         if (request.signature != nullptr && request.signature->parameters.size() > maximum_signature_parameters)
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
                                                "Function signature exceeds the source-comment parameter budget",
@@ -5856,6 +5857,7 @@ private:
             const auto typed_parameters = typed_function_pointer_parameters(signature, render_context);
             static_cast<void>(SourceTextRewriter::rewrite_erased_indirect_calls(
                 definition, maximum_definition_bytes, typed_parameters));
+            static_cast<void>(SourceTextRewriter::rewrite_explicit_indirect_string_literal_arguments(definition));
             static_cast<void>(SourceTextRewriter::rewrite_erased_user_operation_calls(
                 definition, input.builtin_user_operation_names, maximum_definition_bytes));
             // Native type-namespace adaptation can rewrite the owner path around lambda call operators after the
