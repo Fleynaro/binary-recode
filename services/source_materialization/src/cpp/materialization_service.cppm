@@ -361,6 +361,19 @@ public:
         const auto root = root_type(expression);
         if (root.pointer_depth == 0U && root.array_rank == 0U && is_address_scalar(root.descriptor))
             return true;
+        // A generated primitive fallback is an exact type identity, not an inferred type from
+        // a variable's name. Small function-local descriptor closures need not carry this builtin.
+        if (!root.descriptor && root.pointer_depth == 0U && root.array_rank == 0U &&
+            target_pointer_size_ != 0U) {
+            const auto declared = roots_.find(normalize_name(expression));
+            if (declared != roots_.end() && declared->second.array_rank == 0U) {
+                const auto width = std::to_string(target_pointer_size_);
+                const auto& spelling = declared->second.type;
+                if (spelling == "type.uint" + width || spelling == "type.int" + width ||
+                    spelling == "uint" + width || spelling == "int" + width)
+                    return true;
+            }
+        }
         // Resolve a complete member lvalue using the same bounded traversal as pointer-field repair.
         const auto dot = expression.rfind('.');
         const auto arrow = expression.rfind("->");

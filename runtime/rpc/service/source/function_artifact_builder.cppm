@@ -2207,11 +2207,14 @@ public:
                     source_request.expression_roots.push_back({parameter.name, parameter.type.value()});
         }
         for (const auto& global : artifact.globals) {
-            // The global renderer uses a scalar fallback only for these exact storage extents.
-            // Do not classify unknown-bound arrays or interior addresses as integer cells.
+            // Mirror the global header's exact-width fallback, including void or unsized unknown
+            // descriptors. A nonempty native ID is not proof that the header emitted that type.
+            // Do not classify unknown-bound arrays or interior addresses as scalar cells.
             auto type = global.type_id;
-            if (type.empty() && (global.size == 1U || global.size == 2U || global.size == 4U || global.size == 8U))
-                type = "type.uint" + std::to_string(global.size);
+            const auto* descriptor = type.empty() ? nullptr : type_descriptor(context, type);
+            if (type.empty() || !descriptor || descriptor->kind == core::DataTypeKind::void_type ||
+                (descriptor->kind == core::DataTypeKind::unknown && descriptor->size == 0U))
+                type = primitive_global_type_id(global.size);
             if (type.empty()) continue;
             const auto source_namespace = context.source_namespace_name
                                               ? context.source_namespace_name(global.namespace_name)

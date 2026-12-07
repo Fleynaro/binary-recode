@@ -304,7 +304,13 @@ BackendSourceRpcService::recoverable_function_signature(const core::FunctionSnap
                     const auto* build_input = envelope.find("rpcBuildInput");
                     const auto* hidden = build_input && build_input->is_object()
                         ? build_input->find("hasHiddenReturnParameter") : nullptr;
-                    if (auto effective = function_signature_for_source(function, *native_source, project_query,
+                    // The standalone artifact builder seeds a missing canonical signature from the
+                    // durable inferred prototype before applying native declaration recovery. Mirror that
+                    // input selection here as well; otherwise the same merge can yield different ABIs.
+                    auto declaration_input = function;
+                    if (!declaration_input.signature)
+                        declaration_input.signature = signature;
+                    if (auto effective = function_signature_for_source(declaration_input, *native_source, project_query,
                             nullptr, false, hidden && hidden->is_boolean() && hidden->boolean()))
                         return effective;
                 }

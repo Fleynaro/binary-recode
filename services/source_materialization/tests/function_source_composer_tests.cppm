@@ -322,6 +322,24 @@ TEST(SourceMaterializationFunctionSource, StoresAddressOfVerifiedGlobalAsInteger
         << result->source;
 }
 
+TEST(SourceMaterializationFunctionSource, PreservesAddressesInPrimitiveGlobalFallbacksWithoutTypeDescriptors) {
+    const service::SourceMaterializationService renderer;
+    core::SourceMaterializationFunctionSourceRequest request;
+    request.source = "void f(uint4* p) {\n  ns::published = p;\n  ns::narrow = p;\n"
+                     "  ns::array = p;\n}";
+    request.function_name = "f";
+    request.target_pointer_size = 8U;
+    request.expression_roots = {{"ns::published", "type.uint8"}, {"ns::narrow", "type.uint4"},
+                                {"ns::array", "uint8[2]"}};
+    request.find_expression_type = [](std::string_view) -> const core::DataTypeDescriptor* { return nullptr; };
+    const auto result = renderer.compose_function_source(std::move(request));
+    ASSERT_TRUE(result) << (result ? "" : result.error().message);
+    EXPECT_NE(result->source.find("ns::published = reinterpret_cast<::std::uintptr_t>(p);"),
+              std::string::npos) << result->source;
+    EXPECT_NE(result->source.find("ns::narrow = p;"), std::string::npos) << result->source;
+    EXPECT_NE(result->source.find("ns::array = p;"), std::string::npos) << result->source;
+}
+
 TEST(SourceMaterializationFunctionSource, RejectsUnsafeIncludePathsAndBudgetViolations) {
     const service::SourceMaterializationService renderer;
     core::SourceMaterializationFunctionSourceRequest unsafe_path;
