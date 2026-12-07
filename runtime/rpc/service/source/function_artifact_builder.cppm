@@ -2029,6 +2029,21 @@ public:
         source_request.signature = artifact.signature ? std::addressof(*artifact.signature) : nullptr;
         source_request.typed_function_pointer_parameters = typed_function_pointer_parameters;
         source_request.imported_function_calls = imported_function_calls;
+        // Qualify resolved calls before composing the body. The typed argument and result pass matches
+        // the emitted callable spelling, so performing qualification only after composition leaves
+        // native short names without any matching ABI binding.
+        const auto native_body_open =
+            source_materialization::SourceTextRewriter::function_definition_body_open(source_request.source);
+        if (native_body_open != std::string::npos) {
+            for (const auto& callee : callees) {
+                const auto qualified = context.source_qualified_function_name
+                    ? context.source_qualified_function_name(callee)
+                    : context.materialization_service->qualified_function_name(callee);
+                if (qualified != callee.name)
+                    context.materialization_service->qualify_namespaced_calls(
+                        source_request.source, native_body_open + 1U, callee, qualified);
+            }
+        }
         // Reuse the proven pointer conversion rules for direct project callees, but only when this function's
         // bounded dependency set supplies one fixed declaration for the exact emitted spelling.
         std::map<std::string, const core::FunctionSnapshot*, std::less<>> direct_prototypes;

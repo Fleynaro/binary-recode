@@ -251,7 +251,8 @@ namespace rpc = recode::runtime::rpc;
         {"pointerReturn", call.pointer_return},
         {"integralUnionMemberNames", string_array(call.integral_union_member_names)},
         {"exactDirectCall", call.exact_direct_call}, {"returnPointerType", call.return_pointer_type},
-        {"returnTypeId", call.return_type_id}};
+        {"returnTypeId", call.return_type_id},
+        {"pointerWidthScalarParameters", boolean_array(call.pointer_width_scalar_parameters)}};
 }
 
 /// Restores one verified imported-call binding after validating its bounded ABI metadata arrays.
@@ -302,7 +303,10 @@ namespace rpc = recode::runtime::rpc;
             parse_strings(value.at("integralUnionMemberNames"), "integral union member names"),
         .exact_direct_call = value.find("exactDirectCall") && value.at("exactDirectCall").boolean(),
         .return_pointer_type = value.find("returnPointerType") ? value.at("returnPointerType").string() : std::string{},
-        .return_type_id = value.find("returnTypeId") ? value.at("returnTypeId").string() : std::string{}};
+        .return_type_id = value.find("returnTypeId") ? value.at("returnTypeId").string() : std::string{},
+        .pointer_width_scalar_parameters = value.find("pointerWidthScalarParameters")
+            ? parse_booleans(value.at("pointerWidthScalarParameters"), "pointer-width scalar parameters")
+            : std::vector<bool>{}};
 }
 
 } // namespace generated_function_artifact_detail
@@ -349,7 +353,8 @@ struct GeneratedFunctionArtifact final {
     // persists the exact recovered typed ABI so source maps and later file workers do not parse generated C++.
     // Version 31 retains exact direct-call ABI bindings and rebuilds sources after global/opaque-load repairs.
     // Version 32 preserves callable result type identities and repairs native register result boundaries.
-    static constexpr std::int64_t presentation_schema_version{32};
+    // Version 33 retains address-valued scalar formals and native CALL result evidence during source rebuilds.
+    static constexpr std::int64_t presentation_schema_version{33};
 
     /// Reports whether a durable source presentation was produced by the current source-generation rules.
     /// Older schemas remain parseable as cached data, but their generated source must be rebuilt from native input.

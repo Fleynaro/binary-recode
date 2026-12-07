@@ -2150,6 +2150,8 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, SourceTextPresentationRestoresCLinkage
     binding.exact_direct_call = true;
     binding.return_pointer_type = "void_t**";
     binding.return_type_id = "type.example.pointer";
+    binding.parameter_type_spellings = {"int8", "uint4"};
+    binding.pointer_width_scalar_parameters = {true, false};
     generated.imported_function_calls.push_back(binding);
     auto presentation = generated.to_json();
     presentation.object().insert_or_assign(
@@ -2187,6 +2189,8 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, SourceTextPresentationRestoresCLinkage
     EXPECT_TRUE(restored.imported_function_calls.front().exact_direct_call);
     EXPECT_EQ(restored.imported_function_calls.front().return_pointer_type, "void_t**");
     EXPECT_EQ(restored.imported_function_calls.front().return_type_id, "type.example.pointer");
+    EXPECT_EQ(restored.imported_function_calls.front().pointer_width_scalar_parameters,
+              (std::vector<bool>{true, false}));
     EXPECT_TRUE(restored.high_pcode_operations.empty());
 }
 
