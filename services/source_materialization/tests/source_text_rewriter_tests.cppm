@@ -11,6 +11,40 @@ import std;
 namespace recode::services::source_materialization::tests {
 namespace source = recode::services::source_materialization;
 
+TEST(SourceMaterializationTextRewrite, NormalizesProvenPointerAddressEquality) {
+    std::string text =
+        "void f(void_t** p, undefined1** q, int8 address) {\n"
+        "  if (p != q) {}\n"
+        "  if (p == (undefined1**)0x14000c590) {}\n"
+        "  if (*(int8 *)(address + 0x18) != global_ptr) {}\n"
+        "  if (global_ptr != 0x140005040) {}\n"
+        "  if (p == 0) {}\n"
+        "  if (address == 1) {}\n"
+        "}\n";
+    const auto pointer = [](std::string_view name) { return name == "global_ptr"; };
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, {}, {}, pointer));
+    EXPECT_NE(text.find("reinterpret_cast<::std::uintptr_t>(p) != reinterpret_cast<::std::uintptr_t>(q)"), std::string::npos) << text;
+    EXPECT_NE(text.find("reinterpret_cast<::std::uintptr_t>(p) == reinterpret_cast<::std::uintptr_t>((undefined1**)0x14000c590)"), std::string::npos) << text;
+    EXPECT_NE(text.find("*(int8 *)(address + 0x18) != reinterpret_cast<::std::uintptr_t>(global_ptr)"), std::string::npos) << text;
+    EXPECT_NE(text.find("reinterpret_cast<::std::uintptr_t>(global_ptr) != 0x140005040"), std::string::npos) << text;
+    EXPECT_NE(text.find("if (p == 0)"), std::string::npos) << text;
+    EXPECT_NE(text.find("if (address == 1)"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, ConvertsUnknownByteOperandToProvenPointerType) {
+    std::string text =
+        "auto pointer = reinterpret_cast<void*>(value);\n"
+        "auto callback = reinterpret_cast<void (*)(void)>(value);\n"
+        "auto unchanged = reinterpret_cast<void*>(address);\n";
+    const auto unknown_type = [](std::string_view) { return false; };
+    const auto unknown_operand = [](std::string_view name) { return name == "value"; };
+    const auto pointer_type = [](std::string_view type) { return type == "void*" || type == "void (*)(void)"; };
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_unknown_byte_casts(text, unknown_type, unknown_operand, pointer_type));
+    EXPECT_NE(text.find("static_cast<void*>( value )"), std::string::npos) << text;
+    EXPECT_NE(text.find("static_cast<void (*)(void)>( value )"), std::string::npos) << text;
+    EXPECT_NE(text.find("reinterpret_cast<void*>(address)"), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, RewritesStableNativeTypeIdsToSourceTypes) {
     std::string text =
         "void lookup() { auto value = (type.pdb.primitive.void_pointer)address; "

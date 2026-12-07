@@ -6273,7 +6273,7 @@ public:
             source.replace(edit.start, edit.end - edit.start, edit.replacement);
             changed = true;
         }
-        if (!address_storage.empty()) {
+        {
             const auto type_is_pointer = [&](std::string_view spelling) {
                 const auto first = spelling.find_first_not_of(" \t\r\n");
                 if (first == std::string_view::npos)
@@ -6300,6 +6300,8 @@ public:
                     local != local_variables.end())
                     return !local->is_array && (type_is_pointer(local->type_spelling) ||
                                                 (resolve_pointer_target && resolve_pointer_target(operand)));
+                if (resolve_pointer_target && resolve_pointer_target(operand))
+                    return true;
                 const bool dereference = operand.starts_with('*');
                 if (dereference)
                     operand.remove_prefix(1U);
@@ -6331,8 +6333,10 @@ public:
             static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
                 const auto code = std::string_view{source};
                 const auto name = code.substr(start, end - start);
-                if (!std::ranges::binary_search(address_storage, name) ||
-                    std::ranges::find(local_variables, name, &DeclaredVariable::name) != local_variables.end())
+                const bool address_cell = std::ranges::binary_search(address_storage, name) &&
+                    std::ranges::find(local_variables, name, &DeclaredVariable::name) == local_variables.end();
+                const bool pointer_root = !address_cell && pointer_operand(name);
+                if (!address_cell && !pointer_root)
                     return true;
                 const auto before = code.substr(0U, start).find_last_not_of(" \t\r\n");
                 const auto after = code.find_first_not_of(" \t\r\n", end);
@@ -6372,12 +6376,18 @@ public:
                         return;
                     const auto last = fragment.find_last_not_of(" \t\r\n");
                     const auto operand = fragment.substr(first, last - first + 1U);
-                    if (pointer_operand(operand))
+                    const bool other_pointer = pointer_operand(operand);
+                    if (other_pointer)
                         assignment_edits.push_back({left + first, left + last + 1U,
                             "reinterpret_cast<::std::uintptr_t>(" + std::string{operand} + ")"});
+                    if (pointer_root && (other_pointer ||
+                        (is_integral_expression(is_integral_expression, operand) && !is_zero_integer_literal(operand))))
+                        assignment_edits.push_back({start, end,
+                            "reinterpret_cast<::std::uintptr_t>(" + std::string{name} + ")"});
                 };
                 if (after != std::string_view::npos) {
                     if (const auto width = comparison_size(code.substr(after)); width != 0U &&
+                        (address_cell || code.substr(after, width) == "==" || code.substr(after, width) == "!=") &&
                         (before == std::string_view::npos || code[before] == '(' || code[before] == ';' ||
                          code[before] == '{' || code[before] == '|' || code[before] == '&' ||
                          code.substr(0U, before + 1U).ends_with("return")))
@@ -6389,6 +6399,8 @@ public:
                                                         code[op - 1U] == '<' || code[op - 1U] == '>'))
                         --op;
                     if (comparison_size(code.substr(op, before + 1U - op)) != 0U &&
+                        (address_cell || code.substr(op, before + 1U - op) == "==" ||
+                         code.substr(op, before + 1U - op) == "!=") &&
                         (op == 0U || (code[op - 1U] != '<' && code[op - 1U] != '>' && code[op - 1U] != '-')) &&
                         (after == std::string_view::npos || code[after] == ')' || code[after] == ';' ||
                          code[after] == ',' || code[after] == '|' || code[after] == '&'))
