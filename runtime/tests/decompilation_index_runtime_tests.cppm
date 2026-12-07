@@ -192,6 +192,23 @@ TEST(SourceMaterializationRuntimeProvider, RecoversTypedGlobalsFromDurableArtifa
     EXPECT_EQ(runtime->durable_artifact_reads, 1U);
 }
 
+TEST(SourceMaterializationRuntimeProvider, RecoversNativeGlobalWidthWithoutRpcPresentation) {
+    auto runtime = std::make_shared<GlobalArtifactRuntimeAccess>();
+    runtime->artifact_json = R"({"rpcBuildInput":{"varnodes":[
+        {"space":"const","offset":"4660","size":8,"name":"DAT_1234"},
+        {"space":"ram","offset":"4660","size":4,"name":"DAT_1234"},
+        {"space":"ram","offset":"4661","size":16,"name":"DAT_1234"}
+    ]}})";
+    source_materialization::ProjectSourceMaterializationQueryProvider provider{
+        std::shared_ptr<const core::contracts::IProjectQuery>{}, runtime};
+    const std::array<std::string, 1U> requested{"global.ram.0x1234"};
+    const auto recovered = provider.recover_global_symbols_from_durable_artifacts(requested);
+    ASSERT_TRUE(recovered);
+    ASSERT_EQ(recovered->size(), 1U);
+    EXPECT_EQ(recovered->at(requested.front()).size, 4U);
+    EXPECT_TRUE(recovered->at(requested.front()).type_id.empty());
+}
+
 TEST(SourceMaterializationRuntimeProvider, StopsDurableGlobalRecoveryAtItsArtifactReadBudget) {
     auto runtime = std::make_shared<GlobalArtifactRuntimeAccess>();
     runtime->owner_function_ids.clear();

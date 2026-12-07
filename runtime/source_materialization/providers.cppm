@@ -506,6 +506,55 @@ public:
             cursors.push_back(GlobalOwnerCursor{.symbol_id = symbol_id});
         }
 
+        // Native artifacts are available before an RPC presentation is constructed. Resolve the
+        // requested canonical identities to exact storage addresses once, rather than querying
+        // symbols for every owner function or guessing the object width from a const-space address.
+        using AddressKey = std::pair<std::string, std::uint64_t>;
+        std::map<AddressKey, std::vector<core::GeneratedGlobalSymbol>> requested_storage;
+        if (query_ && !symbol_ids.empty()) {
+            const auto symbols = symbols_by_identity_checked(symbol_ids);
+            if (!symbols)
+                return fail(symbols.error(), "global_identity_lookup_failed");
+            for (const auto& symbol : *symbols) {
+                if (!symbol.address || symbol.name.empty() || !requested_global_ids.contains(symbol.id.value()) ||
+                    (symbol.kind != core::SymbolKind::data && symbol.kind != core::SymbolKind::label))
+                    continue;
+                const auto& address = *symbol.address;
+                requested_storage[{address.space.name(), address.offset}].push_back(
+                    {symbol.id.value(), symbol.name, {}, address.space.name(), address.offset, 0U,
+                     symbol.namespace_name, symbol.namespace_id});
+            }
+        }
+        for (const auto& id : requested_global_ids) {
+            constexpr std::string_view prefix{"global."};
+            const auto marker = id.rfind(".0x");
+            if (!id.starts_with(prefix) || marker == std::string::npos || marker <= prefix.size())
+                continue;
+            const auto digits = std::string_view{id}.substr(marker + 3U);
+            std::uint64_t address{};
+            const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), address, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size())
+                continue;
+            auto space = id.substr(prefix.size(), marker - prefix.size());
+            requested_storage[{space, address}].push_back({id, {}, {}, space, address, 0U, {}});
+        }
+        const auto merge_fact = [&](core::GeneratedGlobalSymbol global) {
+            const auto existing = recovered.find(global.id);
+            if (existing == recovered.end()) {
+                recovered.emplace(global.id, std::move(global));
+                return;
+            }
+            auto& current = existing->second;
+            if (current.space != global.space || current.address != global.address)
+                return;
+            if (current.type_id.empty() && !global.type_id.empty())
+                current = std::move(global);
+            else if (current.type_id.empty() && global.type_id.empty())
+                current.size = std::max(current.size, global.size);
+            else if (current.size == 0U && current.type_id == global.type_id)
+                current.size = global.size;
+        };
+
         std::size_t dependency_page_count{};
         std::size_t owner_artifact_reads{};
         std::size_t artifact_bytes{};
@@ -611,23 +660,49 @@ public:
                                 "malformed_durable_artifact");
                 }
                 const auto presentation = envelope.find("rpcArtifact");
-                if (presentation == envelope.end() || !presentation->is_object())
-                    continue;
-                const auto globals = presentation->find("globals");
-                if (globals == presentation->end() || !globals->is_array())
-                    continue;
-                for (const auto& value : *globals) {
-                    const auto global = parse_global(value);
-                    if (!global || !requested_global_ids.contains(global->id))
-                        continue;
-                    const auto existing = recovered.find(global->id);
-                    if (existing == recovered.end())
-                        recovered.emplace(global->id, *global);
-                    else if (existing->second.type_id.empty() && !global->type_id.empty())
-                        existing->second = *global;
-                    else if (existing->second.space == global->space && existing->second.address == global->address &&
-                             existing->second.size == 0U && existing->second.type_id == global->type_id)
-                        existing->second.size = global->size;
+                if (presentation != envelope.end() && presentation->is_object()) {
+                    const auto globals = presentation->find("globals");
+                    if (globals != presentation->end() && globals->is_array())
+                        for (const auto& value : *globals)
+                            if (auto global = parse_global(value);
+                                global && requested_global_ids.contains(global->id))
+                                merge_fact(std::move(*global));
+                }
+                // A source-only worker may never have generated rpcArtifact. Native RAM varnodes
+                // still prove the accessed width at an exact object address. Ignore const-space
+                // addresses, unnamed temporaries, and interior addresses.
+                const auto build_input = envelope.find("rpcBuildInput");
+                if (build_input != envelope.end() && build_input->is_object() && !requested_storage.empty()) {
+                    const auto varnodes = build_input->find("varnodes");
+                    if (varnodes != build_input->end() && varnodes->is_array())
+                        for (const auto& value : *varnodes) {
+                            if (!value.is_object() || value.value("space", std::string{}) != "ram")
+                                continue;
+                            const auto offset = value.find("offset");
+                            const auto name = value.find("name");
+                            const auto width = value.find("size");
+                            if (offset == value.end() || !offset->is_string() ||
+                                name == value.end() || !name->is_string() || name->get_ref<const std::string&>().empty() ||
+                                width == value.end() || !width->is_number_integer())
+                                continue;
+                            const auto& digits = offset->get_ref<const std::string&>();
+                            std::uint64_t address{};
+                            const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), address);
+                            if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size())
+                                continue;
+                            const auto selected = requested_storage.find({"ram", address});
+                            if (selected == requested_storage.end())
+                                continue;
+                            const auto size = width->get<std::uint64_t>();
+                            if (size == 0U || size > std::numeric_limits<std::uint32_t>::max())
+                                continue;
+                            for (auto global : selected->second) {
+                                if (global.name.empty())
+                                    global.name = name->get<std::string>();
+                                global.size = static_cast<std::uint32_t>(size);
+                                merge_fact(std::move(global));
+                            }
+                        }
                 }
                 if (owner_artifact_reads >= maximum_owner_artifact_reads)
                     break;

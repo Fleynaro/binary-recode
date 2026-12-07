@@ -74,6 +74,19 @@ TEST(GlobalSymbolMerger, UsesLargestArtifactExtentThenStableIdentityWhenNoProjec
     EXPECT_EQ(merged->aliases.at("artifact.tie"), "artifact.large");
 }
 
+TEST(GlobalSymbolMerger, PreservesNativeExtentOfUntypedCanonicalSymbol) {
+    std::map<std::string, core::GeneratedGlobalSymbol> artifacts;
+    artifacts.emplace("symbol.named", generated_symbol("symbol.named", "old", 0x4000U, 8U));
+    const std::vector<core::Symbol> project_symbols{
+        project_symbol("symbol.named", "current", 0x4000U, false, true, 10)};
+    SourceMaterializationService service;
+    const auto merged = service.merge_global_symbols(
+        {.artifact_symbols = std::move(artifacts), .project_symbols = project_symbols});
+    ASSERT_TRUE(merged);
+    EXPECT_EQ(merged->symbols.at("symbol.named").name, "current");
+    EXPECT_EQ(merged->symbols.at("symbol.named").size, 8U);
+}
+
 TEST(GlobalSymbolMerger, RejectsCandidateCountsAboveTheConfiguredBound) {
     SourceMaterializationService service;
     const auto merged = service.merge_global_symbols({.maximum_candidates = 0U});
