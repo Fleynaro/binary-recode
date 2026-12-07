@@ -340,6 +340,49 @@ TEST(SourceMaterializationFunctionSource, PreservesAddressesInPrimitiveGlobalFal
     EXPECT_NE(result->source.find("ns::array = p;"), std::string::npos) << result->source;
 }
 
+TEST(SourceMaterializationFunctionSource, ResolvesUnqualifiedPointerWidthGlobalsInEmittedNamespace) {
+    const service::SourceMaterializationService renderer;
+    const core::DataTypeDescriptor word{.id = "type.uint8", .name = "uint8",
+                                        .kind = core::DataTypeKind::unsigned_integer, .size = 8U};
+    for (const bool descriptor_available : {false, true}) {
+        core::SourceMaterializationFunctionSourceRequest request;
+        request.source = "void f() {\n"
+                         "  uint4 *p;\n"
+                         "  uint4 *shadow;\n"
+                         "  p = (uint4 *)(*::re::unverified_call_target("
+                         "reinterpret_cast<undefined8 (*)(undefined8)>(&KERNEL32_DLL::LocalAlloc)))(0x40);\n"
+                         "  *p = 0x345;\n"
+                         "  published = p;\n"
+                         "  graph = p;\n"
+                         "  snapshot::published = p;\n"
+                         "  narrow = p;\n"
+                         "  array = p;\n"
+                         "  foreign = p;\n"
+                         "  ::graph = p;\n"
+                         "  shadow = p;\n"
+                         "}";
+        request.function_name = "f";
+        request.function_namespace = "snapshot";
+        request.target_pointer_size = 8U;
+        request.expression_roots = {{"snapshot::published", word.id}, {"snapshot::graph", word.id},
+                                    {"snapshot::narrow", "type.uint4"}, {"snapshot::array", "uint8[2]"},
+                                    {"other::foreign", word.id}, {"snapshot::shadow", word.id}};
+        request.find_expression_type = [&](std::string_view id) -> const core::DataTypeDescriptor* {
+            return descriptor_available && id == word.id ? &word : nullptr;
+        };
+        const auto result = renderer.compose_function_source(std::move(request));
+        ASSERT_TRUE(result) << (result ? "" : result.error().message);
+        EXPECT_NE(result->source.find("  published = reinterpret_cast<::std::uintptr_t>(p);"), std::string::npos)
+            << result->source;
+        EXPECT_NE(result->source.find("  graph = reinterpret_cast<::std::uintptr_t>(p);"), std::string::npos)
+            << result->source;
+        EXPECT_NE(result->source.find("snapshot::published = reinterpret_cast<::std::uintptr_t>(p);"), std::string::npos)
+            << result->source;
+        for (const auto* unchanged : {"narrow = p;", "array = p;", "foreign = p;", "::graph = p;", "shadow = p;"})
+            EXPECT_NE(result->source.find(unchanged), std::string::npos) << result->source;
+    }
+}
+
 TEST(SourceMaterializationFunctionSource, RejectsUnsafeIncludePathsAndBudgetViolations) {
     const service::SourceMaterializationService renderer;
     core::SourceMaterializationFunctionSourceRequest unsafe_path;

@@ -356,7 +356,8 @@ struct GeneratedFunctionArtifact final {
     // Version 33 retains address-valued scalar formals and native CALL result evidence during source rebuilds.
     // Version 34 invalidates source that used native-only instead of effective emitted call prototypes.
     // Version 35 retains formal parameter evidence and reconciles raw call-result assignments.
-    static constexpr std::int64_t presentation_schema_version{35};
+    // Version 36 resolves unqualified global stores against their emitted function namespace.
+    static constexpr std::int64_t presentation_schema_version{36};
 
     /// Reports whether a durable source presentation was produced by the current source-generation rules.
     /// Older schemas remain parseable as cached data, but their generated source must be rebuilt from native input.

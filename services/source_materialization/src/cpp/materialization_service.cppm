@@ -106,10 +106,12 @@ class FunctionExpressionTypes final {
 public:
     /// @param find_type Borrowed, bounded descriptor lookup, valid for this composition only.
     /// @param target_pointer_size Native pointer width for this source target, or zero when unknown.
+    /// @param source_namespace Exact emitted namespace of the free function, for unqualified global lookup.
     explicit FunctionExpressionTypes(
         const std::function<const core::DataTypeDescriptor*(std::string_view)>& find_type,
-        std::size_t target_pointer_size = 0U)
-        : find_type_{find_type}, target_pointer_size_{target_pointer_size} {}
+        std::size_t target_pointer_size = 0U, std::string_view source_namespace = {})
+        : find_type_{find_type}, target_pointer_size_{target_pointer_size},
+          source_namespace_{normalize_name(source_namespace)} {}
 
     /// Records one visible source root without doing lookups for unused names.
     /// @param name Exact emitted identifier, including its namespace for qualified globals.
@@ -365,10 +367,10 @@ public:
         // a variable's name. Small function-local descriptor closures need not carry this builtin.
         if (!root.descriptor && root.pointer_depth == 0U && root.array_rank == 0U &&
             target_pointer_size_ != 0U) {
-            const auto declared = roots_.find(normalize_name(expression));
-            if (declared != roots_.end() && declared->second.array_rank == 0U) {
+            const auto* declared = find_root(expression);
+            if (declared && declared->array_rank == 0U) {
                 const auto width = std::to_string(target_pointer_size_);
-                const auto& spelling = declared->second.type;
+                const auto& spelling = declared->type;
                 if (spelling == "type.uint" + width || spelling == "type.int" + width ||
                     spelling == "uint" + width || spelling == "int" + width)
                     return true;
@@ -513,15 +515,31 @@ private:
         return nullptr;
     }
 
+    /// Resolve a short name only in the function's own emitted namespace. Local roots take
+    /// precedence, and an explicitly qualified expression must never fall back to a different global.
+    /// Do not guess by matching the leaf of a global in an unrelated namespace.
+    [[nodiscard]] const Root* find_root(std::string_view name) const {
+        name = trim(name);
+        const auto key = normalize_name(name);
+        if (const auto exact = roots_.find(key); exact != roots_.end())
+            return &exact->second;
+        if (source_namespace_.empty() || name != key || key.empty() ||
+            key.find("::") != std::string_view::npos ||
+            !std::ranges::all_of(key, [](unsigned char ch) { return std::isalnum(ch) || ch == '_'; }))
+            return nullptr;
+        const auto scoped = roots_.find(source_namespace_ + "::" + std::string{key});
+        return scoped == roots_.end() ? nullptr : &scoped->second;
+    }
+
     /// @param name Exact source root, extracted before any member or subscript.
     /// @return Proven type with separate source-level wrappers when the spelling is structural.
     [[nodiscard]] ExpressionType root_type(std::string_view name) const {
-        const auto root = roots_.find(normalize_name(name));
-        if (root == roots_.end())
+        const auto* root = find_root(name);
+        if (!root)
             return {};
-        auto spelling = std::string_view{root->second.type};
+        auto spelling = std::string_view{root->type};
         std::size_t pointer_depth{};
-        auto array_rank = root->second.array_rank;
+        auto array_rank = root->array_rank;
         while (!(spelling = trim(spelling)).empty()) {
             if (spelling.ends_with(']')) {
                 const auto opening = spelling.rfind('[');
@@ -599,6 +617,8 @@ private:
     const std::function<const core::DataTypeDescriptor*(std::string_view)>& find_type_;
     /// Known native pointer width; zero disables unknown-extent pointer repairs.
     std::size_t target_pointer_size_{};
+    /// Emitted namespace, not an archive-era or unqualified symbol name.
+    std::string source_namespace_;
     /// Only names from selected parameters, locals, and resolved globals; released after this function.
     std::map<std::string, Root, std::less<>> roots_;
 };
@@ -2150,8 +2170,15 @@ public:
         static_cast<void>(SourceTextRewriter::rewrite_native_character_string_returns(request.source));
         static_cast<void>(SourceTextRewriter::rewrite_fixed_undefined1_arrays(
             request.source, request.maximum_output_bytes, GeneratedSourceTextBuilder::function_body_start(request.source)));
+        const auto qualified_name =
+            TypeRendering::source_qualified_function_name(request.function_name, request.function_namespace);
+        const auto namespace_separator = qualified_name.rfind("::");
+        const std::string_view function_namespace =
+            !request.member_function && namespace_separator != std::string::npos
+                ? std::string_view{qualified_name}.substr(0U, namespace_separator)
+                : std::string_view{};
         if (request.find_expression_type) {
-            FunctionExpressionTypes types{request.find_expression_type, request.target_pointer_size};
+            FunctionExpressionTypes types{request.find_expression_type, request.target_pointer_size, function_namespace};
             std::size_t remaining_expression_root_bytes = maximum_expression_root_bytes;
             for (const auto& root : request.expression_roots) {
                 if (root.name.size() > remaining_expression_root_bytes ||
@@ -2161,6 +2188,12 @@ public:
                 remaining_expression_root_bytes -= root.name.size() + root.type_id.size();
                 types.add(root.name, root.type_id);
             }
+            // The durable expression roots may omit a native temporary. Preserve local shadowing
+            // before resolving short global names in the enclosing namespace.
+            if (!function_namespace.empty())
+                for (const auto& local : SourceTextRewriter::collect_simple_declared_variables(
+                         request.source, request.maximum_source_bytes))
+                    types.add(local.name, local.type_spelling, local.array_rank);
             for (const auto& binding : request.imported_function_calls)
                 types.add_call_result(binding.call_name, binding.return_type_id);
             static_cast<void>(SourceTextRewriter::rewrite_unknown_byte_casts(
@@ -2393,13 +2426,6 @@ public:
                                                        {}});
         }
 
-        const auto qualified_name =
-            TypeRendering::source_qualified_function_name(request.function_name, request.function_namespace);
-        const auto namespace_separator = qualified_name.rfind("::");
-        const std::string_view function_namespace =
-            !request.member_function && namespace_separator != std::string::npos
-                ? std::string_view{qualified_name}.substr(0U, namespace_separator)
-                : std::string_view{};
         const auto namespace_open = TypeRendering::open_source_namespace(function_namespace);
         const auto namespace_close = TypeRendering::close_source_namespace(function_namespace);
         std::size_t output_size{};
@@ -5625,7 +5651,23 @@ private:
             };
             const std::function<const core::DataTypeDescriptor*(std::string_view)> find_expression_type =
                 find_type_by_identity_or_source_name;
-            FunctionExpressionTypes expression_types{find_expression_type, render_context.target_pointer_size};
+            const auto resolved_namespace =
+                artifact != artifacts_by_id.end() ? std::string_view{artifact->second->resolved_namespace}
+                                                  : std::string_view{};
+            const auto qualified_name = resolved_namespace.empty()
+                                            ? TypeRendering::source_qualified_function_name(
+                                                  mapped_function.name, mapped_function.namespace_name,
+                                                  render_context.source_namespace_name)
+                                            : TypeRendering::source_qualified_function_name(
+                                                  TypeRendering::source_function_identifier(mapped_function.name),
+                                                  resolved_namespace);
+            const auto namespace_separator = qualified_name.rfind("::");
+            const auto lookup_namespace = !(signature && signature->this_call) &&
+                                          namespace_separator != std::string::npos
+                ? std::string_view{qualified_name}.substr(0U, namespace_separator)
+                : std::string_view{};
+            FunctionExpressionTypes expression_types{find_expression_type, render_context.target_pointer_size,
+                                                     lookup_namespace};
             for (const auto& variable : mapped_function.variables)
                 expression_types.add(TypeRendering::source_identifier(variable.name), variable.type.value());
             if (signature)
@@ -5639,7 +5681,10 @@ private:
                 expression_types.add(local.name, local.type_spelling, local.array_rank);
             for (const auto& global : input.globals) {
                 auto type = global.type_id;
-                if (type.empty() && (global.size == 1U || global.size == 2U || global.size == 4U || global.size == 8U))
+                const auto* descriptor = type.empty() ? nullptr : find_type_by_identity_or_source_name(type);
+                if ((type.empty() || !descriptor || descriptor->kind == core::DataTypeKind::void_type ||
+                     (descriptor->kind == core::DataTypeKind::unknown && descriptor->size == 0U)) &&
+                    (global.size == 1U || global.size == 2U || global.size == 4U || global.size == 8U))
                     type = "type.uint" + std::to_string(global.size);
                 expression_types.add(TypeRendering::source_global_qualified_name(
                     global.name, global.namespace_name, global.id, render_context.source_namespace_name), type);
@@ -6134,17 +6179,6 @@ private:
                     strip_function_namespace(definition, sanitized_original_namespace);
                 strip_leading_function_namespace_wrappers(definition);
             }
-            const auto resolved_namespace =
-                artifact != artifacts_by_id.end() ? std::string_view{artifact->second->resolved_namespace}
-                                                  : std::string_view{};
-            const auto qualified_name = resolved_namespace.empty()
-                                            ? TypeRendering::source_qualified_function_name(
-                                                  mapped_function.name, mapped_function.namespace_name,
-                                                  render_context.source_namespace_name)
-                                            : TypeRendering::source_qualified_function_name(
-                                                  TypeRendering::source_function_identifier(mapped_function.name),
-                                                  resolved_namespace);
-            const auto namespace_separator = qualified_name.rfind("::");
             const auto name_space = !member_function && namespace_separator != std::string::npos
                                         ? qualified_name.substr(0U, namespace_separator)
                                         : std::string{};
