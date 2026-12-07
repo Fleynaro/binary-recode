@@ -354,7 +354,8 @@ struct GeneratedFunctionArtifact final {
     // Version 31 retains exact direct-call ABI bindings and rebuilds sources after global/opaque-load repairs.
     // Version 32 preserves callable result type identities and repairs native register result boundaries.
     // Version 33 retains address-valued scalar formals and native CALL result evidence during source rebuilds.
-    static constexpr std::int64_t presentation_schema_version{33};
+    // Version 34 invalidates source that used native-only instead of effective emitted call prototypes.
+    static constexpr std::int64_t presentation_schema_version{34};
 
     /// Reports whether a durable source presentation was produced by the current source-generation rules.
     /// Older schemas remain parseable as cached data, but their generated source must be rebuilt from native input.

@@ -1606,9 +1606,9 @@ BackendSourceRpcService::generated_function_artifact(
                         continue;
                 }
                 ++recovery_count;
-                auto lookup = callee;
-                lookup.signature.reset();
-                if (auto signature = recoverable_function_signature(lookup, query, false))
+                // Preserve the weak snapshot when reconstructing the emitted signature: the source
+                // declaration renderer merges archived parameter types with the native declaration.
+                if (auto signature = recoverable_function_signature(callee, query, false, false, 0U, false, true))
                     callee.signature = std::move(signature);
             }
             artifact_span.attribute("recode.source.function.durable_callee_prototype_lookups",

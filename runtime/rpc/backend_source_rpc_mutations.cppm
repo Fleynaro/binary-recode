@@ -247,12 +247,17 @@ BackendSourceRpcService::durable_source_for_signature_recovery(const JsonValue& 
 }
 
 [[nodiscard]] std::optional<core::FunctionSignature>
-BackendSourceRpcService::recoverable_function_signature(const core::FunctionSnapshot& function, std::shared_ptr<const core::contracts::IProjectQuery> project_query, bool allow_source_reconstruction, bool retain_recovered_signature, std::uint64_t artifact_source_run_id_exclusive_ceiling, bool reuse_native_abi_during_refresh) const {
-    if (function.signature)
+BackendSourceRpcService::recoverable_function_signature(const core::FunctionSnapshot& function, std::shared_ptr<const core::contracts::IProjectQuery> project_query, bool allow_source_reconstruction, bool retain_recovered_signature, std::uint64_t artifact_source_run_id_exclusive_ceiling, bool reuse_native_abi_during_refresh, bool prefer_emitted_abi) const {
+    if (function.signature && (!prefer_emitted_abi || function.signature->source == "user" ||
+        function.signature->source == "pdb" || function.signature->source == "imported"))
         return function.signature;
+    // Source call sites need the effective declaration, not the native prototype cache. In particular
+    // a native undefined4* parameter may be emitted as the archived int4* parameter.
+    if (prefer_emitted_abi)
+        retain_recovered_signature = false;
     const auto function_id = function.key.entity.value();
     const auto current_source_version = source_version();
-    {
+    if (!prefer_emitted_abi) {
         const std::scoped_lock cache_lock{recovered_function_signatures_mutex_};
         if (const auto cached = context_.source_state.recovered_function_signatures.find(function_id);
             cached != context_.source_state.recovered_function_signatures.end() &&
@@ -285,6 +290,26 @@ BackendSourceRpcService::recoverable_function_signature(const core::FunctionSnap
                 throw RpcError{-32000, "Durable function artifact is malformed while recovering its prototype"};
             }
             auto signature = signature_from_durable_artifact(durable->value(), envelope);
+            if (prefer_emitted_abi) {
+                const auto* presentation = envelope.find("rpcArtifact");
+                const bool has_effective_signature = presentation &&
+                    GeneratedFunctionArtifact::has_current_presentation_schema(*presentation) &&
+                    presentation->find("signature") && !presentation->at("signature").is_null();
+                if (has_effective_signature && signature)
+                    return signature;
+                // Native prototype metadata is not the final C++ declaration. Reapply the same
+                // recovery/archived-type merge as the callee's source builder while its presentation
+                // is absent or stale, instead of throwing away the original snapshot signature.
+                if (const auto native_source = durable_source_for_signature_recovery(envelope)) {
+                    const auto* build_input = envelope.find("rpcBuildInput");
+                    const auto* hidden = build_input && build_input->is_object()
+                        ? build_input->find("hasHiddenReturnParameter") : nullptr;
+                    if (auto effective = function_signature_for_source(function, *native_source, project_query,
+                            nullptr, false, hidden && hidden->is_boolean() && hidden->boolean()))
+                        return effective;
+                }
+                return function.signature ? function.signature : signature;
+            }
             if (signature) {
                 if (retain_recovered_signature) {
                     const std::scoped_lock cache_lock{recovered_function_signatures_mutex_};
@@ -337,7 +362,7 @@ BackendSourceRpcService::recoverable_function_signature(const core::FunctionSnap
     if (!allow_source_reconstruction) {
         // function/get is an interactive metadata read. It may report a prototype already stored by analysis or
         // a completed durable decompilation, but it must not reconstruct one by walking every project type.
-        return std::nullopt;
+        return prefer_emitted_abi ? function.signature : std::nullopt;
     }
     // The artifact builder owns source-generation decompilation and stores its output in the bounded LRU. Metadata
     // can then reuse that same source immediately, while this smaller map retains the ABI after artifact eviction.
