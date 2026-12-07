@@ -314,7 +314,8 @@ source_materialization_opaque_pointer_facts(const Decompilation& decompilation) 
     };
 
     for (const auto& operation : decompilation.pcode_provenance) {
-        if (operation.opcode == "+" && operation.input_varnodes.size() == 3U) {
+        if ((operation.opcode == "+" || operation.opcode == "PTRADD" || operation.opcode == "ptradd") &&
+            operation.input_varnodes.size() == 3U) {
             const auto base = varnodes.find(operation.input_varnodes[0]);
             const auto stride = varnodes.find(operation.input_varnodes[2]);
             if (base != varnodes.end() && stride != varnodes.end() && stride->second->space == "const" &&
@@ -326,8 +327,8 @@ source_materialization_opaque_pointer_facts(const Decompilation& decompilation) 
             continue;
         }
 
-        const bool load = operation.opcode == "load";
-        const bool store = operation.opcode == "store";
+        const bool load = operation.opcode == "load" || operation.opcode == "LOAD";
+        const bool store = operation.opcode == "store" || operation.opcode == "STORE";
         if ((!load && !store) || operation.input_varnodes.size() < (load ? 2U : 3U))
             continue;
         const auto pointer = varnodes.find(operation.input_varnodes[1]);

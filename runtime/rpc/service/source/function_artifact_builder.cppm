@@ -291,6 +291,41 @@ namespace rpc = recode::runtime::rpc;
         }
     }
 
+    // Source-only publication still needs native memory widths and PTRADD strides. Restore just the
+    // operand edges of these operations, not the debugger graph or instruction/CFG DTOs.
+    if (!include_high_pcode_graph) {
+        if (const auto* operations = input->find("pcodeOperations");
+            operations && operations->is_array() && operations->array().size() <= 500000U) {
+            std::size_t retained_operands{};
+            for (const auto& value : operations->array()) {
+                const auto* opcode = value.find("opcode");
+                const auto* operands = value.find("inputVarnodes");
+                if (!opcode || !opcode->is_string() || !operands || !operands->is_array())
+                    continue;
+                const auto& name = opcode->string();
+                const auto count = operands->array().size();
+                const bool pointer_add = (name == "+" || name == "PTRADD" || name == "ptradd") && count == 3U;
+                const bool load = (name == "load" || name == "LOAD") && count == 2U;
+                const bool store = (name == "store" || name == "STORE") && count == 3U;
+                if (!pointer_add && !load && !store)
+                    continue;
+                if (count > 1000000U - retained_operands) {
+                    // A partial set could incorrectly turn conflicting access widths into a unique fact.
+                    result.pcode_provenance.clear();
+                    break;
+                }
+                retained_operands += count;
+                core::DecompilationPcodeOperationProvenance operation;
+                operation.opcode = name;
+                if (const auto* output = value.find("outputVarnode"))
+                    operation.output_varnode = parse_optional_u32(*output, "P-code output varnode");
+                for (const auto& operand : operands->array())
+                    operation.input_varnodes.push_back(parse_u32(operand, "P-code input varnode"));
+                result.pcode_provenance.push_back(std::move(operation));
+            }
+        }
+    }
+
     for (const auto& value : input->at("recoveredVariables").array())
         result.recovered_variables.push_back(parse_variable(value));
 

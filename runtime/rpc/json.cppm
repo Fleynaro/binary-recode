@@ -321,9 +321,18 @@ public:
         frames_.pop_back();
         if (mode_ == Mode::source_materialization && context == SourceContext::pcode_operation) {
             const auto* opcode = value.find("opcode");
-            if (opcode != nullptr && opcode->is_string() && opcode->string() != "CALL" &&
-                opcode->string() != "CALLIND" && opcode->string() != "call" && opcode->string() != "callind")
-                return true;
+            if (opcode != nullptr && opcode->is_string()) {
+                const auto& name = opcode->string();
+                const auto* inputs = value.find("inputVarnodes");
+                // Keep only source-relevant operations. In native display spelling PTRADD is "+";
+                // the third operand distinguishes it from an ordinary two-input integer addition.
+                const bool pointer_add = name == "PTRADD" || name == "ptradd" ||
+                    (name == "+" && inputs && inputs->is_array() && inputs->array().size() == 3U);
+                const bool memory_access = name == "LOAD" || name == "load" || name == "STORE" || name == "store";
+                if (!pointer_add && !memory_access && name != "CALL" && name != "CALLIND" &&
+                    name != "call" && name != "callind")
+                    return true;
+            }
         }
         return add_value(std::move(value));
     }
@@ -438,7 +447,8 @@ private:
                 return key == "varnodeRef";
             case SourceContext::pcode_operation:
                 return key == "opcode" || key == "addressSpace" || key == "address" ||
-                       key == "callTargetSpace" || key == "callTargetAddress";
+                       key == "callTargetSpace" || key == "callTargetAddress" ||
+                       key == "inputVarnodes" || key == "outputVarnode";
             case SourceContext::ordinary:
             case SourceContext::markup_nodes:
             case SourceContext::pcode_operations:
@@ -637,7 +647,8 @@ private:
                 return matches("varnodeRef");
             case Context::pcode_operation:
                 return matches("opcode") || matches("addressSpace") || matches("address") ||
-                       matches("callTargetSpace") || matches("callTargetAddress");
+                       matches("callTargetSpace") || matches("callTargetAddress") ||
+                       matches("inputVarnodes") || matches("outputVarnode");
             case Context::ordinary:
             case Context::markup_nodes:
             case Context::pcode_operations:

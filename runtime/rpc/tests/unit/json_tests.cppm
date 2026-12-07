@@ -127,9 +127,9 @@ TEST(JsonValueTests, SourceMaterializationParserPrunesDebuggerDataAndNonCallPcod
     EXPECT_EQ(build_input.at("markupNodes").array().front().object().size(), 1U);
     EXPECT_EQ(build_input.at("markupNodes").array().front().at("varnodeRef").integer(), 3);
     ASSERT_EQ(build_input.at("pcodeOperations").array().size(), 1U)
-        << "Non-call P-Code operations are not needed by source-only materialization";
+        << "Unrelated P-Code operations are not needed by source-only materialization";
     const auto& call = build_input.at("pcodeOperations").array().front();
-    EXPECT_EQ(call.object().size(), 5U);
+    EXPECT_EQ(call.object().size(), 6U);
     EXPECT_EQ(call.at("opcode").string(), "CALLIND");
     EXPECT_EQ(call.at("addressSpace").string(), "ram");
     EXPECT_EQ(call.at("address").string(), "4100");
@@ -137,6 +137,24 @@ TEST(JsonValueTests, SourceMaterializationParserPrunesDebuggerDataAndNonCallPcod
 }
 
 /// Verifies source materialization can skip large ignored strings and nested arrays without building their DOM.
+TEST(JsonValueTests, SourceMaterializationParserKeepsMemoryAndPointerOperands) {
+    constexpr std::string_view input = R"({"rpcBuildInput":{"pcodeOperations":[
+        {"opcode":"+","inputVarnodes":[1,2],"outputVarnode":3},
+        {"opcode":"+","inputVarnodes":[1,2,4],"outputVarnode":5,"clangNodeIds":[7]},
+        {"opcode":"load","inputVarnodes":[8,5],"outputVarnode":6},
+        {"opcode":"STORE","inputVarnodes":[8,5,6],"outputVarnode":null},
+        {"opcode":"COPY","inputVarnodes":[6],"outputVarnode":7}
+    ]}})";
+    const auto result = JsonValue::parse_source_materialization(input);
+    const auto& operations = result.at("rpcBuildInput").at("pcodeOperations").array();
+    ASSERT_EQ(operations.size(), 3U);
+    EXPECT_EQ(operations[0].at("inputVarnodes").array().size(), 3U);
+    EXPECT_EQ(operations[0].at("outputVarnode").integer(), 5);
+    EXPECT_EQ(operations[0].find("clangNodeIds"), nullptr);
+    EXPECT_EQ(operations[1].at("opcode").string(), "load");
+    EXPECT_EQ(operations[2].at("opcode").string(), "STORE");
+}
+
 TEST(JsonValueTests, SourceMaterializationParserSkipsLargeDebuggerPayloads) {
     std::string input{"{\"rpcBuildInput\":{\"version\":2,\"cSource\":\"uint32_t sample() { return 7; }\","
                       "\"instructionProvenance\":["};
