@@ -512,7 +512,7 @@ public:
         using AddressKey = std::pair<std::string, std::uint64_t>;
         std::map<AddressKey, std::vector<core::GeneratedGlobalSymbol>> requested_storage;
         if (query_ && !symbol_ids.empty()) {
-            const auto symbols = symbols_by_identity_checked(symbol_ids);
+            const auto symbols = query_->symbols_by_identity_checked(symbol_ids);
             if (!symbols)
                 return fail(symbols.error(), "global_identity_lookup_failed");
             for (const auto& symbol : *symbols) {
@@ -676,7 +676,11 @@ public:
                     const auto varnodes = build_input->find("varnodes");
                     if (varnodes != build_input->end() && varnodes->is_array())
                         for (const auto& value : *varnodes) {
-                            if (!value.is_object() || value.value("space", std::string{}) != "ram")
+                            if (!value.is_object())
+                                continue;
+                            const auto space = value.find("space");
+                            if (space == value.end() || !space->is_string() ||
+                                space->get_ref<const std::string&>() != "ram")
                                 continue;
                             const auto offset = value.find("offset");
                             const auto name = value.find("name");
