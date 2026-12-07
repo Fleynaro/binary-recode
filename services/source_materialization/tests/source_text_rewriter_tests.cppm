@@ -845,6 +845,59 @@ TEST(SourceMaterializationTextRewrite, AdaptsNativeCharacterPointerReturnWithout
     EXPECT_FALSE(source::SourceTextRewriter::rewrite_native_character_string_returns(scalar));
 }
 
+TEST(SourceMaterializationTextRewrite, AdaptsAddressArgumentsToExactPointerWidthScalarFormals) {
+    std::string text = "void f(int4* ptr, int4* other, int8 offset) {\n"
+                       "  undefined8 array[4];\n"
+                       "  consume(ptr);\n"
+                       "  consume(array);\n"
+                       "  consume(ptr + offset);\n"
+                       "  consume(ptr - other);\n"
+                       "  consume(offset);\n"
+                       "  consume(0);\n"
+                       "  consume(ptr, 1);\n"
+                       "  narrow(ptr);\n"
+                       "  other_ns::consume(ptr);\n"
+                       "}";
+    core::SourceMaterializationImportedFunctionCall binding;
+    binding.call_name = "consume";
+    binding.exact_direct_call = true;
+    binding.parameter_type_spellings = {"int8"};
+    binding.pointer_width_scalar_parameters = {true};
+    auto narrow = binding;
+    narrow.call_name = "narrow";
+    narrow.parameter_type_spellings = {"int4"};
+    narrow.pointer_width_scalar_parameters = {false};
+    const std::array bindings{binding, narrow};
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, bindings));
+    EXPECT_NE(text.find("consume(static_cast<int8>(reinterpret_cast<::std::uintptr_t>(ptr)))"), std::string::npos) << text;
+    EXPECT_NE(text.find("consume(static_cast<int8>(reinterpret_cast<::std::uintptr_t>(array)))"), std::string::npos) << text;
+    EXPECT_NE(text.find("consume(static_cast<int8>(reinterpret_cast<::std::uintptr_t>(ptr + offset)))"), std::string::npos) << text;
+    EXPECT_NE(text.find("consume(ptr - other);"), std::string::npos) << text;
+    EXPECT_NE(text.find("consume(offset);"), std::string::npos) << text;
+    EXPECT_NE(text.find("consume(0);"), std::string::npos) << text;
+    EXPECT_NE(text.find("consume(ptr, 1);"), std::string::npos) << text;
+    EXPECT_NE(text.find("narrow(ptr);"), std::string::npos) << text;
+    EXPECT_NE(text.find("other_ns::consume(ptr);"), std::string::npos) << text;
+    EXPECT_FALSE(source::SourceTextRewriter::rewrite_imported_function_calls(text, bindings));
+}
+
+TEST(SourceMaterializationTextRewrite, AdaptsExactDirectPointerArithmeticArguments) {
+    std::string text = "void f() {\n"
+                       "  undefined8* pointers[4];\n"
+                       "  consume(pointers + 2);\n"
+                       "}";
+    core::SourceMaterializationImportedFunctionCall binding;
+    binding.call_name = "consume";
+    binding.exact_direct_call = true;
+    binding.parameter_type_spellings = {"undefined8*"};
+    binding.pointer_parameters = {true};
+    binding.typed_object_pointer_parameters = {true};
+    binding.pointer_pointee_type_spellings = {"undefined8"};
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, std::span<const core::SourceMaterializationImportedFunctionCall>{&binding, 1U}));
+    EXPECT_NE(text.find("consume(reinterpret_cast<undefined8*>(pointers + 2))"), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, AdaptsExplicitPointerArgumentsAndPointerResults) {
     std::string text = "void f(void_t* opaque) {\n"
                        "  undefined1** result;\n"

@@ -2078,7 +2078,14 @@ public:
                 const auto* pointee = type && type->kind == core::DataTypeKind::pointer
                                           ? resolve_call_type(type->element_type) : nullptr;
                 const bool pointer = type && type->kind == core::DataTypeKind::pointer;
-                const auto rendered = pointer ? context.source_parameter_type(parameter.type.value()) : std::string{};
+                const bool address_scalar = type && context.target_pointer_size != 0U &&
+                    type->size == context.target_pointer_size &&
+                    (type->kind == core::DataTypeKind::signed_integer ||
+                     type->kind == core::DataTypeKind::unsigned_integer ||
+                     type->kind == core::DataTypeKind::unknown);
+                const auto rendered = (pointer || address_scalar)
+                    ? context.source_parameter_type(parameter.type.value()) : std::string{};
+                binding.pointer_width_scalar_parameters.push_back(address_scalar);
                 const bool function_pointer = (pointee && pointee->kind == core::DataTypeKind::function_definition) ||
                     rendered == "code*" || rendered == "code *" || rendered == "::code*" || rendered == "::code *";
                 const bool object_pointer = pointee && !function_pointer;
@@ -2099,9 +2106,11 @@ public:
                 binding.typed_object_pointer_parameters = {false};
                 binding.void_pointer_parameters = {true};
                 binding.pointer_pointee_type_spellings = {"void"};
+                binding.pointer_width_scalar_parameters = {false};
             }
             if (binding.pointer_return || (return_type && return_type->kind == core::DataTypeKind::unknown) ||
-                std::ranges::any_of(binding.pointer_parameters, std::identity{})) {
+                std::ranges::any_of(binding.pointer_parameters, std::identity{}) ||
+                std::ranges::any_of(binding.pointer_width_scalar_parameters, std::identity{})) {
                 source_request.imported_function_calls.push_back(std::move(binding));
                 ++direct_pointer_binding_count;
             }

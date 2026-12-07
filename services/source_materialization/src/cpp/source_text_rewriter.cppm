@@ -5773,6 +5773,7 @@ public:
                                       [](bool typed_pointer) { return typed_pointer; }) &&
                  std::ranges::none_of(binding.pointer_parameters,
                                       [](bool pointer_parameter) { return pointer_parameter; }) &&
+                 std::ranges::none_of(binding.pointer_width_scalar_parameters, std::identity{}) &&
                  std::ranges::none_of(binding.integral_union_member_names,
                                       [](const std::string& member) { return !member.empty(); })))
                 return false;
@@ -5948,6 +5949,34 @@ public:
                 return has_identifier && bracket_depth == 0U && parenthesis_depth == 0U;
             };
 
+            // Preserve the address of a pointer or decayed native array when the emitted formal
+            // is a pointer-width scalar. A pointer difference is an integer, not an address.
+            // For simple pointer arithmetic, require independent integral evidence for the offset.
+            const auto argument_pointer = [&](std::string_view expression) {
+                if (auto pointee = local_pointer_pointee(expression))
+                    return pointee;
+                const auto first = expression.find_first_not_of(" \t\r\n");
+                if (first == std::string_view::npos)
+                    return std::optional<std::string>{};
+                expression.remove_prefix(first);
+                std::size_t end{};
+                while (end < expression.size() && is_identifier(expression[end]))
+                    ++end;
+                const auto op = expression.find_first_not_of(" \t\r\n", end);
+                if (end == 0U || op == std::string_view::npos ||
+                    (expression[op] != '+' && expression[op] != '-') || op + 1U >= expression.size() ||
+                    expression[op + 1U] == expression[op] || expression[op + 1U] == '>')
+                    return std::optional<std::string>{};
+                const auto pointee = local_pointer_pointee(expression.substr(0U, end));
+                if (!pointee || !is_integral_expression(is_integral_expression, expression.substr(op + 1U)))
+                    return std::optional<std::string>{};
+                // Decline compound offsets: their precedence may change the result category.
+                const auto offset = trim_type(expression.substr(op + 1U));
+                if (offset.empty() || !std::ranges::all_of(offset, is_identifier))
+                    return std::optional<std::string>{};
+                return pointee;
+            };
+
             std::string rewritten_arguments;
             bool converted{};
             rewritten_arguments.reserve(closing_parenthesis - opening_parenthesis);
@@ -5956,7 +5985,20 @@ public:
                     rewritten_arguments.push_back(',');
                 const auto [begin, end] = arguments[index];
                 const auto expression = std::string_view{source}.substr(begin, end - begin);
-                if (erased_pointers_only && index < parameter_types.size() && !parameter_types[index].empty() &&
+                if (erased_pointers_only && binding.exact_direct_call && index < parameter_types.size() &&
+                    !parameter_types[index].empty() && index < binding.pointer_width_scalar_parameters.size() &&
+                    binding.pointer_width_scalar_parameters[index] &&
+                    (argument_pointer(expression) || (resolve_pointer_target && resolve_pointer_target(expression)))) {
+                    // uintptr_t captures address bits without introducing an aggregate argument ABI.
+                    // The outer cast also supports generated opaque scalar wrappers.
+                    const auto first = expression.find_first_not_of(" \t\r\n");
+                    rewritten_arguments.append(expression.substr(0U, first));
+                    rewritten_arguments += "static_cast<" + parameter_types[index] +
+                                           ">(reinterpret_cast<::std::uintptr_t>(";
+                    rewritten_arguments.append(expression.substr(first));
+                    rewritten_arguments += "))";
+                    converted = true;
+                } else if (erased_pointers_only && index < parameter_types.size() && !parameter_types[index].empty() &&
                     index < binding.typed_object_pointer_parameters.size() &&
                     binding.typed_object_pointer_parameters[index] && is_explicit_void_pointer(expression)) {
                     const auto first = expression.find_first_not_of(" \t\r\n");
@@ -5996,7 +6038,8 @@ public:
                              binding.typed_object_pointer_parameters[index]) ||
                             (index < binding.void_pointer_parameters.size() &&
                              binding.void_pointer_parameters[index]))) {
-                    const auto source_pointee = local_pointer_pointee(expression);
+                    const auto source_pointee = binding.exact_direct_call ? argument_pointer(expression)
+                                                                          : local_pointer_pointee(expression);
                     const auto target_pointee = trim_type(binding.pointer_pointee_type_spellings[index]);
                     if (source_pointee && !target_pointee.empty()) {
                         const auto source_unqualified = remove_cv_qualifiers(*source_pointee);

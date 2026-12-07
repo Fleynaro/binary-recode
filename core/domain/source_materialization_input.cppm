@@ -127,6 +127,9 @@ struct SourceMaterializationImportedFunctionCall final {
     std::string return_pointer_type;
     /// Stable type identity of the actual emitted callable result (not the caller's inferred result).
     std::string return_type_id;
+    /// Fixed scalar formals whose resolved storage is exactly one target pointer wide.
+    /// Only direct calls with known emitted parameter types use this address conversion.
+    std::vector<bool> pointer_width_scalar_parameters;
 };
 
 /// Carries one unresolved address label whose native HighVariable metatype proves it is a pointer value.
