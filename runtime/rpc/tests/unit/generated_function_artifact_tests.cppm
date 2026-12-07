@@ -836,6 +836,12 @@ namespace {
         },
         .source_namespace_name = std::move(source_namespace_name),
         .global_file_path = std::move(global_file_path),
+        .register_name = typed_call_boundaries
+            ? std::function<std::string(std::string_view, std::uint64_t, std::uint32_t)>{
+                [](std::string_view space, std::uint64_t offset, std::uint32_t width) {
+                    return space == "register" && offset == 0U && width == 8U ? std::string{"RAX"} : std::string{};
+                }}
+            : std::function<std::string(std::string_view, std::uint64_t, std::uint32_t)>{},
         // Direct callee snapshots let focused cases exercise namespace qualification without a project database.
         .called_functions = [callees](const core::FunctionSnapshot&) {
             return std::vector<core::FunctionSnapshot>{callees.begin(), callees.end()};
@@ -2391,6 +2397,58 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, RebuildsSourceMapsAndHighPcodeFromDura
     EXPECT_TRUE(source_only.high_pcode_instructions.empty());
     EXPECT_TRUE(source_only.high_control_flow_blocks.empty());
     EXPECT_TRUE(source_only.local_symbol_bindings.empty());
+}
+
+TEST(RuntimeRpcGeneratedFunctionArtifact, RepairsObservedVoidResultInColdSourceOnlyBuild) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot caller;
+    caller.key = {core::EntityId{"FUN_140001000"}, core::Address{ram, 0x140001000U}};
+    caller.name = "caller";
+    core::FunctionSnapshot callee;
+    callee.key = {core::EntityId{"FUN_140001100"}, core::Address{ram, 0x140001100U}};
+    callee.name = "target";
+    core::FunctionSignature signature;
+    signature.source = "generated_source";
+    signature.return_type = core::DataTypeId{"void_t"};
+    callee.signature = signature;
+    core::Decompilation native;
+    native.function = caller.key;
+    native.read_revision = core::Revision{4U};
+    native.status = core::DecompilationStatus::complete;
+    native.c_source = "void caller() {\n  uint8 result;\n"
+                      "  result = target(1,2);\n  target(1,2);\n}";
+    core::DecompilationVarnodeProvenance result;
+    result.create_index = 1U;
+    result.space = "register";
+    result.offset = 0U;
+    result.size = 8U;
+    result.high_variable_name = "result";
+    native.varnode_provenance.push_back(result);
+    core::DecompilationPcodeOperationProvenance call;
+    call.opcode = "CALL";
+    call.sequence = 1U;
+    call.address_space = "ram";
+    call.address = 0x140001010U;
+    call.output_varnode = 1U;
+    call.call_target_space = "ram";
+    call.call_target_address = callee.key.entry.offset;
+    native.pcode_provenance.push_back(call);
+    const auto serialized = decompilation_index::DecompilationSnapshotBuilder::rpc_build_input(native);
+    const auto envelope = object({{"readRevision", std::int64_t{4}},
+                                  {"rpcBuildInput", JsonValue::parse(serialized)}});
+    const std::array callees{callee};
+    const auto build = [&](const JsonValue* persisted) {
+        return build_named_function_artifact(
+            caller, native, {}, persisted, {}, {}, callees, {}, {},
+            source::GeneratedFunctionArtifactBuildMode::source_text, {}, {}, {}, {}, {}, {}, {}, {}, true);
+    };
+    const auto live = build(nullptr);
+    const auto cold = build(&envelope);
+    EXPECT_EQ(live.source, cold.source);
+    EXPECT_NE(cold.source.find("::re::register_result_cast<decltype(result)>"), std::string::npos) << cold.source;
+    EXPECT_NE(cold.source.find("reinterpret_cast<::std::uint64_t (*)(...)>"), std::string::npos) << cold.source;
+    EXPECT_NE(cold.source.find("reinterpret_cast<void_t (*)(...)>"), std::string::npos) << cold.source;
+    EXPECT_FALSE(cold.high_pcode_complete);
 }
 
 /// Verifies the production durable serializer and RPC decoder preserve full operation and CFG provenance.

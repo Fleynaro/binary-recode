@@ -2610,14 +2610,15 @@ public:
                     callee_return_type != nullptr &&
                     (callee_return_type->kind == core::DataTypeKind::structure ||
                      callee_return_type->kind == core::DataTypeKind::union_type);
-                const auto return_type_spelling = callee.signature
-                    ? (callee_return_type && callee_return_type->kind == core::DataTypeKind::void_type
-                        ? std::string{"void"}
-                        : context.source_parameter_type
-                            ? context.source_parameter_type(callee.signature->return_type.value())
-                            : context.type_name ? context.type_name(callee.signature->return_type.value())
-                                                : std::string{})
-                    : std::string{};
+                auto return_type_spelling = callee.signature && context.source_parameter_type
+                    ? context.source_parameter_type(callee.signature->return_type.value()) : std::string{};
+                if (return_type_spelling.empty() && callee.signature && context.type_name)
+                    return_type_spelling = context.type_name(callee.signature->return_type.value());
+                // Recognize typedef aliases of void without changing the familiar emitted void_t spelling.
+                if (callee_return_type && callee_return_type->kind == core::DataTypeKind::void_type &&
+                    return_type_spelling != "void" && return_type_spelling != "void_t" &&
+                    return_type_spelling != "::void_t")
+                    return_type_spelling = "void";
                 const auto calling_convention = callee.signature
                                                     ? std::string_view{callee.signature->calling_convention.name}
                                                     : std::string_view{};
