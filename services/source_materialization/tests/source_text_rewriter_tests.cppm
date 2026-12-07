@@ -881,6 +881,26 @@ TEST(SourceMaterializationTextRewrite, AdaptsAddressArgumentsToExactPointerWidth
     EXPECT_FALSE(source::SourceTextRewriter::rewrite_imported_function_calls(text, bindings));
 }
 
+TEST(SourceMaterializationTextRewrite, RepairsQualifiedAddressLabelsAndNativeIntegerAliases) {
+    std::string text = "void f(__int64 raw, int4* input) {\n"
+                       "  api::FUN_140001abc(raw);\n"
+                       "  other::FUN_140001abc(raw);\n"
+                       "  api::FUN_140001abc(input);\n"
+                       "}";
+    core::SourceMaterializationImportedFunctionCall binding;
+    binding.call_name = "api::FUN_140001ABC";
+    binding.exact_direct_call = true;
+    binding.parameter_type_spellings = {"int4*"};
+    binding.pointer_parameters = {true};
+    binding.typed_object_pointer_parameters = {true};
+    binding.pointer_pointee_type_spellings = {"int4"};
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, std::span<const core::SourceMaterializationImportedFunctionCall>{&binding, 1U}));
+    EXPECT_NE(text.find("api::FUN_140001abc(reinterpret_cast<int4*>(raw))"), std::string::npos) << text;
+    EXPECT_NE(text.find("other::FUN_140001abc(raw)"), std::string::npos) << text;
+    EXPECT_NE(text.find("api::FUN_140001abc(input)"), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, AdaptsExactDirectPointerArithmeticArguments) {
     std::string text = "void f() {\n"
                        "  undefined8* pointers[4];\n"

@@ -5163,7 +5163,12 @@ public:
                 std::string_view{"WORD"}, std::string_view{"BYTE"}, std::string_view{"ULONG"},
                 std::string_view{"UINT"}, std::string_view{"LONG"}, std::string_view{"BOOL"},
                 std::string_view{"INT"}, std::string_view{"USHORT"}, std::string_view{"SHORT"},
-                std::string_view{"CHAR"}, std::string_view{"UCHAR"}};
+                std::string_view{"CHAR"}, std::string_view{"UCHAR"},
+                std::string_view{"__int8"}, std::string_view{"__int16"}, std::string_view{"__int32"},
+                std::string_view{"__int64"}, std::string_view{"signed__int8"}, std::string_view{"signed__int16"},
+                std::string_view{"signed__int32"}, std::string_view{"signed__int64"},
+                std::string_view{"unsigned__int8"}, std::string_view{"unsigned__int16"},
+                std::string_view{"unsigned__int32"}, std::string_view{"unsigned__int64"}};
             return std::ranges::find(integral_spellings, normalized) != integral_spellings.end();
         };
         const auto is_integral_local = [&](std::string_view expression) {
@@ -5248,7 +5253,8 @@ public:
                 std::string_view{"unsignedlonglong"}, std::string_view{"unsignedlonglongint"},
                 std::string_view{"__int64"}, std::string_view{"unsigned__int64"}, std::string_view{"qword"}};
             return std::ranges::find(pointer_width_integer_types, normalized) !=
-                   pointer_width_integer_types.end();
+                   pointer_width_integer_types.end() ||
+                   (resolve_pointer_width_integer && resolve_pointer_width_integer(name));
         };
         const auto find_direct_assignment_target = [&](std::size_t expression_start,
                                                        std::string_view return_pointer_type) -> std::optional<std::string> {
@@ -5977,6 +5983,18 @@ public:
                 return pointee;
             };
 
+            const auto is_address_argument = [&](std::string_view expression) {
+                if (argument_pointer(expression) ||
+                    (resolve_pointer_target && resolve_pointer_target(expression)))
+                    return true;
+                const auto first = expression.find_first_not_of(" \t\r\n");
+                if (first == std::string_view::npos || !resolve_pointer_type)
+                    return false;
+                expression = expression.substr(first, expression.find_last_not_of(" \t\r\n") - first + 1U);
+                const auto local = std::ranges::find(local_variables, expression, &DeclaredVariable::name);
+                return local != local_variables.end() && !local->is_array &&
+                       resolve_pointer_type(local->type_spelling);
+            };
             std::string rewritten_arguments;
             bool converted{};
             rewritten_arguments.reserve(closing_parenthesis - opening_parenthesis);
@@ -5988,7 +6006,7 @@ public:
                 if (erased_pointers_only && binding.exact_direct_call && index < parameter_types.size() &&
                     !parameter_types[index].empty() && index < binding.pointer_width_scalar_parameters.size() &&
                     binding.pointer_width_scalar_parameters[index] &&
-                    (argument_pointer(expression) || (resolve_pointer_target && resolve_pointer_target(expression)))) {
+                    is_address_argument(expression)) {
                     // uintptr_t captures address bits without introducing an aggregate argument ABI.
                     // The outer cast also supports generated opaque scalar wrappers.
                     const auto first = expression.find_first_not_of(" \t\r\n");
@@ -6290,6 +6308,17 @@ public:
                     const auto exact_direct_name = [](std::string_view left, std::string_view right) {
                         if (left == right) return true;
                         // Only the hexadecimal suffix of a synthetic function identity is case-insensitive.
+                        // Its namespace must match exactly.
+                        const auto left_scope = left.rfind("::");
+                        const auto right_scope = right.rfind("::");
+                        if ((left_scope == std::string_view::npos) != (right_scope == std::string_view::npos))
+                            return false;
+                        if (left_scope != std::string_view::npos) {
+                            if (left.substr(0U, left_scope) != right.substr(0U, right_scope))
+                                return false;
+                            left.remove_prefix(left_scope + 2U);
+                            right.remove_prefix(right_scope + 2U);
+                        }
                         if (!left.starts_with("FUN_") || !right.starts_with("FUN_") ||
                             left.size() != right.size() || left.size() <= 4U)
                             return false;

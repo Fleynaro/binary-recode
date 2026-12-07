@@ -2100,7 +2100,7 @@ public:
         }
         std::size_t direct_pointer_binding_count{};
         for (const auto& [spelling, callee] : direct_prototypes) {
-            if (!callee || !callee->signature || callee->signature->this_call || spelling.empty() ||
+            if (!callee || !callee->signature || spelling.empty() ||
                 spelling.find_first_of("<>~() ") != std::string::npos || !context.source_parameter_type)
                 continue;
             if (source_request.imported_function_calls.size() >= 4096U)
@@ -2115,7 +2115,29 @@ public:
                 (return_type && return_type->kind == core::DataTypeKind::pointer);
             if (binding.pointer_return)
                 binding.return_pointer_type = std::move(rendered_return);
+            const auto is_receiver = [](const core::FunctionParameter& parameter) {
+                return parameter.name == "this" || parameter.name == "this_" || parameter.name == "this_ptr";
+            };
+            const bool this_call = callee->signature->this_call ||
+                callee->signature->calling_convention.name == "__thiscall" ||
+                callee->signature->calling_convention.name == "thiscall";
+            const auto append_unclassified_parameter = [&] {
+                binding.pointer_width_scalar_parameters.push_back(false);
+                binding.pointer_parameters.push_back(false);
+                binding.typed_object_pointer_parameters.push_back(false);
+                binding.void_pointer_parameters.push_back(false);
+                binding.parameter_type_spellings.emplace_back();
+                binding.pointer_pointee_type_spellings.emplace_back();
+            };
+            // The emitted declaration has an explicit receiver. Keep its slot aligned, but leave
+            // receiver conversion to the dedicated object receiver pass.
+            if (this_call && std::ranges::none_of(callee->signature->parameters, is_receiver))
+                append_unclassified_parameter();
             for (const auto& parameter : callee->signature->parameters) {
+                if (this_call && is_receiver(parameter)) {
+                    append_unclassified_parameter();
+                    continue;
+                }
                 const auto* type = resolve_call_type(parameter.type.value());
                 const auto* pointee = type && type->kind == core::DataTypeKind::pointer
                                           ? resolve_call_type(type->element_type) : nullptr;
@@ -2134,13 +2156,14 @@ public:
                 binding.pointer_width_scalar_parameters.push_back(address_scalar);
                 const bool function_pointer = (pointee && pointee->kind == core::DataTypeKind::function_definition) ||
                     emitted_pointee == "code";
-                if (emitted_pointee.empty() && pointee && !function_pointer)
+                const bool explicit_pointee = !emitted_pointee.empty();
+                if (!explicit_pointee && pointee && !function_pointer)
                     emitted_pointee = context.source_parameter_type(type->element_type);
                 const bool object_pointer = pointer && !function_pointer && !emitted_pointee.empty();
                 const bool void_pointer = object_pointer &&
                     (emitted_pointee == "void" || emitted_pointee == "void_t" ||
                      emitted_pointee == "::void" || emitted_pointee == "::void_t" ||
-                     (pointee && pointee->kind == core::DataTypeKind::void_type));
+                     (!explicit_pointee && pointee && pointee->kind == core::DataTypeKind::void_type));
                 binding.pointer_parameters.push_back(pointer);
                 binding.typed_object_pointer_parameters.push_back(object_pointer && !void_pointer);
                 binding.void_pointer_parameters.push_back(void_pointer);
@@ -2198,7 +2221,7 @@ public:
         if (context.expression_type_ids_by_spelling && expression_source.contains("::") &&
             ((!source_request.implicit_global_integer_names.empty() &&
               expression_source.find_first_of("=!<>") != std::string::npos) ||
-             expression_source.contains("subpiece<")))
+             expression_source.contains("subpiece<") || direct_pointer_binding_count != 0U))
             expression_type_spellings = context.expression_type_ids_by_spelling(expression_source);
         if (!source_request.expression_roots.empty() || !expression_type_spellings.empty() ||
             std::ranges::any_of(source_request.imported_function_calls, [](const auto& binding) {
@@ -2207,6 +2230,9 @@ public:
             source_request.find_expression_type = [&context, &expression_type_spellings](std::string_view id) {
                 if (const auto* type = type_descriptor(context, id))
                     return type;
+                if (const auto builtin = source_materialization::TypeRendering::builtin_type_identity_from_source(id))
+                    if (const auto* type = type_descriptor(context, builtin->value()))
+                        return type;
                 const auto found = expression_type_spellings.find(id);
                 return found == expression_type_spellings.end() ? nullptr : type_descriptor(context, found->second);
             };
@@ -2584,10 +2610,14 @@ public:
                     callee_return_type != nullptr &&
                     (callee_return_type->kind == core::DataTypeKind::structure ||
                      callee_return_type->kind == core::DataTypeKind::union_type);
-                const auto return_type_spelling =
-                    callee.signature && context.type_name
-                        ? context.type_name(callee.signature->return_type.value())
-                        : std::string{};
+                const auto return_type_spelling = callee.signature
+                    ? (callee_return_type && callee_return_type->kind == core::DataTypeKind::void_type
+                        ? std::string{"void"}
+                        : context.source_parameter_type
+                            ? context.source_parameter_type(callee.signature->return_type.value())
+                            : context.type_name ? context.type_name(callee.signature->return_type.value())
+                                                : std::string{})
+                    : std::string{};
                 const auto calling_convention = callee.signature
                                                     ? std::string_view{callee.signature->calling_convention.name}
                                                     : std::string_view{};
