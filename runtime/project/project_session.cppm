@@ -1369,8 +1369,6 @@ struct RegenerateSourceFileTask final {
 struct RegenerateMasmCompanionTask final {
     recode::core::SourceFileIdentity identity;
     std::uint32_t estimated_work_units{1U};
-    /// Persists that missing referenced C++ link identities already have a source-only refresh in flight.
-    bool source_dependencies_refresh_requested{};
 };
 
 /// Carries one immutable mapped-section identity to the standalone MASM data-section publisher.
@@ -2409,10 +2407,7 @@ parse_regenerate_source_file_task(std::string_view payload) {
 
 /// Serializes one stable source identity for post-publication MASM generation.
 [[nodiscard]] std::string serialize_regenerate_masm_companion_task(const RegenerateMasmCompanionTask& task) {
-    return nlohmann::json{{"schemaVersion", 2},
-                          {"fileId", task.identity.id},
-                          {"sourceDependenciesRefreshRequested", task.source_dependencies_refresh_requested}}
-        .dump();
+    return nlohmann::json{{"schemaVersion", 1}, {"fileId", task.identity.id}}.dump();
 }
 
 /// Parses one bounded source identity for post-publication MASM generation.
@@ -2421,21 +2416,12 @@ parse_regenerate_masm_companion_task(std::string_view payload) {
     const auto json = nlohmann::json::parse(payload, nullptr, false);
     if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
         !json["schemaVersion"].is_number_integer() ||
-        (json["schemaVersion"].get<int>() != 1 && json["schemaVersion"].get<int>() != 2) ||
+        json["schemaVersion"].get<int>() != 1 ||
         !json.contains("fileId") || !json["fileId"].is_string() ||
         json["fileId"].get_ref<const std::string&>().empty() ||
         json["fileId"].get_ref<const std::string&>().size() > 4096U)
         return std::nullopt;
-    const bool source_dependencies_refresh_requested =
-        json["schemaVersion"].get<int>() == 2 && json.contains("sourceDependenciesRefreshRequested") &&
-        json["sourceDependenciesRefreshRequested"].is_boolean() &&
-        json["sourceDependenciesRefreshRequested"].get<bool>();
-    if (json["schemaVersion"].get<int>() == 2 &&
-        (!json.contains("sourceDependenciesRefreshRequested") ||
-         !json["sourceDependenciesRefreshRequested"].is_boolean()))
-        return std::nullopt;
-    return RegenerateMasmCompanionTask{{json["fileId"].get<std::string>()}, 1U,
-                                       source_dependencies_refresh_requested};
+    return RegenerateMasmCompanionTask{{json["fileId"].get<std::string>()}, 1U};
 }
 
 /// Serializes only the bounded mapped-section identity; image bytes remain in the immutable object store.
@@ -2819,9 +2805,9 @@ make_regenerate_masm_companion_task_request(const RegenerateMasmCompanionTask& t
                                             std::uint64_t forced_generation_id = 0U) {
     const auto resource_key = source_file_task_resource_key(task.identity);
     const nlohmann::json parameters{{"fileId", task.identity.id}};
-    // Bump when companion capture or resolution semantics change so completed artifacts are regenerated.
+    // Bump when snapshot capture or link-name semantics change so completed artifacts are regenerated.
     const auto input_fingerprint = recode::core::sha256_digest_hex(
-        "masm-companion-regeneration-v5;" + resource_key + ";" + std::to_string(project_revision) + ";" +
+        "masm-companion-regeneration-v6;" + resource_key + ";" + std::to_string(project_revision) + ";" +
         std::to_string(source_overlay_revision) + ";" + std::to_string(forced_generation_id));
     return {.queue_name = "masm_companion_generation",
             .task_kind = "regenerate_masm_companion",
@@ -3201,10 +3187,9 @@ namespace listing = recode::runtime::storage::listing;
 using GeneratedSourceFileTaskPublisher = std::function<core::Result<void>(
     const core::SourceFileIdentity&, std::uint64_t, std::string_view, std::uint64_t, bool, std::stop_token)>;
 
-/// Rebuilds one current `.cpp` file's MASM sidecar after that file's C++ publication completes.
-/// `false` reports that referenced C++ link identities are still being published; the durable task yields and retries.
-using GeneratedMasmCompanionTaskPublisher = std::function<core::Result<bool>(
-    const core::SourceFileIdentity&, std::uint64_t, std::string_view, bool, std::stop_token)>;
+/// Rebuilds one current `.cpp` file's MASM sidecar from the analyzed project snapshots.
+using GeneratedMasmCompanionTaskPublisher = std::function<core::Result<void>(
+    const core::SourceFileIdentity&, std::uint64_t, std::string_view, std::stop_token)>;
 
 /// Publishes one standalone data-section MASM object from a bounded immutable region/task snapshot.
 using GeneratedMasmDataSectionPublicationGate = std::function<core::Result<bool>()>;
@@ -7167,15 +7152,13 @@ private:
                 const auto work_units = project_session_detail::estimate_source_file_work_units(
                     identity, config_.directory.parent_path().parent_path() / "recode");
                 if (masm_phase) {
-                    // This final pass joins companions scheduled by their C++ publishers, or admits missing tasks,
-                    // only after every source page is current and all referenced linker identities are available.
+                    // This final pass settles snapshot-based companions after every source page is current.
                     requests.push_back(project_session_detail::make_regenerate_masm_companion_task_request(
-                        {identity, work_units, true}, state.project_revision, 0, 0U, false,
+                        {identity, work_units}, state.project_revision, 0, 0U, false,
                         (state.force_all || state.source_only) ? state.worklist_run_id : 0U));
                 } else {
-                    // The source publisher commits linker identities before it returns. Start the companion on its
-                    // dedicated bounded queue immediately, where unresolved callees yield until later source pages
-                    // publish their identities; the final MASM pass below still settles the complete worklist.
+                    // Start snapshot-based companions on the dedicated bounded queue; the final MASM pass below
+                    // still settles the complete worklist.
                     requests.push_back(project_session_detail::make_regenerate_source_file_task_request(
                         {identity, 0U, work_units, defer_masm},
                         state.project_revision, 0, std::nullopt, 0U, true,
@@ -8535,8 +8518,8 @@ private:
             return std::unexpected(output.error());
         }
         if (parsed->enqueue_masm_companion_after_source) {
-            // Linkage rows are committed with this exact C++ source generation. Dispatch its independent MASM task
-            // now so it can run while other source-file tasks are still rendering, rather than after their cohort.
+            // Dispatch the snapshot-based MASM companion with its owning source task so it can run in parallel with
+            // other source-file tasks.
             if (!masm_companion_dispatcher_)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::resource_unavailable,
@@ -8544,7 +8527,7 @@ private:
             const auto estimated_work_units = project_session_detail::estimate_source_file_work_units(
                 parsed->identity, config_.directory.parent_path().parent_path() / "recode");
             const auto companion_request = project_session_detail::make_regenerate_masm_companion_task_request(
-                {parsed->identity, estimated_work_units, parsed->defer_companion_dependency_refresh}, task.requested_revision,
+                {parsed->identity, estimated_work_units}, task.requested_revision,
                 parsed->companion_priority,
                 parsed->companion_source_overlay_revision, parsed->companion_restart_if_terminal,
                 parsed->companion_forced_generation_id);
@@ -8590,30 +8573,10 @@ private:
                 "Generated MASM companion publisher is not registered for this project",
                 "Open the project through the backend source service before dispatching MASM companion work."));
         span.attribute("recode.source.file.identity_bytes", static_cast<std::int64_t>(parsed->identity.id.size()));
-        span.attribute("recode.source.masm.source_dependencies_refresh_requested",
-                       parsed->source_dependencies_refresh_requested);
-        const auto output = publisher(parsed->identity, task.requested_revision, task.input_fingerprint,
-                                      parsed->source_dependencies_refresh_requested, stop);
+        const auto output = publisher(parsed->identity, task.requested_revision, task.input_fingerprint, stop);
         if (!output) {
             span.fail(output.error(), "masm_companion_publication");
             return std::unexpected(output.error());
-        }
-        if (!*output) {
-            constexpr auto dependency_retry_delay = std::chrono::seconds{2};
-            auto next_payload = *parsed;
-            next_payload.source_dependencies_refresh_requested = true;
-            const auto yielded = task_queue_->yield_task(
-                task.task_id, task.active_run_id, task.lease_owner,
-                project_session_detail::serialize_regenerate_masm_companion_task(next_payload),
-                task.progress_completed, task.progress_total, dependency_retry_delay);
-            if (!yielded) {
-                span.fail(yielded.error(), "yield_for_referenced_source_materialization");
-                return std::unexpected(yielded.error());
-            }
-            span.attribute("recode.source.masm.dependency_retry_delay_ms",
-                           std::chrono::duration_cast<std::chrono::milliseconds>(dependency_retry_delay).count());
-            span.result("yielded_for_referenced_source_materialization");
-            return task_queue::TaskHandlerResult{"waiting_for_referenced_source_materialization", true, true};
         }
         span.result("published");
         return task_queue::TaskHandlerResult{"masm_companion_regenerated", false};

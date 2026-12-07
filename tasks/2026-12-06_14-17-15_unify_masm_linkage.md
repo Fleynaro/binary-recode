@@ -1,0 +1,62 @@
+# Task Execution Report: Unify MASM Linkage
+
+## Task Statement
+
+
+Unify MASM function linkage and generation so `.asm` output follows one path regardless of decompilation state and generated C++ artifacts, with minimal special-case branching. Resolve function and global linker names from structured project snapshots and type information, not generated `.cpp` text or C++ publication-derived linkage rows; remove fabricated `local_global_link_name` identities. Audit every ASM-generation path for C++ content reads or linkage dependencies. Keep generated function `.asm` files in their normal project folders. Run `dev:extension:test_analyzers_integration_no_pdb` in a new project folder, execute the queued ASM-only RPC without decompiling or publishing `.h`/`.cpp`, and inspect the generated `.asm` files.
+
+The user also supplied screenshots: one showed `FUN_140006420.asm` containing the MASM macro and `END` but no function body; another showed a generated `PUBLIC`/`PROC` name beginning `?__recode_local_function_function_asm_ram_...` instead of the analyzed `FUN_...` name.
+
+## Execution Timeline
+
+- 2026-12-06 14:17:15 UTC: Started investigation and created this execution report.
+- 2026-12-06 14:31 UTC: Confirmed the main MASM companion currently invents function/global linker identities and that PE-section MASM still queries persisted source-generation linkage rows. Located the existing typed MSVC name mangler and structured function/global/type records; the task now includes removing the remaining section-ASM linkage-index dependency and auditing `.cpp` reads across all ASM paths.
+- 2026-12-06 (during implementation): Updated the common function mangler to accept a missing signature and use a stable `void function()` decoration; replaced remaining MASM linkage-index lookups with the shared materialization service over structured snapshots/types; centralized imported-label naming and excluded non-import code labels from global-data linkage resolution.
+- 2026-12-06 16:49–16:52 UTC (approximate): The first final-profile build stopped in `backend_source_rpc_masm_data_sections.cppm` because one call still used the removed `import_link_name` helper. Replaced it with `masm::references::import_symbol_link_name`, then reran the profile successfully.
+- 2026-12-06 16:51 UTC: `dev:extension:test_analyzers_integration_no_pdb` built the extension/backend and launched the Extension Development Host for `C:\RE\projects\test-analyzers-masm-final2-20261206`. `project/status` then reported `state=open`, `analysisStatus=ready`.
+- 2026-12-06 16:51 UTC: Called `taskQueue/regenerateAllFunctionAssembly`; coordinator task 135 completed in about 5.0 seconds and all 343 `regenerate_masm_companion` child tasks completed.
+- 2026-12-06 16:53–16:57 UTC: Audited the MASM code paths and Grafana spans, counted/inspected generated ASM artifacts, and ran `git diff --check`.
+
+## Implementation Details
+
+Function and global linker identities in [backend_source_rpc_masm.cppm](../runtime/rpc/backend_source_rpc_masm.cppm) now come from the shared `MaterializationService` and structured function/global/type records. The main function companion and the PE-section path no longer call `source_function_linkages` or `source_global_linkages`. The function mangler in [msvc_name_mangler.cppm](../services/source_materialization/src/masm/msvc_name_mangler.cppm) uses the real signature when available and a stable `void function()` fallback when the snapshot has no recovered signature. The common import resolver in [reference_resolver.cppm](../services/source_materialization/src/masm/reference_resolver.cppm) maps structured import symbols—including imported labels—to `__imp_...` identities.
+
+The ASM-only coordinator in [project_session.cppm](../runtime/project/project_session.cppm) walks bounded function/layout pages and queues only `regenerate_masm_companion` children. It does not invoke the decompiler or the `.h`/`.cpp` source publisher. `regenerate_masm_companion` passes only a generated-source layout identity and relative path into `publish_masm_companion`; that method does not receive a `SourceMaterializedFile` or source bytes. The path metadata retains the established owner folder so output remains at `recode/functions/.../*.asm`. [backend_source_rpc_publication.cppm](../runtime/rpc/backend_source_rpc_publication.cppm) documents the no-read invariant and sets `recode.source.masm.cpp_source_read=false`.
+
+The renderer itself was left intact. It still accepts the normal owner-relative `.cpp` path as layout metadata, changes the extension to `.asm`, and includes that path in the generated provenance comment. This is not a physical `.cpp` read or a dependency on the file existing. The final profile project had zero physical `.cpp` files under `recode/functions` and zero `.cpp` siblings beside generated `.asm` files.
+
+Updated the RPC/API and Python documentation to describe snapshot/type-based linkage and the metadata-only layout use. Added/updated focused coverage for missing-signature linkage, imported labels, and structured service resolution in [masm_materialization_tests.cppm](../services/source_materialization/tests/masm/masm_materialization_tests.cppm) and [materialization_service_tests.cppm](../services/source_materialization/tests/materialization_service_tests.cppm).
+
+## Problems and Resolutions
+
+1. The first ASM-only run completed only 91 of 343 companions. Missing function signatures were rejected, and four imported globals had no recognized global type. The shared name mangler now has a deterministic missing-signature fallback; import labels are recognized by their structured `SymbolSource`, so their COFF name is `__imp_<name>`.
+2. The next run completed 337 of 343 companions. The six remaining candidates were labels rather than typed data globals: three import labels and three ordinary code labels. Centralized import-label detection and skipped non-import labels during global-data linkage resolution; final run completed all 343.
+3. The first final-profile build failed in `backend_source_rpc_masm_data_sections.cppm` because a second call site retained the old local helper name after import handling was centralized. Replaced it with the shared helper; the incremental profile rebuild and launch succeeded.
+4. An initial ASM body-count check returned zero because its regex incorrectly required instruction indentation. Corrected the validation pattern to match the emitted unindented MASM mnemonics; it found 10,545 instruction lines across all 343 files. This was a validation-script issue, not an artifact defect.
+5. An earlier direct CMake invocation from a plain shell did not have the Visual Studio compiler environment (`stdarg.h` was unavailable), and also surfaced intermediate source errors before they were fixed. The authoritative build was rerun through the profile's Visual Studio Developer Command Prompt and succeeded. The exact direct-command duration was not retained.
+
+## Validation
+
+Validation performed:
+
+- Successful profile command: `pnpm run dev:extension:test_analyzers_integration_no_pdb -- --project-dir-override C:\RE\projects\test-analyzers-masm-final2-20261206`, with `CMAKE_BUILD_PARALLEL_LEVEL=4` and `RECODE_DISABLE_PDB=1`. Exit code 0; frontend build succeeded, native RPC backend rebuilt successfully, and the isolated Extension Development Host launched. The profile's first final2 attempt exited 1 on the stale import-helper call; after the fix, the incremental rerun took 44.6 seconds and exited 0. The initial failed build ran for roughly 3 minutes (estimate from the observed build progress/waits).
+- Earlier profile iterations in this task: the first produced 91/343 successful companions; after the signature fallback, the second produced 337/343; after import-label/code-label handling, final2 produced 343/343. The original command durations were not preserved in the current tool log.
+- `project/status` on instance `op_b23319126b7f82af1bd3d50e7f9b3fa0`: `state=open`, `analysisStatus=ready`, `analysisComplete=true`. The status RPC took 2.54 seconds.
+- Queued RPC: `taskQueue/regenerateAllFunctionAssembly {}` returned task ID 135 in 0.48 seconds. `taskQueue/runs` reported `completed`, result `all_function_asm_artifacts_complete`, progress total 343, and about 5.0 seconds of coordinator runtime. `taskQueue/list` on `masm_companion_generation` returned 343 rows, all `completed`, with no `lastError` values.
+- Grafana Tempo query `{ name = "source.file.masm" && span.recode.source.masm.cpp_source_read = false } | count_over_time()` over 2026-12-06 16:45–17:00 UTC returned exactly 343 spans. A fetched task trace showed `recode.source.masm.linkage_source=function_snapshots`, `cpp_source_read=false`, one function, zero MASM diagnostics, and a published `.asm` path with 2,071 output bytes.
+- Filesystem inspection under `C:\RE\projects\test-analyzers-masm-final2-20261206\recode\functions`: 343 `.asm` files; zero empty files; 343 `PROC` and `ENDP` pairs; 343 files with instruction bodies; 10,545 recognized instruction lines; zero empty bodies; zero `__recode_local_function` names; zero physical `.cpp` files and zero `.cpp` siblings. The project had 50 `.h` files from migration, all timestamped before the ASM task wrote its files; the ASM-only task does not call the header/source publisher.
+- Static audit: MASM generator files contain no `source_function_linkages` / `source_global_linkages` calls and no reads of source-file content. The bounded generated-source read in `backend_source_rpc_publication.cppm` belongs to separate generated-source declaration scanning, outside `regenerate_masm_companion` and `publish_masm_companion`.
+- `git diff --check`: passed.
+- No separate C++ unit-test executable was run; the requested integration profile, live project migration, queued RPC, generated-artifact checks, and Grafana trace inspection were used as the focused validation for this task.
+
+## Performance and Process Reflection
+
+Total wall-clock from report creation to final verification was 2 hours 40 minutes 44 seconds. Exact time spent editing versus investigating was not separately instrumented; the elapsed time includes multiple user steering turns and a context compaction. The final incremental profile rerun took 44.6 seconds; the preceding failed final2 build took approximately 3 minutes based on the observed 335-step build and tool waits. The coordinator took about 5.0 seconds; the admission RPC took 0.48 seconds; the ready-project status call took 2.54 seconds. Durations for the earlier two profile runs and the earlier direct CMake attempt were not retained, so they are not estimated more precisely.
+
+Four profile executions were used across the implementation iterations: three exposed missing-signature/import-label cases or the stale-helper compile error, and the final run passed. Repeating the profile was necessary because each iteration changed native code and the integration fixture exercises a real project migration. No parallel agents, worktree conflicts, rebases, or duplicated edits occurred. The main process cost was the initial full native rebuild and its high-volume compiler warnings; incremental profile builds gave fast feedback after the code fix. For a similar task, retaining a compact build log and timing each profile invocation from the start would improve diagnostic readability and the execution report.
+
+## Final Outcome
+
+The function-only MASM RPC now uses structured snapshots and types for linker identities, runs through the durable task queue without decompiling functions or publishing `.h`/`.cpp`, and completed all 343 function companion tasks in the new no-PDB integration project. Generated `.asm` files contain real instruction bodies and original analyzed names, not the fabricated `__recode_local_function_*` names. Static inspection and 343 Grafana spans show that ASM generation does not read `.cpp` content or C++ linkage rows.
+
+The only remaining C++-shaped input is generated-source layout metadata used to preserve the established sibling folder and filename; the renderer records the owner `.cpp` path in a comment and derives its `.asm` output path from that metadata. No physical `.cpp` file is opened, required, or present beside the 343 outputs. The 50 `.h` files in the project predate the ASM RPC and were produced during migration. Courier Shift was not tested. The profile process remains available as the Extension Development Host for this project.

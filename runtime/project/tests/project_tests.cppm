@@ -2200,7 +2200,6 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitFullSourceRegeneration)
     std::atomic_uint32_t masm_companion_publication_count{};
     std::atomic_uint32_t masm_section_part_publication_count{};
     std::atomic_bool masm_started_before_all_cpp_sources{};
-    std::atomic_bool all_function_companions_deferred_dependency_refresh{};
     std::atomic_bool unexpected_masm_source_identity{};
     auto* const session_observer = session.get();
     session->set_generated_project_headers_publisher([&] {
@@ -2240,16 +2239,13 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitFullSourceRegeneration)
         return core::Result<void>{};
     });
     session->set_generated_masm_companion_task_publisher(
-        [&](const core::SourceFileIdentity& identity, std::uint64_t, std::string_view,
-            bool source_dependencies_refresh_requested, std::stop_token) {
+        [&](const core::SourceFileIdentity& identity, std::uint64_t, std::string_view, std::stop_token) {
             if (!identity.id.starts_with("test-function-implementation:"))
                 unexpected_masm_source_identity.store(true, std::memory_order_release);
-            if (source_dependencies_refresh_requested)
-                all_function_companions_deferred_dependency_refresh.store(true, std::memory_order_release);
             if (cpp_source_publication_count.load(std::memory_order_acquire) < local_function_count)
                 masm_started_before_all_cpp_sources.store(true, std::memory_order_release);
             masm_companion_publication_count.fetch_add(1U, std::memory_order_release);
-            return core::Result<bool>{true};
+            return core::Result<void>{};
         });
     session->set_generated_masm_data_section_task_publisher(
         [&](const core::MemoryRegion& region, std::string_view, std::uint64_t, std::string_view,
@@ -2436,8 +2432,6 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitFullSourceRegeneration)
         << "A MASM companion should start while a later C++ file publication is still blocked; cpp="
         << cpp_source_publication_count.load(std::memory_order_acquire) << "/" << local_function_count
         << ", masm=" << masm_companion_publication_count.load(std::memory_order_acquire);
-    EXPECT_TRUE(all_function_companions_deferred_dependency_refresh.load(std::memory_order_acquire))
-        << "Full-pass MASM tasks should delegate missing-linkage refreshes to the all-functions coordinator";
     EXPECT_FALSE(unexpected_masm_source_identity.load(std::memory_order_acquire));
     EXPECT_EQ(masm_companion_publication_count.load(std::memory_order_acquire), local_function_count);
     const auto companion_tasks = session->runtime_task_queue()->list("masm_companion_generation", 0, 500U);
@@ -2851,8 +2845,8 @@ TEST(ProjectRuntimeTest, ExplicitFunctionAndFileRefreshDoNotRestartSeedsWhenPubl
             return {};
         });
     session->set_generated_masm_companion_task_publisher(
-        [&](const core::SourceFileIdentity& identity, std::uint64_t, std::string_view, bool, std::stop_token)
-            -> core::Result<bool> {
+        [&](const core::SourceFileIdentity& identity, std::uint64_t, std::string_view, std::stop_token)
+            -> core::Result<void> {
             if (!identity.id.ends_with(".cpp"))
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "Unexpected MASM companion identity in 500-function test"));
@@ -2861,7 +2855,7 @@ TEST(ProjectRuntimeTest, ExplicitFunctionAndFileRefreshDoNotRestartSeedsWhenPubl
                 ++masm_publication_counts[identity.id];
             }
             masm_publication_count.fetch_add(1U, std::memory_order_acq_rel);
-            return true;
+            return {};
         });
 
     session->set_generated_project_headers_publisher([] { return core::Result<void>{}; });
@@ -3015,14 +3009,14 @@ TEST(ProjectRuntimeTest, ExplicitFunctionAndFileRefreshDoNotRestartSeedsWhenPubl
             return {};
         });
     session->set_generated_masm_companion_task_publisher(
-        [&](const core::SourceFileIdentity& identity, std::uint64_t, std::string_view, bool, std::stop_token)
-            -> core::Result<bool> {
+        [&](const core::SourceFileIdentity& identity, std::uint64_t, std::string_view, std::stop_token)
+            -> core::Result<void> {
             if (identity.id != direct_implementation_id)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::invalid_argument,
                     "Unexpected MASM identity in direct-function revision-fence test"));
             direct_masm_publication_count.fetch_add(1U, std::memory_order_release);
-            return true;
+            return {};
         });
     const auto direct_refresh = session->enqueue_mutation_refresh(
         {}, {direct_function_id}, false, 0, {}, true, 0U, {}, {}, true, true);

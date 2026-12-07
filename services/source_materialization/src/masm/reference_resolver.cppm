@@ -7,9 +7,28 @@ import recode.core.diagnostics;
 import recode.core.function;
 import recode.core.memory_region;
 import recode.core.reference;
+import recode.core.symbol;
 import recode.source_materialization.masm.data_sections;
 
 export namespace recode::source_materialization::masm::references {
+
+/// Identifies linker imports without mistaking imported symbol-name provenance for PE import-table membership.
+[[nodiscard]] inline bool is_import_symbol(const core::Symbol& symbol) noexcept {
+    if (symbol.source != core::SymbolSource::import || symbol.name.empty())
+        return false;
+    if (symbol.name.starts_with("__imp_"))
+        return true;
+    return symbol.kind == core::SymbolKind::external || symbol.kind == core::SymbolKind::label;
+}
+
+/// Returns the MSVC import-address-table symbol for a structured imported symbol identity.
+[[nodiscard]] inline std::optional<std::string> import_symbol_link_name(const core::Symbol& symbol) {
+    if (!is_import_symbol(symbol))
+        return std::nullopt;
+    if (symbol.name.starts_with("__imp_"))
+        return symbol.name;
+    return "__imp_" + symbol.name;
+}
 
 /// Candidate selected by the shared sorted address lookup, before a consumer applies its extent/section policy.
 struct NearestAddress final {

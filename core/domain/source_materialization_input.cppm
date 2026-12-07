@@ -174,7 +174,9 @@ struct SourceMaterializationFunctionLinkageRequest final {
     std::string qualified_name;
     /// True when the emitted declaration explicitly uses C language linkage.
     bool c_linkage{};
-    /// Effective ABI signature used by the emitted source. Borrowed for the synchronous call.
+    /// Effective ABI signature used by emitted C++ when available. A null signature means the structured function
+    /// has no recovered prototype yet; the shared MASM resolver then uses the stable empty-prototype decoration.
+    /// Borrowed for the synchronous call.
     const FunctionSignature* signature{};
 };
 

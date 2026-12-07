@@ -815,15 +815,13 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
     }
 }
 
-[[nodiscard]] core::Result<bool> BackendSourceRpcService::regenerate_masm_companion(
+[[nodiscard]] core::Result<void> BackendSourceRpcService::regenerate_masm_companion(
     const core::SourceFileIdentity& identity, std::uint64_t requested_revision,
-    std::string_view input_fingerprint, bool source_dependencies_refresh_requested, std::stop_token stop) {
+    std::string_view input_fingerprint, std::stop_token stop) {
     telemetry::Span span{"source.file.task_regenerate_masm", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "source"};
     span.attribute("recode.source.file.identity_bytes", static_cast<std::int64_t>(identity.id.size()));
     span.attribute("recode.source.file.input_fingerprint_bytes", static_cast<std::int64_t>(input_fingerprint.size()));
-    span.attribute("recode.source.masm.source_dependencies_refresh_requested",
-                   source_dependencies_refresh_requested);
     if (stop.stop_requested())
         return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                  "MASM companion regeneration was cancelled before input capture"));
@@ -848,14 +846,14 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
         return std::unexpected(initial.error());
     if (!initial->has_value()) {
         span.result("obsolete_layout");
-        return true;
+        return {};
     }
     const auto& initial_layout = initial->value();
     const std::filesystem::path initial_relative{initial_layout.relative_path};
     if (initial_layout.kind != core::GeneratedSourceFileKind::implementation ||
         initial_relative.extension() != ".cpp") {
         span.result("not_an_implementation");
-        return true;
+        return {};
     }
     if (initial_relative.empty() || initial_relative.is_absolute() || initial_relative.has_root_name() ||
         initial_relative.has_root_directory() ||
@@ -881,7 +879,7 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
         return std::unexpected(selected.error());
     if (!selected->has_value()) {
         span.result("obsolete_layout");
-        return true;
+        return {};
     }
     if (selected->value().relative_path != initial_layout.relative_path ||
         selected->value().kind != core::GeneratedSourceFileKind::implementation) {
@@ -892,39 +890,16 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
         return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                  "MASM companion regeneration was cancelled before metadata lookup"));
 
-    core::SourceMaterializedFile source_file;
-    source_file.file_id = selected->value().id;
-    source_file.source_identity = identity;
-    source_file.relative_path = selected->value().relative_path;
-    source_file.file_kind = selected->value().kind;
-    source_file.project_revision = recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{latest_query}.current_revision().value;
-    const recode::runtime::source_materialization::ProjectGeneratedArtifactProvider artifact_provider{
-        context_.project_state.descriptor.rootPath};
-    const auto cpp_exists = artifact_provider.regular_file_exists(selected->value().relative_path);
-    if (!cpp_exists)
-        return std::unexpected(cpp_exists.error());
-    source_file.assembly_only = !*cpp_exists;
-    span.attribute("recode.source.masm.assembly_only", source_file.assembly_only);
-    if (core::generated_source_file_generates_masm(selected->value())) {
-        // Linkage metadata is committed with the generated file generation. MASM does not reopen or parse C++.
-        span.attribute("recode.source.file.cpp_reparse", false);
-    }
+    // Function MASM always uses analyzed function and Listing snapshots, independent of source publication.
+    span.attribute("recode.source.masm.cpp_source_read", false);
     if (stop.stop_requested())
         return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                  "MASM companion regeneration was cancelled before materialization"));
     try {
-        // Admit one source-only refresh for missing callee link identities. Later attempts only observe that
-        // coordinator's output; re-enqueueing with restart semantics would continually restart it.
-        publish_masm_companion(source_file, !source_dependencies_refresh_requested);
-        span.attribute("recode.source.file.content_bytes", static_cast<std::int64_t>(source_file.content.size()));
+        publish_masm_companion(selected->value().id, selected->value().relative_path);
         span.result("companion_published");
-        return true;
+        return {};
     } catch (const RpcError& error) {
-        if (error.code() == masm_dependency_pending_error_code) {
-            span.attribute("recode.source.masm.dependencies_pending", true);
-            span.result("referenced_source_materialization_pending");
-            return false;
-        }
         const auto diagnostic = core::Error::make(core::DiagnosticCode::io_failure,
                                                    "Unable to regenerate the current MASM companion", error.what());
         span.fail(diagnostic, "masm_companion_regeneration");
@@ -1069,7 +1044,8 @@ void BackendSourceRpcService::publish_materialized_source_file(const core::Sourc
     if (file.file_kind == core::GeneratedSourceFileKind::implementation && relative_path.extension() == ".cpp" &&
         !defer_masm_companion_for_source_publication_) {
         try {
-            publish_masm_companion(file);
+            // The companion consumes only analyzed snapshots; the same publisher handles queued ASM-only work.
+            publish_masm_companion(file.file_id, file.relative_path);
         } catch (const std::exception& error) {
             // MASM is an optional fallback beside the primary C++ artifact. An unsupported ABI or unknown global
             // extent must leave the .cpp publication usable instead of putting the durable source task into retry.

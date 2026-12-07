@@ -2210,8 +2210,8 @@ public:
             capture_limits.read_only_data_bytes, capture_limits.references);
     }
 
-    /// Attaches the exact persisted ABI linker identities to the bounded function set for one file generation.
-    /// This keeps name lookup and missing/ambiguous metadata policy out of the RPC adapter and never scans C++ text.
+    /// Attaches resolved structured ABI linker identities to the bounded function set for one file generation.
+    /// This keeps stable-identity assignment and duplicate validation out of the RPC adapter and never scans C++ text.
     [[nodiscard]] core::Result<void>
     apply_function_linkages(Input& input,
                             std::span<const core::SourceMaterializationFunctionLinkage> linkages) const {
@@ -2247,8 +2247,8 @@ public:
             if (found == by_function.end())
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::projection_failure,
-                    "The published source generation has no linker metadata for function " + function.entity_id +
-                        "; regenerate its C++ source before MASM."));
+                    "Resolved structured MASM linkage is missing for function " + function.entity_id +
+                        "; resolve its function snapshot before rendering."));
             const auto& linkage = *found->second;
             if (linkage.link_name.empty())
                 return std::unexpected(core::Error::make(
