@@ -2362,7 +2362,27 @@ public:
                                        source[before_star] == '+' || source[before_star] == '-' ||
                                        source[before_star] == '*' || source[before_star] == '/' ||
                                        source[before_star] == '%';
-                    if (unary)
+                    // The preceding ')' can close a C-style pointer type-id, rather than an
+                    // expression. In (T*)*opaque, the second star is a LOAD, not multiplication.
+                    // Require a pointer declarator and only type-id characters inside its parentheses.
+                    bool after_pointer_cast{};
+                    if (!unary && before_star != source.size() && source[before_star] == ')') {
+                        const auto open = source.rfind('(', before_star);
+                        if (open != std::string::npos) {
+                            const auto type = std::string_view{source}.substr(open + 1U, before_star - open - 1U);
+                            const auto last = type.find_last_not_of(" \t\r\n");
+                            const auto first = type.find_first_not_of(" \t\r\n");
+                            after_pointer_cast = first != std::string_view::npos &&
+                                last != std::string_view::npos && type[last] == '*' &&
+                                (std::isalpha(static_cast<unsigned char>(type[first])) != 0 ||
+                                 type[first] == '_' || type[first] == ':') &&
+                                std::ranges::all_of(type, [](unsigned char ch) {
+                                    return std::isalnum(ch) != 0 || std::isspace(ch) != 0 ||
+                                           ch == '_' || ch == ':' || ch == '*';
+                                });
+                        }
+                    }
+                    if (unary || after_pointer_cast)
                         element_type = integer_type_for_width(fact.direct_access_width);
                     else if (before_star != source.size()) {
                         auto word_begin = before_star + 1U;

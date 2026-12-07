@@ -57,6 +57,17 @@ TEST(SourceMaterializationTextRewrite, RewritesStableNativeTypeIdsToSourceTypes)
     EXPECT_NE(text.find("/* type.pdb.primitive.void_pointer */"), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, RepairsOpaqueLoadAfterNativePointerCast) {
+    std::string text =
+        "void f(void_t* p, int8 n) { auto a = (int4*)*p; "
+        "auto b = **(uint8 **)*p; auto c = (n + 1)*p; }";
+    const std::vector<core::SourceMaterializationOpaquePointerFact> facts{{"p", 0U, 8U}};
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_opaque_void_pointer_expressions(text, facts, 4096U));
+    EXPECT_NE(text.find("(int4*)*reinterpret_cast<::undefined8*>(p)"), std::string::npos) << text;
+    EXPECT_NE(text.find("**(uint8 **)*reinterpret_cast<::undefined8*>(p)"), std::string::npos) << text;
+    EXPECT_NE(text.find("(n + 1)*p"), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, AppliesNativeStrideAndAccessWidthToOpaquePointerExpressions) {
     std::string text =
         "void_t* copy(void_t* destination, void_t* source) {\n"

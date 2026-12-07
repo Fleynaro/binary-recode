@@ -33,7 +33,7 @@ namespace {
 TEST(SourceMaterializationGlobalSymbolResolver, RetainsWidthWithoutInventingType) {
     core::GeneratedGlobalSymbol current{"symbol.named", "state", {}, "ram", 0x1234U, 0U};
     const core::GeneratedGlobalSymbol native{"symbol.named", "old_state", {}, "ram", 0x1234U, 8U};
-    EXPECT_TRUE(source::GlobalSymbolResolver::merge_missing_type_evidence(current, native));
+    EXPECT_TRUE(GlobalSymbolResolver::merge_missing_type_evidence(current, native));
     EXPECT_EQ(current.size, 8U);
     EXPECT_TRUE(current.type_id.empty());
     EXPECT_EQ(current.name, "state");
