@@ -2790,7 +2790,9 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
     // function artifacts; ordinary symbol rows do not carry DataObject type facts.
     using GlobalAddressKey = std::pair<std::string, std::uint64_t>;
     std::map<GlobalAddressKey, std::vector<std::string>> unresolved_ids_by_address;
-    for (const auto& id : unresolved_synthetic_ids) {
+    // Named project/PDB globals can have exactly the same missing-type problem as synthesized DAT labels.
+    // The selected object lookup is by exact address, independent of the spelling of the symbol identity.
+    for (const auto& id : symbol_ids) {
         const auto current = result.find(id);
         if (current == result.end() || !current->second.type_id.empty() || current->second.space.empty())
             continue;
@@ -2806,7 +2808,7 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
             addresses.emplace_back(core::AddressSpaceId{key.first}, key.second);
         }
         data_object_span.attribute("recode.source.global.data_object.requested_symbol_count",
-                                   static_cast<std::int64_t>(unresolved_synthetic_ids.size()));
+                                   static_cast<std::int64_t>(symbol_ids.size()));
         data_object_span.attribute("recode.source.global.data_object.address_count",
                                    static_cast<std::int64_t>(addresses.size()));
         recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query};

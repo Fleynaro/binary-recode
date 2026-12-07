@@ -633,12 +633,12 @@ private:
                 return matches("readRevision") || matches("recoveredSignature") || matches("rpcArtifact") ||
                        matches("rpcBuildInput");
             case Context::rpc_artifact:
-                // Source-only file publication reads the cached source/ABI/local-type projection and exact callee
-                // dependencies. Debugger graph, CFG, instruction-map and global arrays are rebuilt from native
-                // rpcBuildInput only when required; parsing them on the common source-text path is wasted work.
+                // Global descriptors and verified call bindings are semantic source inputs, not debugger DTOs.
+                // Keep them on cache hits so header type recovery and grouped publication see the same evidence.
                 return matches("schemaVersion") || matches("source") || matches("hasHiddenReturnParameter") ||
                        matches("cLinkage") || matches("signature") || matches("calleeDependencies") ||
-                       matches("highPcodeLocalVariables") || matches("sourceLocalTypes");
+                       matches("highPcodeLocalVariables") || matches("sourceLocalTypes") ||
+                       matches("globals") || matches("importedFunctionCalls");
             case Context::rpc_build_input:
                 return matches("version") || matches("cSource") || matches("hasHiddenReturnParameter") ||
                        matches("hiddenReturnParameterName") || matches("markupNodes") || matches("varnodes") ||

@@ -115,7 +115,8 @@ TEST(JsonValueTests, SourceMaterializationParserPrunesDebuggerDataAndNonCallPcod
     EXPECT_EQ(source_only.at("rpcArtifact").find("highPcodeOperations"), nullptr);
     EXPECT_EQ(source_only.at("rpcArtifact").find("highControlFlowBlocks"), nullptr);
     EXPECT_EQ(source_only.at("rpcArtifact").find("instructionMappings"), nullptr);
-    EXPECT_EQ(source_only.at("rpcArtifact").find("globals"), nullptr);
+    ASSERT_EQ(source_only.at("rpcArtifact").at("globals").array().size(), 1U);
+    EXPECT_EQ(source_only.at("rpcArtifact").at("globals").array().front().at("id").string(), "global:1");
 
     const auto& build_input = source_only.at("rpcBuildInput");
     EXPECT_EQ(build_input.at("cSource").string(), "uint32_t sample(void) { return 1; }");

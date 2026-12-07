@@ -504,6 +504,31 @@ struct GeneratedFunctionArtifact final {
                 throw std::runtime_error("Generated artifact source local types must be an array");
             artifact.source_local_types = source_local_types->array();
         }
+        if (const auto* global_values = value.find("globals")) {
+            if (!global_values->is_array())
+                throw std::runtime_error("Generated artifact globals must be an array");
+            artifact.globals.reserve(global_values->array().size());
+            for (const auto& global_value : global_values->array()) {
+                std::string namespace_name;
+                if (const auto* namespace_value = global_value.find("namespaceName");
+                    namespace_value != nullptr && namespace_value->is_string())
+                    namespace_name = namespace_value->string();
+                artifact.globals.push_back(GeneratedGlobalSymbol{
+                    global_value.at("id").string(), global_value.at("name").string(), global_value.at("typeId").string(),
+                    global_value.at("space").string(),
+                    generated_function_artifact_detail::parse_u64(global_value.at("address"), "global address"),
+                    generated_function_artifact_detail::parse_u32(global_value.at("size"), "global size"),
+                    std::move(namespace_name)});
+            }
+        }
+        if (const auto* imported_calls = value.find("importedFunctionCalls"); imported_calls != nullptr) {
+            if (!imported_calls->is_array())
+                throw std::runtime_error("Generated artifact imported-function bindings must be an array");
+            artifact.imported_function_calls.reserve(imported_calls->array().size());
+            for (const auto& imported_call : imported_calls->array())
+                artifact.imported_function_calls.push_back(
+                    generated_function_artifact_detail::parse_imported_call(imported_call));
+        }
         return artifact;
     }
 

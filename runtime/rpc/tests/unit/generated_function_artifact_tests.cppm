@@ -2143,6 +2143,11 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, SourceTextPresentationRestoresCLinkage
     generated.signature = signature;
     generated.c_linkage = true;
     generated.high_pcode_complete = false;
+    generated.globals.push_back({"global.ram.0x1234", "state", "type.undefined4", "ram", 0x1234U, 4U, ""});
+    core::SourceMaterializationImportedFunctionCall binding;
+    binding.call_name = "api::consume";
+    binding.imported_symbol_name = "consume";
+    generated.imported_function_calls.push_back(binding);
     auto presentation = generated.to_json();
     presentation.object().insert_or_assign(
         "highPcodeOperations", JsonValue::Array{object({{"largeGraph", true}})});
@@ -2171,6 +2176,11 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, SourceTextPresentationRestoresCLinkage
     EXPECT_EQ(restored.callee_dependencies.front().function_id, "callee-1");
     ASSERT_EQ(restored.high_pcode_local_variables.size(), 1U);
     ASSERT_EQ(restored.source_local_types.size(), 1U);
+    ASSERT_EQ(restored.globals.size(), 1U);
+    EXPECT_EQ(restored.globals.front().type_id, "type.undefined4");
+    EXPECT_EQ(restored.globals.front().size, 4U);
+    ASSERT_EQ(restored.imported_function_calls.size(), 1U);
+    EXPECT_EQ(restored.imported_function_calls.front().call_name, "api::consume");
     EXPECT_TRUE(restored.high_pcode_operations.empty());
 }
 
