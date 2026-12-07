@@ -202,8 +202,15 @@ public:
                 pointer = true;
             }
         }
-        if (separator == std::string_view::npos)
-            return false;
+        if (separator == std::string_view::npos) {
+            const auto root = root_type(expression);
+            return root.pointer_depth == 0U && root.array_rank == 0U && root.descriptor &&
+                   (root.descriptor->kind == core::DataTypeKind::boolean ||
+                    root.descriptor->kind == core::DataTypeKind::signed_integer ||
+                    root.descriptor->kind == core::DataTypeKind::unsigned_integer ||
+                    root.descriptor->kind == core::DataTypeKind::enumeration ||
+                    is_unknown_byte_operand(expression));
+        }
         const auto name = trim(expression.substr(separator + (pointer ? 2U : 1U)));
         if (name.empty() || !std::ranges::all_of(name, [](unsigned char character) {
                 return std::isalnum(character) != 0 || character == '_';
@@ -214,6 +221,28 @@ public:
         return type && (type->kind == core::DataTypeKind::boolean || type->kind == core::DataTypeKind::signed_integer ||
                         type->kind == core::DataTypeKind::unsigned_integer ||
                         type->kind == core::DataTypeKind::enumeration);
+    }
+
+    /// An unknown byte scalar has an explicit representation-preserving conversion to pointer types.
+    [[nodiscard]] bool is_unknown_byte_operand(std::string_view expression) const {
+        const auto root = root_type(expression);
+        return root.pointer_depth == 0U && root.array_rank == 0U && root.descriptor &&
+               root.descriptor->kind == core::DataTypeKind::unknown && root.descriptor->size != 0U &&
+               target_pointer_size_ != 0U && root.descriptor->size <= target_pointer_size_;
+    }
+
+    [[nodiscard]] bool is_pointer_cast_type(std::string_view spelling) const {
+        spelling = trim(spelling);
+        if (spelling.starts_with("decltype(") && spelling.ends_with(')'))
+            return is_pointer(spelling.substr(9U, spelling.size() - 10U));
+        if (spelling.ends_with('*') || is_pointer_alias(spelling))
+            return true;
+        // Abstract function-pointer declarators include the parenthesized star before the argument list.
+        std::string compact;
+        for (const unsigned char ch : spelling)
+            if (!std::isspace(ch))
+                compact += static_cast<char>(ch);
+        return compact.find("(*)(") != std::string::npos;
     }
 
     /// @param name Exact candidate store target, already verified to be a simple declared variable.
@@ -1964,6 +1993,8 @@ public:
         static_cast<void>(SourceTextRewriter::rewrite_native_type_id_spellings(request.source));
         static_cast<void>(SourceTextRewriter::rewrite_opaque_void_pointer_expressions(
             request.source, request.opaque_pointer_facts, request.maximum_output_bytes));
+        static_cast<void>(SourceTextRewriter::rewrite_fixed_undefined1_arrays(
+            request.source, request.maximum_output_bytes, GeneratedSourceTextBuilder::function_body_start(request.source)));
         if (request.find_expression_type) {
             FunctionExpressionTypes types{request.find_expression_type, request.target_pointer_size};
             std::size_t remaining_expression_root_bytes = maximum_expression_root_bytes;
@@ -1976,7 +2007,9 @@ public:
                 types.add(root.name, root.type_id);
             }
             static_cast<void>(SourceTextRewriter::rewrite_unknown_byte_casts(
-                request.source, [&types](auto spelling) { return types.is_unknown_byte_type(spelling); }));
+                request.source, [&types](auto spelling) { return types.is_unknown_byte_type(spelling); },
+                [&types](auto expression) { return types.is_unknown_byte_operand(expression); },
+                [&types](auto spelling) { return types.is_pointer_cast_type(spelling); }));
             // Normalize native byte-slice pseudo-members before checking the destination type. Otherwise a
             // separately published function misses the cast that the grouped renderer applies after this step.
             if (request.source.contains("._") || request.source.contains("->_"))
@@ -1994,6 +2027,10 @@ public:
                 [&types](auto expression) { return types.is_integral_member(expression); },
                 [&types](auto target) { return types.is_pointer(target); }, request.implicit_global_integer_names,
                 [&types](auto name) { return types.is_pointer_alias(name); }));
+            static_cast<void>(SourceTextRewriter::rewrite_unknown_byte_casts(
+                request.source, [&types](auto spelling) { return types.is_unknown_byte_type(spelling); },
+                [&types](auto expression) { return types.is_unknown_byte_operand(expression); },
+                [&types](auto spelling) { return types.is_pointer_cast_type(spelling); }));
         } else if (!request.imported_function_calls.empty() || !request.implicit_global_integer_names.empty()) {
             static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
                 request.source, request.imported_function_calls, {}, {}, request.implicit_global_integer_names));
@@ -5810,6 +5847,10 @@ private:
             static_cast<void>(SourceTextRewriter::rewrite_unknown_byte_casts(
                 definition, [&expression_types](auto spelling) {
                     return expression_types.is_unknown_byte_type(spelling);
+                }, [&expression_types](auto expression) {
+                    return expression_types.is_unknown_byte_operand(expression);
+                }, [&expression_types](auto spelling) {
+                    return expression_types.is_pointer_cast_type(spelling);
                 }));
             const auto typed_parameters = typed_function_pointer_parameters(signature, render_context);
             static_cast<void>(SourceTextRewriter::rewrite_erased_indirect_calls(

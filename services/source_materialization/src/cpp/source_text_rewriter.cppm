@@ -4912,7 +4912,9 @@ public:
     /// @param is_unknown_byte_type Resolves a complete type-id to an unknown byte wrapper.
     /// @return True if one or more casts were changed.
     [[nodiscard]] static bool rewrite_unknown_byte_casts(
-        std::string& source, const std::function<bool(std::string_view)>& is_unknown_byte_type) {
+        std::string& source, const std::function<bool(std::string_view)>& is_unknown_byte_type,
+        const std::function<bool(std::string_view)>& is_unknown_byte_operand = {},
+        const std::function<bool(std::string_view)>& is_pointer_type = {}) {
         if (!is_unknown_byte_type)
             return false;
         struct Edit final {
@@ -4941,7 +4943,8 @@ public:
                 return true;
             const auto type_end = cursor - 1U;
             const auto type = std::string_view{source}.substr(type_start, type_end - type_start);
-            if (!is_unknown_byte_type(type))
+            const bool unknown_destination = is_unknown_byte_type(type);
+            if (!unknown_destination && (!is_unknown_byte_operand || !is_pointer_type || !is_pointer_type(type)))
                 return true;
             while (cursor < source.size() && std::isspace(static_cast<unsigned char>(source[cursor])) != 0)
                 ++cursor;
@@ -4983,6 +4986,9 @@ public:
             if (parentheses != 0U)
                 return true;
             const auto operand_end = cursor - 1U;
+            if (!unknown_destination &&
+                !is_unknown_byte_operand(std::string_view{source}.substr(operand_start, operand_end - operand_start)))
+                return true;
             std::string replacement{"static_cast<"};
             replacement.append(type);
             replacement += ">( ";

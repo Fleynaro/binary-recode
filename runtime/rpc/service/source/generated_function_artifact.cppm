@@ -342,7 +342,7 @@ struct GeneratedFunctionArtifact final {
     // Version 27 rebuilds ordinary source composed before typed member-to-pointer repair; version 28 retains C
     // language linkage recovered from native decompiler input so MASM never has to inspect generated C++; version 29
     // persists the exact recovered typed ABI so source maps and later file workers do not parse generated C++.
-    static constexpr std::int64_t presentation_schema_version{29};
+    static constexpr std::int64_t presentation_schema_version{30};
 
     /// Reports whether a durable source presentation was produced by the current source-generation rules.
     /// Older schemas remain parseable as cached data, but their generated source must be rebuilt from native input.
