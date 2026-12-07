@@ -5109,6 +5109,8 @@ public:
     /// @param address_storage Sorted names backed by emitted pointer-width integer storage outside the function.
     /// @param resolve_pointer_type Optional proof that an exact type spelling denotes a pointer alias.
     /// @param resolve_global_target Optional identity evidence for a separately emitted global declaration.
+    /// @param allow_unbound_address_stores True when the TU includes generated global declarations, which may
+    ///        expose symbols absent from this function's bounded type/identity snapshot.
     /// @return True when a call expression or a pointer assignment was rewritten.
     [[nodiscard]] static bool rewrite_imported_function_calls(
         std::string& source,
@@ -5119,7 +5121,8 @@ public:
         const std::function<bool(std::string_view)>& resolve_pointer_type = {},
         const std::function<bool(std::string_view)>& resolve_pointer_width_integer = {},
         std::string_view function_return_pointer_type = {},
-        const std::function<bool(std::string_view)>& resolve_global_target = {}) {
+        const std::function<bool(std::string_view)>& resolve_global_target = {},
+        bool allow_unbound_address_stores = false) {
         constexpr std::string_view import_prefix{"__imp_"};
         auto local_variables = collect_simple_declared_variables(source, 16U * 1024U * 1024U);
         // The same argument-type evidence is needed for formal parameters and function locals. Recover the
@@ -6477,7 +6480,13 @@ public:
                 resolve_global_target && resolve_global_target(name);
             const bool integer_destination = !address_cell && !global_destination &&
                 is_pointer_width_integer_local(name);
-            if (!address_cell && !global_destination && !integer_destination &&
+            // A global header can expose declarations which were not captured in the function's
+            // own provenance. Do not require a matching root to adapt a proven pointer store.
+            // The compiler, not the rewriter, decides whether the destination is an integer word.
+            const bool unbound_destination = allow_unbound_address_stores && !address_cell &&
+                !global_destination && !integer_destination && variable == local_variables.end() &&
+                body_open != std::string::npos && name_start > body_open;
+            if (!address_cell && !global_destination && !integer_destination && !unbound_destination &&
                 (variable == local_variables.end() || variable->is_array ||
                 (variable->type_spelling.find('*') == std::string::npos &&
                  (!resolve_pointer_target || !resolve_pointer_target(name)))))
@@ -6495,6 +6504,10 @@ public:
                 name_start - (prefix_boundary == std::string::npos ? 0U : prefix_boundary + 1U));
             const auto prefix_first = target_prefix.find_first_not_of(" \t\r\n");
             if (prefix_first != std::string_view::npos) {
+                // With no destination identity, accept only a bare lvalue. A declaration,
+                // dereference, label, or larger expression is not sufficient evidence here.
+                if (unbound_destination)
+                    return true;
                 target_prefix.remove_prefix(prefix_first);
                 bool has_type_identifier{};
                 bool is_declaration_prefix = true;
@@ -6584,8 +6597,10 @@ public:
             const auto operand = expression.substr(first, last - first + 1U);
             const auto source_pointee = address_expression_pointee(operand);
             std::string cast_prefix;
-            if (global_destination) {
-                if (!is_address_expression(operand))
+            if (global_destination || unbound_destination) {
+                // For an unbound destination, require independently proven pointer expression
+                // evidence from the emitted declarations, not a guess based on a symbol name.
+                if (unbound_destination ? !source_pointee : !is_address_expression(operand))
                     return true;
                 // The global declaration is materialized independently and may have stronger type
                 // evidence than this function. Let C++ resolve its actual type at the store boundary.

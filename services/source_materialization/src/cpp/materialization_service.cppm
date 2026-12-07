@@ -2242,16 +2242,19 @@ public:
                 [&types](auto name) { return types.is_pointer_alias(name); },
                 [&types](auto name) { return types.is_pointer_width_integer(name); },
                 request.function_return_pointer_type,
-                [&types](auto name) { return types.is_global(name); }));
+                [&types](auto name) { return types.is_global(name); },
+                !request.global_header_paths.empty()));
             static_cast<void>(SourceTextRewriter::rewrite_unknown_byte_casts(
                 request.source, [&types](auto spelling) { return types.is_unknown_byte_type(spelling); },
                 [&types](auto expression) { return types.is_unknown_byte_operand(expression); },
                 [&types](auto spelling) { return types.is_pointer_cast_type(spelling); }));
         } else if (!request.imported_function_calls.empty() || !request.implicit_global_integer_names.empty() ||
-                   !request.function_return_pointer_type.empty()) {
+                   !request.function_return_pointer_type.empty() || !request.global_header_paths.empty()) {
+            // A header dependency is sufficient to defer a bare store to its C++ declaration;
+            // neither a descriptor lookup nor an imported call is required.
             static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
                 request.source, request.imported_function_calls, {}, {}, request.implicit_global_integer_names,
-                {}, {}, request.function_return_pointer_type));
+                {}, {}, request.function_return_pointer_type, {}, !request.global_header_paths.empty()));
         }
         static_cast<void>(SourceTextRewriter::rewrite_erased_indirect_calls(
             request.source, request.maximum_output_bytes, request.typed_function_pointer_parameters));
@@ -2354,6 +2357,8 @@ public:
             !append_project_headers(request.imported_library_header_paths))
             return std::unexpected(core::Error{
                 core::DiagnosticCode::invalid_argument, "Function-source project header path is invalid", {}});
+        if (request.source.contains("::re::address_store_value<"))
+            static_cast<void>(append_project_header("types/builtins.h"));
         if ((!request.implicit_global_integer_names.empty() || !request.verified_global_pointer_fallbacks.empty()) &&
             emitted_include_lines.emplace("#include <cstdint>").second)
             includes += "#include <cstdint>\n";
@@ -6090,7 +6095,10 @@ private:
                   [&expression_types](auto name) { return expression_types.is_pointer_width_integer(name); },
                   signature && render_context.source_type_spelling
                       ? render_context.source_type_spelling(signature->return_type.value()) : std::string{},
-                  [&expression_types](auto name) { return expression_types.is_global(name); }));
+                  [&expression_types](auto name) { return expression_types.is_global(name); },
+                  !input.globals.empty() || source.find("#include \"globals/") != std::string_view::npos));
+            if (definition.contains("::re::address_store_value<"))
+                includes.emplace("#include \"types/builtins.h\"");
             static_cast<void>(SourceTextRewriter::rewrite_unknown_byte_casts(
                 definition, [&expression_types](auto spelling) {
                     return expression_types.is_unknown_byte_type(spelling);

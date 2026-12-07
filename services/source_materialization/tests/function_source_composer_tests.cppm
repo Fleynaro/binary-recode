@@ -423,6 +423,69 @@ TEST(SourceMaterializationFunctionSource, DefersAddressStoresToActualGlobalDecla
         EXPECT_NE(result->source.find(expected), std::string::npos) << result->source;
 }
 
+TEST(SourceMaterializationFunctionSource, AdaptsAddressStoresWithOnlyGlobalHeaderEvidence) {
+    const service::SourceMaterializationService renderer;
+    // The function's bounded metadata can omit a global which is nonetheless declared in its
+    // generated header. Reproduce both heap-publishing shapes without any global expression root.
+    const std::array<std::string, 2> bodies{
+        "uint4 __fastcall publish(void)\n"
+        "{\n"
+        "  uint4 *puVar1;\n\n"
+        "  puVar1 = (uint4 *)(*::re::unverified_call_target\n"
+        "                                (reinterpret_cast<undefined8 (*)(undefined8)>(&KERNEL32_DLL::LocalAlloc)))\n"
+        "                              (0x40);\n"
+        "  if (puVar1 == 0) {\n"
+        "    return 0;\n"
+        "  }\n"
+        "  *puVar1 = 0x345;\n"
+        "  puVar1[1] = 0x789;\n"
+        "  published = puVar1;\n"
+        "  return puVar1[1] ^ *puVar1;\n"
+        "}\n",
+        "uint4 __fastcall publish_graph(void)\n"
+        "{\n"
+        "  uint4 *puVar1;\n"
+        "  undefined4 *pxVar2;\n\n"
+        "  puVar1 = (uint4 *)(*::re::unverified_call_target\n"
+        "                                (reinterpret_cast<undefined8 (*)(undefined8)>(&KERNEL32_DLL::LocalAlloc)))\n"
+        "                              (0x40);\n"
+        "  pxVar2 = (undefined4 *)\n"
+        "           (*::re::unverified_call_target\n"
+        "                       (reinterpret_cast<undefined8 (*)(undefined8)>(&KERNEL32_DLL::LocalAlloc)))(0x40);\n"
+        "  if ((puVar1 == 0) || (pxVar2 == 0)) {\n"
+        "    return 0;\n"
+        "  }\n"
+        "  *puVar1 = 0x135;\n"
+        "  *pxVar2 = 0x246;\n"
+        "  *(undefined4 **)(puVar1 + 2) = pxVar2;\n"
+        "  published = puVar1;\n"
+        "  return **(uint4 **)(puVar1 + 2) ^ *puVar1;\n"
+        "}\n"};
+    for (const auto& body : bodies) {
+        for (const bool has_lookup : {false, true}) {
+            core::SourceMaterializationFunctionSourceRequest request;
+            request.source = body;
+            request.function_name = "publish";
+            request.function_namespace = "snapshot";
+            request.target_pointer_size = 8U;
+            request.global_header_paths = {"globals/data/snapshot/default.h"};
+            if (has_lookup)
+                request.find_expression_type = [](std::string_view) -> const core::DataTypeDescriptor* {
+                    return nullptr;
+                };
+            const auto result = renderer.compose_function_source(std::move(request));
+            ASSERT_TRUE(result) << (result ? "" : result.error().message);
+            EXPECT_NE(result->source.find("published = ::re::address_store_value<decltype(published)>(puVar1);"),
+                      std::string::npos) << result->source;
+            EXPECT_NE(result->source.find("#include \"types/builtins.h\""), std::string::npos);
+            EXPECT_EQ(result->source.find("published = puVar1;"), std::string::npos) << result->source;
+            if (body.contains("pxVar2"))
+                EXPECT_NE(result->source.find("*(undefined4 **)(puVar1 + 2) = pxVar2;"),
+                          std::string::npos) << result->source;
+        }
+    }
+}
+
 TEST(SourceMaterializationFunctionSource, RejectsUnsafeIncludePathsAndBudgetViolations) {
     const service::SourceMaterializationService renderer;
     core::SourceMaterializationFunctionSourceRequest unsafe_path;
