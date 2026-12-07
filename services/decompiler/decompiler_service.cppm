@@ -5936,7 +5936,8 @@ public:
                                !has_recovered_fixed_callee_inputs);
         if (projected_import_abi || has_forwarded_import || has_forwarded_external_callee)
             result.infer_inputs = false;
-        if ((is_root && forwarded_root_signature_) || is_forwarded_direct_tail_target) {
+        if ((is_root && forwarded_root_signature_ && !forwarded_root_result_only_) ||
+            is_forwarded_direct_tail_target) {
             // A direct entry JMP must preserve the exact forwarded target ABI on both sides of the tail transfer.
             // Unlocking either prototype lets native recovery erase the call operands when the wrapper's bounded
             // body also contains detached unreachable JMP ranges; those ABI registers still cross the live edge.
@@ -5951,8 +5952,12 @@ public:
             // Native RETURN analysis remains free to recover a genuine void function.
             result.return_type = inferred_unknown_return_type();
         }
-        result.return_storage_pieces.reserve(signature.return_storage.size());
-        for (const auto& location : signature.return_storage)
+        const auto& return_signature = is_root && forwarded_root_result_only_
+            ? *forwarded_root_signature_->signature : signature;
+        result.return_type = is_root && forwarded_root_result_only_
+            ? return_signature.return_type.value() : result.return_type;
+        result.return_storage_pieces.reserve(return_signature.return_storage.size());
+        for (const auto& location : return_signature.return_storage)
             result.return_storage_pieces.push_back(
                 recode::decompiler::Storage{location.space.name(), location.offset, location.size});
         if (result.return_storage_pieces.size() == 1U) {
@@ -6185,7 +6190,8 @@ private:
             return std::nullopt;
         }
         const bool has_prefix = tail_instruction->key.address != root_.key.entry;
-        if (has_prefix && (root_.signature || root_.no_return || body_ranges.size() != 1U)) {
+        if (has_prefix && ((root_.signature && !weak_void_return(*root_.signature)) ||
+                           root_.no_return || body_ranges.size() != 1U)) {
             direct_tail_prototype_status_ = "tail_result_not_inferable";
             return std::nullopt;
         }
@@ -6251,7 +6257,7 @@ private:
         if (has_prefix) {
             const auto return_type = function->signature->return_type.value();
             if (function->no_return || function->signature->no_return || return_type.empty() ||
-                return_type == "type.void" || return_type == "void" || return_type == "void_t") {
+                is_void_return_type(return_type)) {
                 direct_tail_prototype_status_ = "tail_result_not_inferable";
                 return std::nullopt;
             }

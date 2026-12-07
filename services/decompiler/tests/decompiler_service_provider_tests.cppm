@@ -4169,6 +4169,18 @@ TEST(DecompilerServicePrototypeProvider, ForwardsEntryJumpPrototypeAcrossDetache
     EXPECT_TRUE(forwarded_result->parameters.empty());
     EXPECT_EQ(forwarded_result->return_type, "type.undefined4");
 
+    // A provisional void return must not block result-only forwarding when input metadata exists.
+    prefixed_root.signature = root_signature;
+    prefixed_root.signature->parameters.push_back(core::FunctionParameter{
+        .name = "wrapper_input", .type = core::DataTypeId{"type.int4"}, .ordinal = 0U});
+    QueryPrototypeProvider partial{query, code_space, prefixed_root, {}, recode::decompiler::make_x86_64_architecture(),
+                                    {}, false, pcode, {}, recover_signature, false, false, 57U};
+    const auto partial_result = partial.prototype_at(prefixed_root.key.entry.offset);
+    ASSERT_TRUE(partial_result);
+    EXPECT_EQ(partial_result->return_type, "type.undefined4");
+    ASSERT_EQ(partial_result->parameters.size(), 1U);
+    EXPECT_EQ(partial_result->parameters.front().name, "wrapper_input");
+
     root_signature.source = "user";
     root.signature = root_signature;
     QueryPrototypeProvider explicit_user{query, code_space, root, {}, recode::decompiler::make_x86_64_architecture(),
