@@ -481,7 +481,8 @@ public:
     [[nodiscard]] virtual bool rewrite_mismatched_direct_call_arities(
         std::string& source, std::size_t body_start, const FunctionSnapshot& callee,
         std::string_view source_name_alias, bool has_aggregate_return_storage = false,
-        std::string_view return_type_spelling = {}, std::string_view calling_convention = {}) const = 0;
+        std::string_view return_type_spelling = {}, std::string_view calling_convention = {},
+        std::uint32_t observed_integer_return_width = 0U) const = 0;
 
     /// Reconstructs an explicit one-member aggregate argument when a native C cast was erased from a direct call.
     [[nodiscard]] virtual bool rewrite_direct_call_aggregate_pointer_arguments(

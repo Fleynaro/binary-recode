@@ -2354,6 +2354,38 @@ public:
             static_cast<void>(context.materialization_service->rewrite_character_string_literal_pointer_assignments(
                 artifact.source, function_body_open + 1U));
 
+            // Collect exact integer-return observations once per caller, not once per callee.
+            // High P-code CALL outputs retain the storage used by the native call specification.
+            // Never infer a register class from the destination C++ type or from width alone.
+            std::map<std::pair<std::string, std::uint64_t>, std::uint32_t> integer_call_return_widths;
+            if (context.target_pointer_size == 8U && result->pcode_provenance.size() <= 500000U &&
+                result->varnode_provenance.size() <= 250000U) {
+                std::unordered_map<std::uint32_t, const core::DecompilationVarnodeProvenance*> varnodes;
+                varnodes.reserve(result->varnode_provenance.size());
+                for (const auto& varnode : result->varnode_provenance)
+                    varnodes.try_emplace(varnode.create_index, std::addressof(varnode));
+                for (const auto& operation : result->pcode_provenance) {
+                    if ((operation.opcode != "CALL" && operation.opcode != "call") ||
+                        !operation.output_varnode || !operation.call_target_space || !operation.call_target_address)
+                        continue;
+                    const auto output = varnodes.find(*operation.output_varnode);
+                    if (output == varnodes.end())
+                        continue;
+                    const auto& value = *output->second;
+                    auto reg = register_name_for(value.space, value.offset, value.size);
+                    std::ranges::transform(reg, reg.begin(), [](unsigned char ch) {
+                        return static_cast<char>(std::toupper(ch));
+                    });
+                    const bool integer_return = (reg == "RAX" && value.size == 8U) ||
+                        (reg == "EAX" && value.size == 4U) || (reg == "AX" && value.size == 2U) ||
+                        (reg == "AL" && value.size == 1U);
+                    const auto width = integer_return ? value.size : 0U;
+                    const auto [selected, inserted] = integer_call_return_widths.try_emplace(
+                        std::pair{*operation.call_target_space, *operation.call_target_address}, width);
+                    if (!inserted && selected->second != width)
+                        selected->second = 0U; // Mixed or unknown register results cannot prove one call ABI.
+                }
+            }
             for (const auto& callee : callees) {
                 const auto source_qualified_name = context.source_qualified_function_name
                                                        ? context.source_qualified_function_name(callee)
@@ -2467,7 +2499,16 @@ public:
                                                     : std::string_view{};
                 static_cast<void>(context.materialization_service->rewrite_mismatched_direct_call_arities(
                     artifact.source, function_body_open + 1U, callee, context.function_source_name(callee),
-                    has_aggregate_return_storage, return_type_spelling, calling_convention));
+                    has_aggregate_return_storage, return_type_spelling, calling_convention,
+                    [&] {
+                        if (!callee.signature || callee.signature->no_return || callee.no_return ||
+                            callee.signature->source == "user" || callee.signature->source == "pdb" ||
+                            callee.signature->source == "imported")
+                            return 0U;
+                        const auto found = integer_call_return_widths.find(
+                            {callee.key.entry.space.name(), callee.key.entry.offset});
+                        return found == integer_call_return_widths.end() ? 0U : found->second;
+                    }()));
             }
             // Call qualification above can reintroduce an archive owner namespace on lambda function addresses.
             // Normalize those after every callee-specific rewrite; lambda operator functions are not always indexed

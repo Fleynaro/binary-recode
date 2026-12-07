@@ -2330,6 +2330,29 @@ TEST(SourceMaterializationTextRewrite, AdaptsMismatchedDirectCallAritiesAndPrese
     EXPECT_NE(text.find("\"FUN_14000132c()\""), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, PreservesObservedIntegerCallResultEvenWithMatchingArity) {
+    core::FunctionSnapshot callee;
+    callee.name = "target";
+    callee.signature.emplace();
+    callee.signature->return_type = core::DataTypeId{"type.void"};
+    std::string text = "void f() {\n  void_t* ptr;\n  uint8 bits;\n"
+                       "  ptr = target();\n  bits = target(1);\n"
+                       "  ptr = static_cast<void_t*>(target());\n  target();\n}";
+    const auto original = text;
+    const auto body = text.find('{') + 1U;
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_mismatched_direct_call_arities(
+        text, body, callee, "target", false, "void_t", "__cdecl", 8U));
+    EXPECT_NE(text.find("ptr = ::re::register_result_cast<decltype(ptr)>((*reinterpret_cast<::std::uint64_t"), std::string::npos) << text;
+    EXPECT_NE(text.find("bits = ::re::register_result_cast<decltype(bits)>((*reinterpret_cast<::std::uint64_t"), std::string::npos) << text;
+    EXPECT_NE(text.find("static_cast<void_t*>(::re::register_result_cast<void_t*>("), std::string::npos) << text;
+    EXPECT_NE(text.find("\n  target();"), std::string::npos);
+    auto no_evidence = original;
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_mismatched_direct_call_arities(
+        no_evidence, body, callee, "target", false, "void_t", "__cdecl"));
+    EXPECT_NE(no_evidence.find("ptr = target();"), std::string::npos);
+    EXPECT_EQ(no_evidence.find("register_result_cast"), std::string::npos);
+}
+
 TEST(SourceMaterializationTextRewrite, CountsExplicitReceiverForThiscallArity) {
     core::FunctionSnapshot callee;
     callee.name = "operator_lambda";

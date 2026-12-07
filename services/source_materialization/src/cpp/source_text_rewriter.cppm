@@ -8007,10 +8007,18 @@ public:
     [[nodiscard]] static bool rewrite_mismatched_direct_call_arities(
         std::string& source, std::size_t body_start, const core::FunctionSnapshot& callee,
         std::string_view source_name_alias, bool has_aggregate_return_storage = false,
-        std::string_view return_type_spelling = {}, std::string_view source_calling_convention = {}) {
+        std::string_view return_type_spelling = {}, std::string_view source_calling_convention = {},
+        std::uint32_t observed_integer_return_width = 0U) {
         if (body_start >= source.size() || !callee.signature || return_type_spelling.empty())
             return false;
 
+        // Only a native integer return-register observation can override a void presentation.
+        // The fallback still invokes the original target and remains prohibited in strict execution.
+        const bool void_return = return_type_spelling == "void" || return_type_spelling == "void_t" ||
+                                 return_type_spelling == "::void_t";
+        const bool observed_value = void_return && (observed_integer_return_width == 1U ||
+            observed_integer_return_width == 2U || observed_integer_return_width == 4U ||
+            observed_integer_return_width == 8U);
         const auto normalize_name = [](std::string_view value) {
             while (value.starts_with("::"))
                 value.remove_prefix(2U);
@@ -8173,7 +8181,7 @@ public:
                     const auto supplied_arguments = arguments->second;
                     const bool accepted_variadic_call = callee.signature->variadic &&
                                                         supplied_arguments >= expected_arguments;
-                    if (supplied_arguments != expected_arguments && !accepted_variadic_call) {
+                    if ((supplied_arguments != expected_arguments && !accepted_variadic_call) || observed_value) {
                         // Ghidra can line-break between a class/namespace scope and its call operator. Replace
                         // that whole qualified expression so the adapter does not leave a dangling scope prefix.
                         auto call_expression_start = token_start;
@@ -8226,8 +8234,67 @@ public:
                             cursor = token_end;
                             continue;
                         }
+                        // Locate a complete RHS assignment, including comma expressions in conditions.
+                        // A raw register result can be converted to the destination without changing the
+                        // calling convention to a C++ aggregate return (which may introduce hidden sret).
+                        const auto before = source.find_last_not_of(" \t\r\n", call_expression_start - 1U);
+                        const auto after = source.find_first_not_of(" \t\r\n", arguments->first + 1U);
+                        std::string result_conversion;
+                        bool value_context{};
+                        if (observed_value && before != std::string::npos && before >= body_start) {
+                            if (source[before] == '=' && before != 0U &&
+                                std::string_view{"=!<>+-*/%&|^"}.find(source[before - 1U]) == std::string_view::npos) {
+                                value_context = true;
+                                if (after != std::string::npos && (source[after] == ';' || source[after] == ',' ||
+                                    source[after] == ')')) {
+                                    const auto lhs_end = source.find_last_not_of(" \t\r\n", before - 1U);
+                                    if (lhs_end != std::string::npos) {
+                                        auto lhs_begin = lhs_end + 1U;
+                                        while (lhs_begin > body_start && is_identifier_character(source[lhs_begin - 1U]))
+                                            --lhs_begin;
+                                        const auto lhs = std::string_view{source}.substr(lhs_begin, lhs_end + 1U - lhs_begin);
+                                        const auto prefix = lhs_begin == 0U ? std::string::npos :
+                                            source.find_last_not_of(" \t\r\n", lhs_begin - 1U);
+                                        if (!lhs.empty() && !std::isdigit(static_cast<unsigned char>(lhs.front())) &&
+                                            (prefix == std::string::npos || prefix < body_start ||
+                                             std::string_view{";{(,"}.find(source[prefix]) != std::string_view::npos))
+                                            result_conversion = "::re::register_result_cast<decltype(" + std::string{lhs} + ")>(";
+                                    }
+                                }
+                            } else if (source[before] == ')') {
+                                // The native C-style cast already describes how to interpret the raw value.
+                                const auto open = source.rfind('(', before);
+                                if (open != std::string::npos && open >= body_start) {
+                                    const auto type = std::string_view{source}.substr(open + 1U, before - open - 1U);
+                                    value_context = !type.empty() && std::ranges::all_of(type, [](unsigned char ch) {
+                                        return std::isalnum(ch) != 0 || std::isspace(ch) != 0 ||
+                                               ch == '_' || ch == ':' || ch == '*';
+                                    });
+                                }
+                            } else if (source[before] == '(' && before != 0U) {
+                                const auto angle_end = source.find_last_not_of(" \t\r\n", before - 1U);
+                                if (angle_end != std::string::npos && source[angle_end] == '>') {
+                                    const auto angle_start = source.rfind('<', angle_end);
+                                    if (angle_start != std::string::npos && angle_start != 0U &&
+                                        named_cast_type_end(source, angle_start, body_start) == angle_end) {
+                                        value_context = true;
+                                        const auto type = std::string_view{source}.substr(angle_start + 1U,
+                                            angle_end - angle_start - 1U);
+                                        if (after != std::string::npos && source[after] == ')')
+                                            result_conversion = "::re::register_result_cast<" + std::string{type} + ">(";
+                                    }
+                                }
+                            }
+                        }
+                        const bool use_observed_value = observed_value && value_context;
+                        if (!use_observed_value && (supplied_arguments == expected_arguments || accepted_variadic_call)) {
+                            cursor = token_end;
+                            continue;
+                        }
                         const auto effective_convention = source_calling_convention;
-                        std::string function_pointer_type{return_type_spelling};
+                        std::string function_pointer_type = use_observed_value
+                            ? "::std::uint" + std::to_string(observed_integer_return_width * 8U) + "_t"
+                            : std::string{return_type_spelling};
                         if (!effective_convention.empty()) {
                             function_pointer_type += " (";
                             function_pointer_type += effective_convention;
@@ -8235,12 +8302,15 @@ public:
                         } else {
                             function_pointer_type += " (*)(...)";
                         }
-                        std::string replacement{"(*reinterpret_cast<"};
+                        std::string replacement = use_observed_value ? result_conversion : std::string{};
+                        replacement += "(*reinterpret_cast<";
                         replacement += function_pointer_type;
                         replacement += ">(::re::unverified_call_target(&";
                         replacement.append(source, call_expression_start, token_end - call_expression_start);
                         replacement += ")))(";
                         rewrites.push_back({call_expression_start, call_parenthesis + 1U, std::move(replacement)});
+                        if (use_observed_value && !result_conversion.empty())
+                            rewrites.push_back({arguments->first + 1U, arguments->first + 1U, ")"});
                     }
                 }
             }

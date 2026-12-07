@@ -5945,7 +5945,7 @@ public:
         result.return_type = signature.return_type.value();
         if (is_root && !found->external && !result.no_return &&
             !has_forwarded_import && !has_forwarded_external_callee && !found->thunk_target &&
-            weak_void_return(signature)) {
+            !forwarded_root_signature_ && weak_void_return(signature)) {
             // Return inference is independent of input inference. A known calling convention or a
             // fixed parameter list does not establish that the binary has no return value.
             // Native RETURN analysis remains free to recover a genuine void function.
