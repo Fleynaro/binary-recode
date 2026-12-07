@@ -2052,6 +2052,12 @@ public:
             }
             return nullptr;
         };
+        if (artifact.signature && context.source_parameter_type) {
+            const auto& return_id = artifact.signature->return_type.value();
+            if (const auto* result_type = resolve_call_type(return_id);
+                result_type && result_type->kind == core::DataTypeKind::pointer)
+                source_request.function_return_pointer_type = context.source_parameter_type(return_id);
+        }
         std::size_t direct_pointer_binding_count{};
         for (const auto& [spelling, callee] : direct_prototypes) {
             if (!callee || !callee->signature || callee->signature->this_call || spelling.empty() ||
@@ -2112,14 +2118,18 @@ public:
                     source_request.expression_roots.push_back({parameter.name, parameter.type.value()});
         }
         for (const auto& global : artifact.globals) {
-            if (!global.type_id.empty()) {
-                const auto source_namespace = context.source_namespace_name
-                                                  ? context.source_namespace_name(global.namespace_name)
-                                                  : global.namespace_name;
-                const auto name = context.materialization_service->source_global_qualified_name(
-                    global.name, source_namespace, global.id);
-                source_request.expression_roots.push_back({name, global.type_id});
-            }
+            // The global renderer uses a scalar fallback only for these exact storage extents.
+            // Do not classify unknown-bound arrays or interior addresses as integer cells.
+            auto type = global.type_id;
+            if (type.empty() && (global.size == 1U || global.size == 2U || global.size == 4U || global.size == 8U))
+                type = "type.uint" + std::to_string(global.size);
+            if (type.empty()) continue;
+            const auto source_namespace = context.source_namespace_name
+                                              ? context.source_namespace_name(global.namespace_name)
+                                              : global.namespace_name;
+            const auto name = context.materialization_service->source_global_qualified_name(
+                global.name, source_namespace, global.id);
+            source_request.expression_roots.push_back({name, std::move(type)});
         }
         // Parameters and globals win for identities supplied by durable declarations. Recovered locals provide
         // evidence for otherwise untyped receivers and for typedef names appearing in explicit native casts.

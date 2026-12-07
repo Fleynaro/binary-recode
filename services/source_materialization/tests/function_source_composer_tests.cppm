@@ -266,6 +266,27 @@ TEST(SourceMaterializationFunctionSource, ComparesVerifiedPointerOperandsAsAddre
     EXPECT_TRUE(result->source.contains("address_cell != index")) << result->source;
 }
 
+TEST(SourceMaterializationFunctionSource, ConvertsUnknownByteCallResultUsingCanonicalResultType) {
+    const service::SourceMaterializationService renderer;
+    const core::DataTypeDescriptor unknown{.id = "type.native.unknown", .name = "undefined8",
+                                           .kind = core::DataTypeKind::unknown, .size = 8U};
+    core::SourceMaterializationFunctionSourceRequest request;
+    request.source = "void f() {\n  uint2* p;\n  p = reinterpret_cast<uint2*>(native_call());\n}";
+    request.function_name = "f";
+    request.target_pointer_size = 8U;
+    request.find_expression_type = [&](std::string_view id) -> const core::DataTypeDescriptor* {
+        return id == unknown.id ? &unknown : nullptr;
+    };
+    core::SourceMaterializationImportedFunctionCall binding;
+    binding.call_name = "native_call";
+    binding.exact_direct_call = true;
+    binding.return_type_id = unknown.id;
+    request.imported_function_calls.push_back(std::move(binding));
+    const auto result = renderer.compose_function_source(std::move(request));
+    ASSERT_TRUE(result) << (result ? "" : result.error().message);
+    EXPECT_NE(result->find("static_cast<uint2*>( native_call() )"), std::string::npos) << *result;
+}
+
 TEST(SourceMaterializationFunctionSource, RejectsUnsafeIncludePathsAndBudgetViolations) {
     const service::SourceMaterializationService renderer;
     core::SourceMaterializationFunctionSourceRequest unsafe_path;

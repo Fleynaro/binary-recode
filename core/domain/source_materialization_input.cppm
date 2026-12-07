@@ -417,6 +417,8 @@ struct SourceMaterializationFunctionSourceRequest final {
     std::size_t maximum_include_count{32768U};
     /// Maximum combined bytes across include names.
     std::size_t maximum_include_text_bytes{8U * 1024U * 1024U};
+    /// Exact pointer return declarator from the effective source signature, when available.
+    std::string function_return_pointer_type;
 };
 
 /// Identifies one project address known to contain string data for global declaration filtering.

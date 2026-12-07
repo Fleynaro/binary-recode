@@ -905,6 +905,19 @@ TEST(SourceMaterializationTextRewrite, RepairsAddressValuedAssignmentsWithoutCha
     EXPECT_NE(text.find("raw = typed;"), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, RepairsPointerValuedStoresAndReturnsAndTypedGlobalAddresses) {
+    std::string text = "void_t** f(void_t* raw, undefined1** other, int8 base) {\n"
+                       "  undefined8 array[4];\n"
+                       "  game::address = array;\n"
+                       "  *(undefined8**)(base + 8) = raw;\n"
+                       "  return other;\n}";
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, {}, {}, {}, {}, {}, [](auto name) { return name == "game::address"; }, "void_t**"));
+    EXPECT_NE(text.find("game::address = reinterpret_cast<::std::uintptr_t>(array)"), std::string::npos) << text;
+    EXPECT_NE(text.find("static_cast<::std::remove_reference_t<decltype(*(undefined8**)(base + 8))>>(raw)"), std::string::npos) << text;
+    EXPECT_NE(text.find("return reinterpret_cast<void_t**>(other)"), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, KeepsStandardObjectToVoidPointerConversionImplicit) {
     std::string text = "void f() {\n"
                        "int8* object_address;\n"

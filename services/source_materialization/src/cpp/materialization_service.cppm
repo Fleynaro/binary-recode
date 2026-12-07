@@ -286,6 +286,16 @@ public:
                                        (type.descriptor && type.descriptor->kind == core::DataTypeKind::pointer));
     }
 
+    /// A pointer-width scalar storage cell may receive an address without truncating it.
+    [[nodiscard]] bool is_pointer_width_integer(std::string_view expression) const {
+        const auto root = root_type(expression);
+        return target_pointer_size_ != 0U && root.pointer_depth == 0U && root.array_rank == 0U &&
+               root.descriptor && root.descriptor->size == target_pointer_size_ &&
+               (root.descriptor->kind == core::DataTypeKind::signed_integer ||
+                root.descriptor->kind == core::DataTypeKind::unsigned_integer ||
+                root.descriptor->kind == core::DataTypeKind::unknown);
+    }
+
     /// @param spelling Exact emitted typedef name, not a guessed type inferred from an identifier's prefix.
     /// @return True if the bounded context resolves the spelling to a pointer type.
     [[nodiscard]] bool is_pointer_alias(std::string_view spelling) const {
@@ -2078,14 +2088,18 @@ public:
                 request.source, request.imported_function_calls,
                 [&types](auto expression) { return types.is_integral_member(expression); },
                 [&types](auto target) { return types.is_pointer(target); }, request.implicit_global_integer_names,
-                [&types](auto name) { return types.is_pointer_alias(name); }));
+                [&types](auto name) { return types.is_pointer_alias(name); },
+                [&types](auto name) { return types.is_pointer_width_integer(name); },
+                request.function_return_pointer_type));
             static_cast<void>(SourceTextRewriter::rewrite_unknown_byte_casts(
                 request.source, [&types](auto spelling) { return types.is_unknown_byte_type(spelling); },
                 [&types](auto expression) { return types.is_unknown_byte_operand(expression); },
                 [&types](auto spelling) { return types.is_pointer_cast_type(spelling); }));
-        } else if (!request.imported_function_calls.empty() || !request.implicit_global_integer_names.empty()) {
+        } else if (!request.imported_function_calls.empty() || !request.implicit_global_integer_names.empty() ||
+                   !request.function_return_pointer_type.empty()) {
             static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
-                request.source, request.imported_function_calls, {}, {}, request.implicit_global_integer_names));
+                request.source, request.imported_function_calls, {}, {}, request.implicit_global_integer_names,
+                {}, {}, request.function_return_pointer_type));
         }
         static_cast<void>(SourceTextRewriter::rewrite_erased_indirect_calls(
             request.source, request.maximum_output_bytes, request.typed_function_pointer_parameters));
@@ -5525,9 +5539,13 @@ private:
                 definition, maximum_definition_bytes);
             for (const auto& local : native_locals)
                 expression_types.add(local.name, local.type_spelling, local.array_rank);
-            for (const auto& global : input.globals)
+            for (const auto& global : input.globals) {
+                auto type = global.type_id;
+                if (type.empty() && (global.size == 1U || global.size == 2U || global.size == 4U || global.size == 8U))
+                    type = "type.uint" + std::to_string(global.size);
                 expression_types.add(TypeRendering::source_global_qualified_name(
-                    global.name, global.namespace_name, global.id, render_context.source_namespace_name), global.type_id);
+                    global.name, global.namespace_name, global.id, render_context.source_namespace_name), type);
+            }
             const auto resolve_alias = [&find_type_by_identity_or_source_name](
                                            const core::DataTypeDescriptor* type) {
                 for (std::size_t depth{}; type && type->kind == core::DataTypeKind::typedef_type && depth < 32U;
@@ -5901,7 +5919,10 @@ private:
                                 : std::span<const core::SourceMaterializationImportedFunctionCall>{},
                  [&expression_types](auto expression) { return expression_types.is_integral_member(expression); },
                   [&expression_types](auto name) { return expression_types.is_pointer(name); }, address_cells,
-                  [&expression_types](auto spelling) { return expression_types.is_pointer_alias(spelling); }));
+                  [&expression_types](auto spelling) { return expression_types.is_pointer_alias(spelling); },
+                  [&expression_types](auto name) { return expression_types.is_pointer_width_integer(name); },
+                  signature && render_context.source_type_spelling
+                      ? render_context.source_type_spelling(signature->return_type.value()) : std::string{}));
             static_cast<void>(SourceTextRewriter::rewrite_unknown_byte_casts(
                 definition, [&expression_types](auto spelling) {
                     return expression_types.is_unknown_byte_type(spelling);
