@@ -1993,6 +1993,7 @@ public:
         static_cast<void>(SourceTextRewriter::rewrite_native_type_id_spellings(request.source));
         static_cast<void>(SourceTextRewriter::rewrite_opaque_void_pointer_expressions(
             request.source, request.opaque_pointer_facts, request.maximum_output_bytes));
+        static_cast<void>(SourceTextRewriter::rewrite_native_character_string_returns(request.source));
         static_cast<void>(SourceTextRewriter::rewrite_fixed_undefined1_arrays(
             request.source, request.maximum_output_bytes, GeneratedSourceTextBuilder::function_body_start(request.source)));
         if (request.find_expression_type) {
@@ -5934,6 +5935,7 @@ private:
                             definition, fallback_pointer));
                 }
             }
+            static_cast<void>(SourceTextRewriter::rewrite_native_character_string_returns(definition));
             const bool member_function = signature && signature->this_call &&
                                          leading_function_namespace(definition).empty();
             auto original_namespace = mapped_function.namespace_name;

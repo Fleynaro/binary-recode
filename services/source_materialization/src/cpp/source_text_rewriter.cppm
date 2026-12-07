@@ -4815,6 +4815,37 @@ public:
     /// @param source One generated function definition.
     /// @param pointer_type The canonical C++ spelling of the function's one-byte integer pointer return type.
     /// @return True when a direct string-literal return expression was explicitly converted to that pointer type.
+    [[nodiscard]] static bool rewrite_native_character_string_returns(std::string& source) {
+        // The ordinary and grouped paths may both lack a structured signature for a native
+        // undefined function. Inspect only the first declaration line, not its body or parameters.
+        const auto body = function_definition_body_open(source);
+        if (body == std::string::npos)
+            return false;
+        const auto prefix = std::string_view{source}.substr(0U, body);
+        const auto params = prefix.rfind('(');
+        if (params == std::string_view::npos)
+            return false;
+        const auto line = prefix.rfind('\n', params);
+        auto declaration = prefix.substr(line == std::string_view::npos ? 0U : line + 1U,
+                                         params - (line == std::string_view::npos ? 0U : line + 1U));
+        const auto first = declaration.find_first_not_of(" \t\r");
+        if (first == std::string_view::npos)
+            return false;
+        declaration.remove_prefix(first);
+        if (declaration.starts_with("::")) declaration.remove_prefix(2U);
+        for (const auto type : {std::string_view{"char"}, std::string_view{"int1"}, std::string_view{"uint1"}}) {
+            if (!declaration.starts_with(type)) continue;
+            auto rest = declaration.substr(type.size());
+            const auto star = rest.find_first_not_of(" \t");
+            if (star == std::string_view::npos || rest[star] != '*') continue;
+            rest.remove_prefix(star + 1U);
+            const auto name = rest.find_first_not_of(" \t");
+            if (name == std::string_view::npos || rest[name] == '*' || rest[name] == '&') continue;
+            return rewrite_c_character_string_returns(source, std::string{type} + "*");
+        }
+        return false;
+    }
+
     [[nodiscard]] static bool rewrite_c_character_string_returns(std::string& source,
                                                                    std::string_view pointer_type) {
         if (pointer_type.empty())
@@ -5216,7 +5247,8 @@ public:
             return std::ranges::find(pointer_width_integer_types, normalized) !=
                    pointer_width_integer_types.end();
         };
-        const auto find_direct_assignment_target = [&](std::size_t expression_start) -> std::optional<std::string> {
+        const auto find_direct_assignment_target = [&](std::size_t expression_start,
+                                                       std::string_view return_pointer_type) -> std::optional<std::string> {
             if (expression_start > source.size())
                 return std::nullopt;
             const auto boundary = source.find_last_of(";{}(", expression_start == 0U ? 0U : expression_start - 1U);
@@ -5244,8 +5276,25 @@ public:
                 return std::nullopt;
             target = target.substr(target_first, target_last - target_first + 1U);
             if ((std::isalpha(static_cast<unsigned char>(target.front())) == 0 && target.front() != '_') ||
-                !std::ranges::all_of(target, [&](char value) { return is_identifier(value); }) ||
-                !is_integral_local(target) || !is_pointer_width_integer_local(target))
+                !std::ranges::all_of(target, [&](char value) { return is_identifier(value); }))
+                return std::nullopt;
+            if (is_integral_local(target) && is_pointer_width_integer_local(target))
+                return std::string{target};
+            if (return_pointer_type.empty())
+                return std::nullopt;
+            const auto local = std::ranges::find(local_variables, target, &DeclaredVariable::name);
+            if (local == local_variables.end() || local->is_array)
+                return std::nullopt;
+            const auto compact = [](std::string_view spelling) {
+                std::string result{spelling};
+                std::erase_if(result, [](unsigned char ch) { return std::isspace(ch) != 0; });
+                if (result.starts_with("::")) result.erase(0U, 2U);
+                return result;
+            };
+            const auto destination = compact(local->type_spelling);
+            const auto returned = compact(return_pointer_type);
+            if (!destination.ends_with('*') || destination == returned ||
+                destination == "void*" || destination == "void_t*")
                 return std::nullopt;
             return std::string{target};
         };
@@ -5419,10 +5468,6 @@ public:
             std::string normalized;
             normalized.reserve(type.size());
             for (std::size_t cursor{}; cursor < type.size();) {
-                if (type.compare(cursor, 2U, "::") == 0) {
-                    cursor += 2U;
-                    continue;
-                }
                 if (std::isspace(static_cast<unsigned char>(type[cursor])) == 0)
                     normalized.push_back(type[cursor]);
                 ++cursor;
@@ -5447,6 +5492,21 @@ public:
             expression.remove_prefix(first);
             const auto last = expression.find_last_not_of(" \t\r\n");
             expression = expression.substr(0U, last + 1U);
+            // A complete native pointer cast proves the argument's type even when its operand is
+            // an absolute address rather than a named local. Avoid treating a grouped expression as a type.
+            if (expression.starts_with('(')) {
+                const auto close = expression.find(')');
+                if (close != std::string_view::npos && close + 1U < expression.size()) {
+                    auto type = trim_type(expression.substr(1U, close - 1U));
+                    if (type.ends_with('*') &&
+                        std::ranges::all_of(type, [](unsigned char ch) {
+                            return std::isalnum(ch) != 0 || ch == '_' || ch == ':' || ch == '*';
+                        })) {
+                        type.pop_back();
+                        return type;
+                    }
+                }
+            }
             bool address_of{};
             if (expression.starts_with('&')) {
                 address_of = true;
@@ -5912,6 +5972,19 @@ public:
                     } else {
                         rewritten_arguments.append(source, begin, end - begin);
                     }
+                } else if (erased_pointers_only && index < parameter_types.size() &&
+                           !parameter_types[index].empty() && index < binding.pointer_parameters.size() &&
+                           binding.pointer_parameters[index] &&
+                           index < binding.typed_object_pointer_parameters.size() &&
+                           !binding.typed_object_pointer_parameters[index] &&
+                           (index >= binding.void_pointer_parameters.size() || !binding.void_pointer_parameters[index]) &&
+                           local_pointer_pointee(expression)) {
+                    // Function-pointer formals cannot implicitly accept an object pointer.
+                    // The recovered callee declaration supplies the exact callback type.
+                    rewritten_arguments += "reinterpret_cast<" + parameter_types[index] + ">(";
+                    rewritten_arguments.append(expression);
+                    rewritten_arguments.push_back(')');
+                    converted = true;
                 } else if (!erased_pointers_only && index < parameter_types.size() && !parameter_types[index].empty()) {
                     rewritten_arguments.push_back('(');
                     rewritten_arguments += parameter_types[index];
@@ -6124,7 +6197,7 @@ public:
                     std::optional<std::string> pointer_result_target;
                     if (binding != bindings.end()) {
                         if (binding->pointer_return)
-                            pointer_result_target = find_direct_assignment_target(qualified_start);
+                            pointer_result_target = find_direct_assignment_target(qualified_start, binding->return_pointer_type);
                         changed |= cast_import_call_arguments(call_start, *binding, true);
                     }
                     if (qualify_call) {

@@ -827,6 +827,38 @@ TEST(SourceMaterializationTextRewrite, AdaptsPointerArgumentsAtExactDirectCallsO
 }
 
 /// Keeps ordinary object-to-void pointer conversions implicit instead of adding casts to compatible calls.
+TEST(SourceMaterializationTextRewrite, AdaptsNativeCharacterPointerReturnWithoutSignature) {
+    std::string text = "char* __fastcall f() { return \"hello\"; }";
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_native_character_string_returns(text));
+    EXPECT_NE(text.find("const_cast<char*>(\"hello\")"), std::string::npos);
+    std::string scalar = "int4 f(char* p) { return 0; }";
+    EXPECT_FALSE(source::SourceTextRewriter::rewrite_native_character_string_returns(scalar));
+}
+
+TEST(SourceMaterializationTextRewrite, AdaptsExplicitPointerArgumentsAndPointerResults) {
+    std::string text = "void f(void_t* opaque) { undefined1** result; "
+                       "result = api::get((undefined1**)0x1234); api::callback(opaque); }";
+    core::SourceMaterializationImportedFunctionCall get;
+    get.call_name = "api::get";
+    get.exact_direct_call = true;
+    get.pointer_return = true;
+    get.return_pointer_type = "void_t**";
+    get.parameter_type_spellings = {"void_t**"};
+    get.pointer_parameters = {true};
+    get.typed_object_pointer_parameters = {true};
+    get.pointer_pointee_type_spellings = {"void_t*"};
+    core::SourceMaterializationImportedFunctionCall callback;
+    callback.call_name = "api::callback";
+    callback.exact_direct_call = true;
+    callback.parameter_type_spellings = {"code*"};
+    callback.pointer_parameters = {true};
+    callback.typed_object_pointer_parameters = {false};
+    const std::array bindings{get, callback};
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, bindings));
+    EXPECT_NE(text.find("reinterpret_cast<decltype(result)>(api::get(reinterpret_cast<void_t**>((undefined1**)0x1234)))"), std::string::npos) << text;
+    EXPECT_NE(text.find("api::callback(reinterpret_cast<code*>(opaque))"), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, KeepsStandardObjectToVoidPointerConversionImplicit) {
     std::string text = "void f() {\n"
                        "int8* object_address;\n"
