@@ -2310,6 +2310,31 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, RebuildsSourceMapsAndHighPcodeFromDura
     ASSERT_EQ(artifact.instruction_mappings.size(), 1U);
     ASSERT_EQ(artifact.local_symbol_bindings.size(), 1U);
     EXPECT_EQ(artifact.local_symbol_bindings.begin()->second.name, "result");
+    // A source-only rebuild must retain the exact CALL output storage and callee identity
+    // without restoring the debugger graph. Otherwise weak-void call adapters lose their evidence.
+    auto call_envelope = envelope;
+    auto& call_input = call_envelope.object().at("rpcBuildInput").object();
+    auto call = call_input.at("pcodeOperations").array().front();
+    call.object()["opcode"] = "CALL";
+    call.object()["callTargetSpace"] = "ram";
+    call.object()["callTargetAddress"] = "5368717312";
+    call_input["pcodeOperations"] = JsonValue::Array{std::move(call)};
+    const auto restored_call = source::GeneratedFunctionArtifactBuilder::restore_from_durable(
+        function, call_envelope, source::GeneratedFunctionArtifactBuildMode::source_text);
+    ASSERT_EQ(restored_call.pcode_provenance.size(), 1U);
+    const auto& operation = restored_call.pcode_provenance.front();
+    EXPECT_EQ(operation.opcode, "CALL");
+    ASSERT_TRUE(operation.call_target_address);
+    EXPECT_EQ(*operation.call_target_address, 5368717312ULL);
+    ASSERT_TRUE(operation.call_target_space);
+    EXPECT_EQ(*operation.call_target_space, "ram");
+    ASSERT_TRUE(operation.output_varnode);
+    EXPECT_EQ(*operation.output_varnode, 1U);
+    ASSERT_EQ(restored_call.varnode_provenance.size(), 2U);
+    EXPECT_EQ(restored_call.varnode_provenance.front().space, "register");
+    EXPECT_EQ(restored_call.varnode_provenance.front().size, 4U);
+    EXPECT_TRUE(restored_call.high_control_flow_blocks.empty());
+
     EXPECT_EQ(source_only.source, artifact.source);
     EXPECT_FALSE(source_only.high_pcode_complete);
     EXPECT_TRUE(source_only.high_pcode.empty());
