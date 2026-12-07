@@ -1537,11 +1537,22 @@ public:
             if (const auto* override = global_type_override_for(context, id, global_space, global_offset))
                 type_id = *override;
             const auto* declared_type = type_descriptor(context, type_id);
+            // A const-space address has pointer width, not object width. Only an exact RAM storage
+            // varnode can establish an untyped object's accessed extent.
             const auto global_size = declared_type != nullptr && declared_type->size != 0U
                                          ? declared_type->size
-                                         : varnode.size;
-            globals.try_emplace(id, GeneratedGlobalSymbol{id, name, std::move(type_id), std::string{global_space},
-                                                          global_offset, global_size, namespace_name});
+                                         : varnode.space == "ram" && varnode.offset == global_offset ? varnode.size : 0U;
+            auto [existing, inserted] = globals.try_emplace(
+                id, GeneratedGlobalSymbol{id, name, type_id, std::string{global_space},
+                                         global_offset, global_size, namespace_name});
+            if (!inserted && existing->second.type_id.empty() && !type_id.empty()) {
+                existing->second.type_id = type_id;
+                if (global_size != 0U)
+                    existing->second.size = global_size;
+            } else if (!inserted && existing->second.type_id.empty() && type_id.empty()) {
+                // Multiple exact-base native accesses may cover different subranges of the same object.
+                existing->second.size = std::max(existing->second.size, global_size);
+            }
             return qualified_name;
         };
         for (const auto& variable : function.variables)

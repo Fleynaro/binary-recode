@@ -500,10 +500,8 @@ public:
         std::vector<GlobalOwnerCursor> cursors;
         cursors.reserve(symbol_ids.size());
         for (const auto& symbol_id : symbol_ids) {
-            const auto address_marker = symbol_id.rfind(".0x");
-            if (!symbol_id.starts_with("global.") || address_marker == std::string::npos ||
-                address_marker <= std::string_view{"global."}.size() ||
-                !requested_global_ids.insert(symbol_id).second)
+            // Reverse dependency keys are canonical symbol identities, not necessarily synthetic addresses.
+            if (symbol_id.empty() || !requested_global_ids.insert(symbol_id).second)
                 continue;
             cursors.push_back(GlobalOwnerCursor{.symbol_id = symbol_id});
         }
@@ -570,7 +568,7 @@ public:
                 const auto already_typed = [&] {
                     return std::ranges::all_of(requested_global_ids, [&recovered](const auto& id) {
                         const auto found = recovered.find(id);
-                        return found != recovered.end() && !found->second.type_id.empty();
+                        return found != recovered.end() && !found->second.type_id.empty() && found->second.size != 0U;
                     });
                 };
                 if (already_typed())
@@ -627,6 +625,9 @@ public:
                         recovered.emplace(global->id, *global);
                     else if (existing->second.type_id.empty() && !global->type_id.empty())
                         existing->second = *global;
+                    else if (existing->second.space == global->space && existing->second.address == global->address &&
+                             existing->second.size == 0U && existing->second.type_id == global->type_id)
+                        existing->second.size = global->size;
                 }
                 if (owner_artifact_reads >= maximum_owner_artifact_reads)
                     break;

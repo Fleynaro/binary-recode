@@ -26,8 +26,10 @@ public:
                 current.size = recovered.size;
             return true;
         }
-        if (current.size == 0U && !current.type_id.empty() && current.type_id == recovered.type_id &&
-            recovered.size != 0U) {
+        // Untyped native RAM accesses still establish a storage extent. Do not require a type ID
+        // to retain that evidence, and never replace an explicit incompatible type's width.
+        if (current.size == 0U && recovered.size != 0U &&
+            (current.type_id.empty() || current.type_id == recovered.type_id)) {
             current.size = recovered.size;
             return true;
         }

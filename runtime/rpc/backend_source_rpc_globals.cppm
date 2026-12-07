@@ -2715,7 +2715,8 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
         const auto current = result.find(symbol_id);
         // An address lookup can find a project symbol whose identity and presentation are current while its type is
         // absent. Keep that row, but also consult bounded durable artifacts for type evidence used by decompilation.
-        if ((current == result.end() || current->second.type_id.empty()) && symbol_id.starts_with("global."))
+        if (current == result.end() ? symbol_id.starts_with("global.")
+                                    : current->second.type_id.empty() || current->second.size == 0U)
             unresolved_synthetic_ids.push_back(symbol_id);
     }
 
@@ -2902,14 +2903,14 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
         const auto retained_globals = context_.source_state.repository.generated_global_symbols();
         for (const auto& id : unresolved_synthetic_ids) {
             auto current = result.find(id);
-            if (current != result.end() && !current->second.type_id.empty())
+            if (current != result.end() && !current->second.type_id.empty() && current->second.size != 0U)
                 continue;
             if (retained_globals) {
                 const auto retained = retained_globals->symbols.find(id);
                 if (retained != retained_globals->symbols.end()) {
                     merge_cached_symbol(id, retained->second);
                     current = result.find(id);
-                    if (current != result.end() && !current->second.type_id.empty())
+                    if (current != result.end() && !current->second.type_id.empty() && current->second.size != 0U)
                         continue;
                 }
             }
@@ -2929,7 +2930,7 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
     unresolved_artifact_ids.reserve(unresolved_synthetic_ids.size());
     for (const auto& id : unresolved_synthetic_ids) {
         const auto current = result.find(id);
-        if (current == result.end() || current->second.type_id.empty())
+        if (current == result.end() || current->second.type_id.empty() || current->second.size == 0U)
             unresolved_artifact_ids.push_back(id);
     }
     if (unresolved_artifact_ids.empty())

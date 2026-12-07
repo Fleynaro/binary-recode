@@ -40,7 +40,16 @@ public:
                                                           size,
                                                           symbol.namespace_name,
                                                           symbol.namespace_id};
-            // A current project row is authoritative for an identity; cached artifact discoveries fill absent IDs.
+            // The current row owns the name and any explicit type, but an absent type/size is not
+            // evidence that the native object has no extent. Preserve compatible artifact facts.
+            if (const auto found = request.artifact_symbols.find(canonical.id);
+                found != request.artifact_symbols.end() && found->second.space == canonical.space &&
+                found->second.address == canonical.address) {
+                if (canonical.type_id.empty())
+                    canonical.type_id = found->second.type_id;
+                if (canonical.size == 0U && canonical.type_id == found->second.type_id)
+                    canonical.size = found->second.size;
+            }
             request.artifact_symbols.insert_or_assign(canonical.id, std::move(canonical));
         }
 
