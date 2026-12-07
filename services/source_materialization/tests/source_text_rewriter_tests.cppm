@@ -1100,6 +1100,20 @@ TEST(SourceMaterializationTextRewrite, RewritesReversedFixedUndefinedByteArrayPo
     EXPECT_NE(text.find("consume((re::array<undefined1, 32U>*) bytes.data())"), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, NormalizesReversedArrayPointersInsideCallbackTypeIds) {
+    std::string text =
+        "void f(void* target) { "
+        "auto callback = reinterpret_cast<int4 (*)(uint4,undefined1[32]*,::undefined1[16]**,uint8)>(target); "
+        "auto last = reinterpret_cast<int4 (*)(uint4,undefined1[32]*)>(target); "
+        "/* undefined1[32]* */ }";
+    ASSERT_TRUE(source::SourceTextRewriter::rewrite_fixed_undefined1_arrays(text, 4096U));
+    EXPECT_NE(text.find("int4 (*)(uint4,re::array<undefined1, 32U>*,::re::array<undefined1, 16U>**,uint8)"),
+              std::string::npos) << text;
+    EXPECT_NE(text.find("int4 (*)(uint4,re::array<undefined1, 32U>*)"), std::string::npos) << text;
+    EXPECT_NE(text.find("/* undefined1[32]* */"), std::string::npos) << text;
+    EXPECT_FALSE(source::SourceTextRewriter::rewrite_fixed_undefined1_arrays(text, 4096U));
+}
+
 TEST(SourceMaterializationTextRewrite, PreservesIndirectionInReversedPointerToArrayTypes) {
     std::string text = "void f(void* raw) { undefined1[16]** slot; "
                        "slot = (undefined1[16]* *)raw; consume((void*)slot); }";

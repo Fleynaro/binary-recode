@@ -3708,13 +3708,21 @@ public:
                     const auto pointer_depth = parse_pointer_depth(cursor);
                     if (pointer_depth == 0U)
                         return true;
-                    if (cursor == body.size() || body[cursor] != ')')
+                    // A reversed array-pointer type also appears as an abstract parameter in a function-pointer
+                    // cast, not just as a standalone C cast: R (*)(T, undefined1[N]*, U).
+                    // Require delimiters on both sides so a declarator with a name is handled by the other pass.
+                    if (cursor == body.size() ||
+                        (body[cursor] != ')' && body[cursor] != ',' && body[cursor] != '>'))
                         return true;
                     auto opening_paren = type_start;
+                    if (opening_paren >= 2U && body.substr(opening_paren - 2U, 2U) == "::")
+                        opening_paren -= 2U;
                     while (opening_paren > 0U &&
                            std::isspace(static_cast<unsigned char>(body[opening_paren - 1U])) != 0)
                         --opening_paren;
-                    if (opening_paren == 0U || body[opening_paren - 1U] != '(')
+                    if (opening_paren == 0U ||
+                        (body[opening_paren - 1U] != '(' && body[opening_paren - 1U] != ',' &&
+                         body[opening_paren - 1U] != '<'))
                         return true;
                     edits.push_back({body_start + type_start, body_start + cursor,
                                      "re::array<" + std::string{element_type} + ", " +
