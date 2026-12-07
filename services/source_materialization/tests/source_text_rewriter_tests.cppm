@@ -23,6 +23,40 @@ TEST(SourceMaterializationTextRewrite, RewritesStableNativeTypeIdsToSourceTypes)
     EXPECT_NE(text.find("/* type.pdb.primitive.void_pointer */"), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, AppliesNativeStrideAndAccessWidthToOpaquePointerExpressions) {
+    std::string text =
+        "void_t* copy(void_t* destination, void_t* source) {\n"
+        "    *destination = 0x14000c378;\n"
+        "    *(undefined4 *)(destination + 1) = value;\n"
+        "    destination[2] = value;\n"
+        "    // destination + 3; *destination\n"
+        "    const char* note = \"destination + 4\";\n"
+        "    return source;\n"
+        "}\n";
+    const std::vector<core::SourceMaterializationOpaquePointerFact> facts{
+        {"destination", 8U, 8U}, {"source", 8U, 8U}};
+
+    ASSERT_TRUE(source::SourceTextRewriter::rewrite_opaque_void_pointer_expressions(text, facts, 4096U));
+    EXPECT_NE(text.find("*reinterpret_cast<::undefined8*>(destination) = 0x14000c378;"), std::string::npos)
+        << text;
+    EXPECT_NE(text.find("*(undefined4 *)(reinterpret_cast<::undefined8*>(destination) + 1) = value;"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("reinterpret_cast<::undefined8*>(destination)[2] = value;"), std::string::npos)
+        << text;
+    EXPECT_NE(text.find("// destination + 3; *destination"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"destination + 4\""), std::string::npos) << text;
+    EXPECT_NE(text.find("return source;"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, LeavesOpaquePointerAccessesWithoutUniqueNativeWidthUntouched) {
+    std::string text = "void_t* get(void_t* value) { return *value; }";
+    const std::vector<core::SourceMaterializationOpaquePointerFact> facts{{"value", 0U, 0U}};
+
+    EXPECT_FALSE(source::SourceTextRewriter::rewrite_opaque_void_pointer_expressions(text, facts, 4096U));
+    EXPECT_EQ(text, "void_t* get(void_t* value) { return *value; }");
+}
+
 TEST(SourceMaterializationTextRewrite, EmitsInlineCastsForErasedCallsAndPreservesKnownFunctionPointers) {
     std::string text =
         "void f(int4 (__cdecl *typed_callback)(int4)) {\n"

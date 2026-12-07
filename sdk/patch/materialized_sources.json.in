@@ -2,5 +2,30 @@
   "mode": "all",
   "includeAllHeaders": true,
   "entryPoint": "",
-  "pathRules": []
+  "pathRules": [
+    {
+      "path": "asm",
+      "action": "include",
+      "extensions": [".asm", ".inc"]
+    },
+    {
+      "path": "functions",
+      "action": "include",
+      "extensions": [".cpp", ".h"]
+    },
+    {
+      "path": "types",
+      "action": "include",
+      "extensions": [".cpp", ".h"]
+    },
+    {
+      "path": "libs",
+      "action": "include",
+      "extensions": [".cpp", ".h"]
+    },
+    {
+      "path": "globals",
+      "action": "exclude"
+    }
+  ]
 }

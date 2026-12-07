@@ -2,6 +2,7 @@ module recode.runtime.rpc.service.backend_source_rpc;
 
 import std;
 import recode.runtime.source_materialization.providers;
+import recode.services.source_materialization.global_symbol_resolver;
 
 namespace recode::runtime::rpc::service {
 
@@ -2710,12 +2711,252 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
     auto result = std::move(resolved->symbols);
     std::vector<std::string> unresolved_synthetic_ids;
     unresolved_synthetic_ids.reserve(symbol_ids.size());
-    for (const auto& symbol_id : symbol_ids)
-        if (!result.contains(symbol_id) && symbol_id.starts_with("global."))
+    for (const auto& symbol_id : symbol_ids) {
+        const auto current = result.find(symbol_id);
+        // An address lookup can find a project symbol whose identity and presentation are current while its type is
+        // absent. Keep that row, but also consult bounded durable artifacts for type evidence used by decompilation.
+        if ((current == result.end() || current->second.type_id.empty()) && symbol_id.starts_with("global."))
             unresolved_synthetic_ids.push_back(symbol_id);
-    const auto artifact_globals = recover_global_symbols_from_durable_artifacts(query, unresolved_synthetic_ids);
-    for (const auto& [id, symbol] : artifact_globals)
-        result.try_emplace(id, symbol);
+    }
+
+    // A generated declaration can be fully published while the process-local generated-global snapshot is cold.
+    // In that case its current source-file linker row is a bounded durable identity record: use it before opening
+    // related function artifacts, and only accept an identity that still owns a generated declaration header.
+    if (context_.project_state.facade && !unresolved_synthetic_ids.empty()) {
+        telemetry::Span linkage_span{"source.global.linkage_identity_fallback", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "source"};
+        std::vector<std::string> address_global_ids;
+        address_global_ids.reserve(unresolved_synthetic_ids.size());
+        for (const auto& id : unresolved_synthetic_ids)
+            if (id.starts_with("global.") && id.find(".0x") != std::string::npos)
+                address_global_ids.push_back(id);
+        std::ranges::sort(address_global_ids);
+        address_global_ids.erase(std::unique(address_global_ids.begin(), address_global_ids.end()),
+                                 address_global_ids.end());
+        std::size_t linkage_row_count{};
+        std::size_t recovered_count{};
+        constexpr std::size_t linkage_batch_size{500U};
+        for (std::size_t offset{}; offset < address_global_ids.size(); offset += linkage_batch_size) {
+            const auto count = std::min(linkage_batch_size, address_global_ids.size() - offset);
+            const auto batch = std::span<const std::string>{address_global_ids}.subspan(offset, count);
+            const auto linkages = context_.project_state.facade->source_global_linkages(batch);
+            if (!linkages)
+                throw RpcError{-32001, "Unable to resolve generated global linker identities: " +
+                                           linkages.error().message};
+            linkage_row_count += linkages->size();
+            for (const auto& linkage : *linkages) {
+                if (linkage.diagnostic.size() != 0U || linkage.link_name.empty() || result.contains(linkage.global_id))
+                    continue;
+                constexpr std::string_view global_prefix{"global."};
+                const auto address_separator = linkage.global_id.find(".0x", global_prefix.size());
+                if (address_separator == std::string::npos || address_separator == global_prefix.size())
+                    continue;
+                const auto space = std::string_view{linkage.global_id}.substr(
+                    global_prefix.size(), address_separator - global_prefix.size());
+                const auto address_text = std::string_view{linkage.global_id}.substr(address_separator + 3U);
+                if (space.empty() || address_text.empty() || address_text.size() > 16U)
+                    continue;
+                std::uint64_t address{};
+                const auto parsed = std::from_chars(address_text.data(), address_text.data() + address_text.size(),
+                                                    address, 16);
+                if (parsed.ec != std::errc{} || parsed.ptr != address_text.data() + address_text.size())
+                    continue;
+                const auto declaration_owner = query->generated_source_file_for_member(
+                    core::GeneratedSourceEntityKind::global, linkage.global_id,
+                    core::GeneratedSourceEntityRole::declaration);
+                if (!declaration_owner)
+                    throw RpcError{-32001, "Unable to resolve generated global declaration ownership: " +
+                                               declaration_owner.error().message};
+                if (!declaration_owner->has_value())
+                    continue;
+                result.try_emplace(linkage.global_id,
+                                   GeneratedGlobalSymbol{linkage.global_id, linkage.qualified_name, {},
+                                                         std::string{space}, address, 0U, {}, {}});
+                if (result.contains(linkage.global_id))
+                    ++recovered_count;
+            }
+        }
+        linkage_span.attribute("recode.source.global.linkage_requested_count",
+                               static_cast<std::int64_t>(address_global_ids.size()));
+        linkage_span.attribute("recode.source.global.linkage_row_count",
+                               static_cast<std::int64_t>(linkage_row_count));
+        linkage_span.attribute("recode.source.global.linkage_recovered_count",
+                               static_cast<std::int64_t>(recovered_count));
+        linkage_span.result(recovered_count != 0U ? "current_linkage_recovered" : "no_current_linkage");
+    }
+
+    // Generated linker identities preserve the exact address/name of prior declarations, while the indexed
+    // project DataObject owns the current type and storage width. Consult those bounded exact roots before opening
+    // function artifacts; ordinary symbol rows do not carry DataObject type facts.
+    using GlobalAddressKey = std::pair<std::string, std::uint64_t>;
+    std::map<GlobalAddressKey, std::vector<std::string>> unresolved_ids_by_address;
+    for (const auto& id : unresolved_synthetic_ids) {
+        const auto current = result.find(id);
+        if (current == result.end() || !current->second.type_id.empty() || current->second.space.empty())
+            continue;
+        unresolved_ids_by_address[{current->second.space, current->second.address}].push_back(id);
+    }
+    if (!unresolved_ids_by_address.empty()) {
+        telemetry::Span data_object_span{"source.global.data_object_type_fallback", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "source"};
+        std::vector<core::Address> addresses;
+        addresses.reserve(unresolved_ids_by_address.size());
+        for (const auto& [key, ids] : unresolved_ids_by_address) {
+            static_cast<void>(ids);
+            addresses.emplace_back(core::AddressSpaceId{key.first}, key.second);
+        }
+        data_object_span.attribute("recode.source.global.data_object.requested_symbol_count",
+                                   static_cast<std::int64_t>(unresolved_synthetic_ids.size()));
+        data_object_span.attribute("recode.source.global.data_object.address_count",
+                                   static_cast<std::int64_t>(addresses.size()));
+        recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query};
+        std::vector<core::DataObject> selected_roots;
+        selected_roots.reserve(addresses.size());
+        constexpr std::size_t address_batch_size{128U};
+        for (std::size_t offset{}; offset < addresses.size(); offset += address_batch_size) {
+            const auto count = std::min(address_batch_size, addresses.size() - offset);
+            const auto roots = project_provider.data_objects_starting_at(
+                std::span<const core::Address>{addresses}.subspan(offset, count), true);
+            if (!roots)
+                throw RpcError{-32001, "Unable to resolve generated global data-object types: " +
+                                           roots.error().message};
+            for (const auto& object : *roots) {
+                if (object.selection != core::CandidateSelectionState::selected ||
+                    object.type_state != core::FactState::present || !object.type ||
+                    !unresolved_ids_by_address.contains(
+                        {std::string{object.range.start.space.name()}, object.range.start.offset}))
+                    continue;
+                selected_roots.push_back(object);
+            }
+        }
+        std::vector<std::string> data_type_ids;
+        data_type_ids.reserve(selected_roots.size());
+        for (const auto& object : selected_roots)
+            if (std::ranges::find(data_type_ids, object.type.value()) == data_type_ids.end())
+                data_type_ids.push_back(object.type.value());
+        std::unordered_map<std::string, std::uint32_t> data_type_sizes;
+        if (!data_type_ids.empty()) {
+            const auto sizes = project_provider.data_type_sizes_checked(data_type_ids);
+            if (!sizes)
+                throw RpcError{-32001, "Unable to resolve generated global data-object type sizes: " +
+                                           sizes.error().message};
+            data_type_sizes.reserve(sizes->size());
+            for (const auto& size : *sizes)
+                data_type_sizes.insert_or_assign(
+                    size.type_id,
+                    static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                        size.size, std::numeric_limits<std::uint32_t>::max())));
+        }
+        std::size_t recovered_data_object_types{};
+        for (const auto& object : selected_roots) {
+            const GlobalAddressKey key{std::string{object.range.start.space.name()}, object.range.start.offset};
+            const auto ids = unresolved_ids_by_address.find(key);
+            if (ids == unresolved_ids_by_address.end())
+                continue;
+            const auto size = data_type_sizes.find(object.type.value());
+            const auto declared_size = size == data_type_sizes.end() ? 0U : size->second;
+            for (const auto& id : ids->second) {
+                const auto current = result.find(id);
+                if (current != result.end() &&
+                    recode::services::source_materialization::GlobalSymbolResolver::merge_data_object_type_evidence(
+                        current->second, object, declared_size))
+                    ++recovered_data_object_types;
+            }
+        }
+        data_object_span.attribute("recode.source.global.data_object.selected_root_count",
+                                   static_cast<std::int64_t>(selected_roots.size()));
+        data_object_span.attribute("recode.source.global.data_object.type_id_count",
+                                   static_cast<std::int64_t>(data_type_ids.size()));
+        data_object_span.attribute("recode.source.global.data_object.recovered_type_count",
+                                   static_cast<std::int64_t>(recovered_data_object_types));
+        data_object_span.result(recovered_data_object_types != 0U ? "types_recovered"
+                                                                  : selected_roots.empty() ? "no_typed_roots"
+                                                                                           : "no_type_merge");
+    }
+
+    std::size_t cache_type_recovered_count{};
+    std::size_t cache_identity_recovered_count{};
+    if (!unresolved_synthetic_ids.empty()) {
+        telemetry::Span cache_span{"source.global.artifact_type_cache_fallback", telemetry::current_operation_id(),
+                                   telemetry::SpanKind::internal, "source"};
+        cache_span.attribute("recode.source.global.type_cache.requested_count",
+                             static_cast<std::int64_t>(unresolved_synthetic_ids.size()));
+        const auto merge_cached_symbol = [&](const std::string& id,
+                                             const GeneratedGlobalSymbol& cached_symbol) {
+            if (cached_symbol.id != id)
+                return;
+            const auto current = result.find(id);
+            if (current == result.end()) {
+                result.emplace(std::string{id}, cached_symbol);
+                ++cache_identity_recovered_count;
+                if (!cached_symbol.type_id.empty())
+                    ++cache_type_recovered_count;
+                return;
+            }
+            if (recode::services::source_materialization::GlobalSymbolResolver::merge_missing_type_evidence(
+                    current->second, cached_symbol))
+                ++cache_type_recovered_count;
+        };
+        const auto retained_globals = context_.source_state.repository.generated_global_symbols();
+        for (const auto& id : unresolved_synthetic_ids) {
+            auto current = result.find(id);
+            if (current != result.end() && !current->second.type_id.empty())
+                continue;
+            if (retained_globals) {
+                const auto retained = retained_globals->symbols.find(id);
+                if (retained != retained_globals->symbols.end()) {
+                    merge_cached_symbol(id, retained->second);
+                    current = result.find(id);
+                    if (current != result.end() && !current->second.type_id.empty())
+                        continue;
+                }
+            }
+            if (const auto cached = context_.source_state.repository.find_cached_global_symbol(id); cached)
+                merge_cached_symbol(id, *cached);
+        }
+        cache_span.attribute("recode.source.global.type_cache.recovered_type_count",
+                             static_cast<std::int64_t>(cache_type_recovered_count));
+        cache_span.attribute("recode.source.global.type_cache.recovered_identity_count",
+                             static_cast<std::int64_t>(cache_identity_recovered_count));
+        cache_span.result(cache_type_recovered_count != 0U ? "types_recovered"
+                                                           : cache_identity_recovered_count != 0U ? "identities_recovered"
+                                                                                                 : "no_cache_facts");
+    }
+
+    std::vector<std::string> unresolved_artifact_ids;
+    unresolved_artifact_ids.reserve(unresolved_synthetic_ids.size());
+    for (const auto& id : unresolved_synthetic_ids) {
+        const auto current = result.find(id);
+        if (current == result.end() || current->second.type_id.empty())
+            unresolved_artifact_ids.push_back(id);
+    }
+    if (unresolved_artifact_ids.empty())
+        return result;
+    telemetry::Span artifact_type_span{"source.global.artifact_type_fallback", telemetry::current_operation_id(),
+                                       telemetry::SpanKind::internal, "source"};
+    artifact_type_span.attribute("recode.source.global.type_fallback.requested_count",
+                                 static_cast<std::int64_t>(unresolved_artifact_ids.size()));
+    const auto artifact_globals = recover_global_symbols_from_durable_artifacts(query, unresolved_artifact_ids);
+    std::size_t recovered_type_count{};
+    std::size_t recovered_identity_count{};
+    for (const auto& [id, symbol] : artifact_globals) {
+        const auto current = result.find(id);
+        if (current == result.end()) {
+            result.emplace(id, symbol);
+            ++recovered_identity_count;
+            continue;
+        }
+        if (recode::services::source_materialization::GlobalSymbolResolver::merge_missing_type_evidence(
+                current->second, symbol))
+            ++recovered_type_count;
+    }
+    artifact_type_span.attribute("recode.source.global.type_fallback.recovered_type_count",
+                                 static_cast<std::int64_t>(recovered_type_count));
+    artifact_type_span.attribute("recode.source.global.type_fallback.recovered_identity_count",
+                                 static_cast<std::int64_t>(recovered_identity_count));
+    artifact_type_span.result(recovered_type_count != 0U ? "types_recovered"
+                                                         : recovered_identity_count != 0U ? "identities_recovered"
+                                                                                         : "no_artifact_facts");
     return result;
 }
 

@@ -12,6 +12,50 @@ namespace core = recode::core;
 /// Resolves only the requested global identities and the exact synthetic addresses they encode.
 class GlobalSymbolResolver final {
 public:
+    /// Copies only missing type facts from a matching durable artifact into a current project symbol.
+    /// @param current Canonical project symbol whose current name, address, and namespace must remain authoritative.
+    /// @param recovered Exact-identity artifact fact that may carry a more useful type and object width.
+    /// @return True when a type or compatible width was recovered.
+    [[nodiscard]] static bool merge_missing_type_evidence(core::GeneratedGlobalSymbol& current,
+                                                          const core::GeneratedGlobalSymbol& recovered) {
+        if (current.id != recovered.id || current.space != recovered.space || current.address != recovered.address)
+            return false;
+        if (current.type_id.empty() && !recovered.type_id.empty()) {
+            current.type_id = recovered.type_id;
+            if (recovered.size != 0U)
+                current.size = recovered.size;
+            return true;
+        }
+        if (current.size == 0U && !current.type_id.empty() && current.type_id == recovered.type_id &&
+            recovered.size != 0U) {
+            current.size = recovered.size;
+            return true;
+        }
+        return false;
+    }
+
+    /// Copies a selected DataObject's declared type onto the generated global at its exact root address.
+    /// The project symbol remains authoritative for identity and display; data objects supply missing type/width only.
+    [[nodiscard]] static bool merge_data_object_type_evidence(core::GeneratedGlobalSymbol& current,
+                                                              const core::DataObject& object,
+                                                              std::uint32_t declared_size = 0U) {
+        if (object.selection != core::CandidateSelectionState::selected ||
+            object.type_state != core::FactState::present || !object.type ||
+            current.space != object.range.start.space.name() || current.address != object.range.start.offset ||
+            object.range.end.space != object.range.start.space ||
+            object.range.end.offset < object.range.start.offset)
+            return false;
+        if (declared_size == 0U) {
+            const auto extent = object.range.end.offset - object.range.start.offset + 1U;
+            if (extent <= std::numeric_limits<std::uint32_t>::max())
+                declared_size = static_cast<std::uint32_t>(extent);
+        }
+        const core::GeneratedGlobalSymbol recovered{current.id, current.name, object.type.value(), current.space,
+                                                    current.address, declared_size, current.namespace_name,
+                                                    current.namespace_id};
+        return merge_missing_type_evidence(current, recovered);
+    }
+
     /// Resolves direct identities, synthetic address identities, and bounded selected type sizes.
     [[nodiscard]] static core::Result<core::SourceMaterializationGlobalSymbolIdentityResolution>
     resolve(const core::SourceMaterializationGlobalSymbolIdentityResolutionRequest& request) {

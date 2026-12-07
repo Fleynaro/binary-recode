@@ -78,7 +78,11 @@ TEST(RuntimePatchArtifact, InitializesReadOnlySourceExecutableBuildAndBatchScrip
         EXPECT_NE(config_text.find("\"includeAllHeaders\": true"), std::string::npos) << config_text;
         EXPECT_NE(config_text.find("\"entryPoint\": \"\""), std::string::npos) << config_text;
         EXPECT_NE(config_text.find("\"pathRules\": ["), std::string::npos) << config_text;
-        EXPECT_NE(config_text.find("\"pathRules\": []"), std::string::npos) << config_text;
+        EXPECT_NE(config_text.find("\"path\": \"asm\""), std::string::npos) << config_text;
+        EXPECT_NE(config_text.find("\"path\": \"functions\""), std::string::npos) << config_text;
+        EXPECT_NE(config_text.find("\"path\": \"types\""), std::string::npos) << config_text;
+        EXPECT_NE(config_text.find("\"path\": \"libs\""), std::string::npos) << config_text;
+        EXPECT_NE(config_text.find("\"path\": \"globals\""), std::string::npos) << config_text;
         const std::string user_config{
             "{\n  \"mode\": \"types\",\n  \"includeAllHeaders\": true,\n  \"pathRules\": []\n}\n"};
         std::ofstream config_output{selection_config_path, std::ios::binary | std::ios::trunc};
@@ -96,6 +100,10 @@ TEST(RuntimePatchArtifact, InitializesReadOnlySourceExecutableBuildAndBatchScrip
     EXPECT_NE(target_text.find("^(all|types|selected)$"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("pathRules"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("types/*.h"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("types/*.cpp"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("libs/*.cpp"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("RECODE_MATERIALIZED_TYPE_DEFINITION_SOURCES"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("RECODE_MATERIALIZED_LIBRARY_SOURCES"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("materialized-${category}-headers"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("functions/*.h"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("ReCodeMaterializedHeaders"), std::string::npos) << target_text;

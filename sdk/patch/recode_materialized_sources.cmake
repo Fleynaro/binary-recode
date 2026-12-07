@@ -1,4 +1,6 @@
-# Builds the read-only materialized source tree according to build/materialized_sources.json.
+# Purpose: Select and compile the generated program from its materialized-source manifest. The selector owns the
+# boundary between recovered functions, type and library support, PE-section MASM, and intentionally omitted globals;
+# it also compiles each selected header independently so missing declarations and include paths surface as diagnostics.
 if(NOT RECODE_BUILD_READONLY_SOURCES_ONLY)
     message(FATAL_ERROR "Configure this target through build_materialized_sources.bat.")
 endif()
@@ -76,16 +78,16 @@ if(EXISTS "${RECODE_MATERIALIZED_CONFIG}")
                 endif()
                 string(JSON rule_extensions_count LENGTH "${RECODE_MATERIALIZED_CONFIG_JSON}"
                     pathRules ${rule_index} extensions)
-                if(rule_extensions_count LESS 1 OR rule_extensions_count GREATER 3)
-                    message(FATAL_ERROR "A pathRules extensions array must contain one to three supported extensions.")
+                if(rule_extensions_count LESS 1 OR rule_extensions_count GREATER 4)
+                    message(FATAL_ERROR "A pathRules extensions array must contain one to four supported extensions.")
                 endif()
                 math(EXPR last_extension_index "${rule_extensions_count} - 1")
                 foreach(extension_index RANGE 0 ${last_extension_index})
                     string(JSON rule_extension ERROR_VARIABLE rule_extension_error
                         GET "${RECODE_MATERIALIZED_CONFIG_JSON}" pathRules ${rule_index} extensions ${extension_index})
                     if(NOT rule_extension_error STREQUAL "NOTFOUND" OR
-                        NOT rule_extension MATCHES "^\\.(h|cpp|asm)$")
-                        message(FATAL_ERROR "pathRules extensions support only .h, .cpp, and .asm.")
+                        NOT rule_extension MATCHES "^\\.(h|cpp|asm|inc)$")
+                        message(FATAL_ERROR "pathRules extensions support only .h, .cpp, .asm, and .inc.")
                     endif()
                 endforeach()
             endif()
@@ -273,6 +275,12 @@ file(GLOB_RECURSE RECODE_MATERIALIZED_FUNCTION_CANDIDATES CONFIGURE_DEPENDS LIST
     "${RECODE_MATERIALIZED_ROOT}/functions/*.cpp"
     "${RECODE_MATERIALIZED_ROOT}/classes/*.cpp"
 )
+file(GLOB_RECURSE RECODE_MATERIALIZED_TYPE_DEFINITION_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+    "${RECODE_MATERIALIZED_ROOT}/types/*.cpp"
+)
+file(GLOB_RECURSE RECODE_MATERIALIZED_LIBRARY_SOURCE_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+    "${RECODE_MATERIALIZED_ROOT}/libs/*.cpp"
+)
 file(GLOB RECODE_MATERIALIZED_AGGREGATE_FUNCTION_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
     "${RECODE_MATERIALIZED_ROOT}/functions.cpp"
 )
@@ -302,6 +310,9 @@ file(GLOB_RECURSE RECODE_MATERIALIZED_ASM_CANDIDATES CONFIGURE_DEPENDS LIST_DIRE
     "${RECODE_MATERIALIZED_ROOT}/globals/*.asm"
     "${RECODE_MATERIALIZED_ROOT}/types/*.asm"
 )
+file(GLOB_RECURSE RECODE_MATERIALIZED_ASM_INCLUDE_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+    "${RECODE_MATERIALIZED_ROOT}/asm/*.inc"
+)
 file(GLOB_RECURSE RECODE_MATERIALIZED_MASM_INCLUDE_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
     "${RECODE_MATERIALIZED_ROOT}/*.inc"
 )
@@ -320,6 +331,42 @@ foreach(function_source IN LISTS RECODE_MATERIALIZED_FUNCTION_CANDIDATES)
         if(source_selected)
             list(APPEND RECODE_MATERIALIZED_FUNCTION_SOURCES "${function_source}")
         endif()
+    endif()
+endforeach()
+
+# MASM include files are selected manifest inputs and project-visible dependencies, never standalone compiler units.
+set(RECODE_MATERIALIZED_ASM_INCLUDE_SOURCES)
+foreach(asm_include IN LISTS RECODE_MATERIALIZED_ASM_INCLUDE_CANDIDATES)
+    file(RELATIVE_PATH asm_include_relative_path "${RECODE_MATERIALIZED_ROOT}" "${asm_include}")
+    file(TO_CMAKE_PATH "${asm_include_relative_path}" asm_include_relative_path)
+    if(NOT asm_include_relative_path MATCHES "(^|/)build/")
+        recode_materialized_is_selected("${asm_include_relative_path}" FALSE asm_include_selected)
+        if(asm_include_selected)
+            set_source_files_properties("${asm_include}" PROPERTIES HEADER_FILE_ONLY TRUE)
+            list(APPEND RECODE_MATERIALIZED_ASM_INCLUDE_SOURCES "${asm_include}")
+        endif()
+    endif()
+endforeach()
+
+set(RECODE_MATERIALIZED_TYPE_DEFINITION_SOURCES)
+foreach(type_definition IN LISTS RECODE_MATERIALIZED_TYPE_DEFINITION_CANDIDATES)
+    file(RELATIVE_PATH type_definition_relative_path "${RECODE_MATERIALIZED_ROOT}" "${type_definition}")
+    file(TO_CMAKE_PATH "${type_definition_relative_path}" type_definition_relative_path)
+    # Type implementations are part of the recovered program in all mode, while types-only mode remains declaration-only.
+    recode_materialized_is_selected("${type_definition_relative_path}" FALSE type_definition_selected)
+    if(type_definition_selected)
+        list(APPEND RECODE_MATERIALIZED_TYPE_DEFINITION_SOURCES "${type_definition}")
+    endif()
+endforeach()
+
+set(RECODE_MATERIALIZED_LIBRARY_SOURCES)
+foreach(library_source IN LISTS RECODE_MATERIALIZED_LIBRARY_SOURCE_CANDIDATES)
+    file(RELATIVE_PATH library_relative_path "${RECODE_MATERIALIZED_ROOT}" "${library_source}")
+    file(TO_CMAKE_PATH "${library_relative_path}" library_relative_path)
+    # Project-local support implementations must link with recovered functions and their declarations.
+    recode_materialized_is_selected("${library_relative_path}" FALSE library_source_selected)
+    if(library_source_selected)
+        list(APPEND RECODE_MATERIALIZED_LIBRARY_SOURCES "${library_source}")
     endif()
 endforeach()
 
@@ -442,22 +489,26 @@ set(RECODE_MATERIALIZED_HEADER_SOURCES
 set(RECODE_MATERIALIZED_FILE_COUNT 0)
 foreach(selected_sources
     RECODE_MATERIALIZED_FUNCTION_SOURCES
+    RECODE_MATERIALIZED_TYPE_DEFINITION_SOURCES
+    RECODE_MATERIALIZED_LIBRARY_SOURCES
     RECODE_MATERIALIZED_HEADER_SOURCES
     RECODE_MATERIALIZED_ASM_SOURCES
+    RECODE_MATERIALIZED_ASM_INCLUDE_SOURCES
 )
     list(LENGTH ${selected_sources} selected_source_count)
     math(EXPR RECODE_MATERIALIZED_FILE_COUNT
         "${RECODE_MATERIALIZED_FILE_COUNT} + ${selected_source_count}")
 endforeach()
 if(RECODE_MATERIALIZED_FILE_COUNT EQUAL 0)
-    message(FATAL_ERROR "The configured materialized-source selection contains no read-only .h, .cpp, or .asm files.")
+    message(FATAL_ERROR "The configured materialized-source selection contains no read-only .h, .cpp, .asm, or .inc files.")
 endif()
 
 message(STATUS
-    "Selected ${RECODE_MATERIALIZED_FILE_COUNT} read-only .h/.cpp/.asm files for ${RECODE_MATERIALIZED_MODE} mode.")
+    "Selected ${RECODE_MATERIALIZED_FILE_COUNT} read-only .h/.cpp/.asm/.inc files for ${RECODE_MATERIALIZED_MODE} mode.")
 
 set(RECODE_MATERIALIZED_HAS_CXX_SOURCES FALSE)
-if(RECODE_MATERIALIZED_FUNCTION_SOURCES OR RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES OR
+if(RECODE_MATERIALIZED_FUNCTION_SOURCES OR RECODE_MATERIALIZED_TYPE_DEFINITION_SOURCES OR
+    RECODE_MATERIALIZED_LIBRARY_SOURCES OR RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES OR
     RECODE_MATERIALIZED_HEADER_SOURCES)
     set(RECODE_MATERIALIZED_HAS_CXX_SOURCES TRUE)
 endif()
@@ -508,8 +559,11 @@ endif()
 
 add_executable(ReCodeMaterializedSources
     ${RECODE_MATERIALIZED_FUNCTION_SOURCES}
+    ${RECODE_MATERIALIZED_TYPE_DEFINITION_SOURCES}
+    ${RECODE_MATERIALIZED_LIBRARY_SOURCES}
     ${RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES}
     ${RECODE_MATERIALIZED_ASM_SOURCES}
+    ${RECODE_MATERIALIZED_ASM_INCLUDE_SOURCES}
     ${RECODE_MATERIALIZED_HEADER_SOURCES}
     ${RECODE_MATERIALIZED_EXTRA_ENTRY_SOURCES}
 )
@@ -555,6 +609,8 @@ if(RECODE_RUNNABLE_ENTRY_SOURCE)
     endif()
     add_executable(ReCodeRunnableSources EXCLUDE_FROM_ALL
         ${RECODE_MATERIALIZED_FUNCTION_SOURCES}
+        ${RECODE_MATERIALIZED_TYPE_DEFINITION_SOURCES}
+        ${RECODE_MATERIALIZED_LIBRARY_SOURCES}
         ${RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES}
         ${RECODE_MATERIALIZED_ASM_SOURCES}
         ${RECODE_MATERIALIZED_HEADER_SOURCES}

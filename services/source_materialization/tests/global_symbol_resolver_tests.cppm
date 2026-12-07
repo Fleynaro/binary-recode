@@ -116,6 +116,52 @@ TEST(GlobalSymbolResolver, RejectsExpandedLookupBudgetsBeforeCallingTheProvider)
     EXPECT_FALSE(invoked);
 }
 
+TEST(GlobalSymbolResolver, MergesArtifactTypeEvidenceWithoutReplacingCurrentProjectPresentation) {
+    core::GeneratedGlobalSymbol current{"global.ram.0x1000", "current_name", {}, "ram", 0x1000U, 1U, "current_ns"};
+    const core::GeneratedGlobalSymbol recovered{"global.ram.0x1000", "artifact_name", "type.undefined4", "ram",
+                                                  0x1000U, 4U, "artifact_ns"};
+
+    EXPECT_TRUE(GlobalSymbolResolver::merge_missing_type_evidence(current, recovered));
+    EXPECT_EQ(current.name, "current_name");
+    EXPECT_EQ(current.namespace_name, "current_ns");
+    EXPECT_EQ(current.type_id, "type.undefined4");
+    EXPECT_EQ(current.size, 4U);
+    EXPECT_FALSE(GlobalSymbolResolver::merge_missing_type_evidence(current, recovered));
+}
+
+TEST(GlobalSymbolResolver, MergesOnlySelectedExactRootDataObjectTypeEvidence) {
+    core::GeneratedGlobalSymbol current{"global.ram.0x1000", "current_name", {}, "ram", 0x1000U, 1U,
+                                         "current_ns"};
+    core::DataObject object;
+    object.id = core::EntityId{"Data:root"};
+    object.range = {core::Address{core::AddressSpaceId{"ram"}, 0x1000U},
+                    core::Address{core::AddressSpaceId{"ram"}, 0x1003U}};
+    object.type_state = core::FactState::present;
+    object.type = core::DataTypeId{"type.undefined4"};
+    object.selection = core::CandidateSelectionState::selected;
+
+    EXPECT_TRUE(GlobalSymbolResolver::merge_data_object_type_evidence(current, object, 4U));
+    EXPECT_EQ(current.name, "current_name");
+    EXPECT_EQ(current.namespace_name, "current_ns");
+    EXPECT_EQ(current.type_id, "type.undefined4");
+    EXPECT_EQ(current.size, 4U);
+    EXPECT_FALSE(GlobalSymbolResolver::merge_data_object_type_evidence(current, object, 4U));
+
+    core::GeneratedGlobalSymbol unmatched{"global.ram.0x2000", "other", {}, "ram", 0x2000U, 0U, {}};
+    EXPECT_FALSE(GlobalSymbolResolver::merge_data_object_type_evidence(unmatched, object, 4U));
+    EXPECT_TRUE(unmatched.type_id.empty());
+}
+
+TEST(GlobalSymbolResolver, RejectsArtifactTypeEvidenceForDifferentGlobalIdentityOrAddress) {
+    core::GeneratedGlobalSymbol current{"global.ram.0x1000", "current_name", {}, "ram", 0x1000U, 1U, {}};
+    const core::GeneratedGlobalSymbol recovered{"global.ram.0x2000", "artifact_name", "type.undefined4", "ram",
+                                                  0x2000U, 4U, {}};
+
+    EXPECT_FALSE(GlobalSymbolResolver::merge_missing_type_evidence(current, recovered));
+    EXPECT_TRUE(current.type_id.empty());
+    EXPECT_EQ(current.size, 1U);
+}
+
 TEST(GlobalSymbolResolver, OmitsCodeLabelsThatAliasExactFunctionEntries) {
     const std::vector<std::string> requested{"label.function-entry", "label.data-address"};
     std::size_t function_lookup_count{};

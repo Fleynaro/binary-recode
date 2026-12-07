@@ -53,6 +53,53 @@ TEST(SourceMaterializationHighPcode, ProjectsStableValueLabelsUsesAndOperationDi
     EXPECT_EQ(projected->operations[1].display, "CALL vn.99");
 }
 
+TEST(SourceMaterializationHighPcode, CollectsOnlyUniformNamedPointerStrideAndDirectAccessFacts) {
+    core::Decompilation decompilation;
+    decompilation.varnode_provenance = {
+        {.create_index = 1U, .space = "register", .size = 8U, .high_variable_name = "buffer"},
+        {.create_index = 2U, .space = "const", .offset = 1U, .size = 8U},
+        {.create_index = 3U, .space = "const", .offset = 8U, .size = 8U},
+        {.create_index = 4U, .space = "const", .offset = 0U, .size = 8U},
+        {.create_index = 5U, .space = "unique", .size = 8U},
+    };
+    decompilation.pcode_provenance = {
+        {.sequence = 1U, .opcode = "+", .output_varnode = 6U, .input_varnodes = {1U, 2U, 3U}},
+        {.sequence = 2U, .opcode = "store", .input_varnodes = {4U, 1U, 5U}},
+    };
+
+    const auto facts = core::source_materialization_opaque_pointer_facts(decompilation);
+
+    ASSERT_EQ(facts.size(), 1U);
+    EXPECT_EQ(facts.front().name, "buffer");
+    EXPECT_EQ(facts.front().pointer_stride, 8U);
+    EXPECT_EQ(facts.front().direct_access_width, 8U);
+}
+
+TEST(SourceMaterializationHighPcode, ClearsConflictingPointerStrideAndDirectAccessWidths) {
+    core::Decompilation decompilation;
+    decompilation.varnode_provenance = {
+        {.create_index = 1U, .space = "register", .size = 8U, .high_variable_name = "buffer"},
+        {.create_index = 2U, .space = "const", .offset = 1U, .size = 8U},
+        {.create_index = 3U, .space = "const", .offset = 4U, .size = 8U},
+        {.create_index = 4U, .space = "const", .offset = 8U, .size = 8U},
+        {.create_index = 5U, .space = "const", .offset = 0U, .size = 8U},
+        {.create_index = 6U, .space = "unique", .size = 4U},
+        {.create_index = 7U, .space = "unique", .size = 8U},
+    };
+    decompilation.pcode_provenance = {
+        {.sequence = 1U, .opcode = "+", .output_varnode = 8U, .input_varnodes = {1U, 2U, 3U}},
+        {.sequence = 2U, .opcode = "+", .output_varnode = 9U, .input_varnodes = {1U, 2U, 4U}},
+        {.sequence = 3U, .opcode = "store", .input_varnodes = {5U, 1U, 6U}},
+        {.sequence = 4U, .opcode = "store", .input_varnodes = {5U, 1U, 7U}},
+    };
+
+    const auto facts = core::source_materialization_opaque_pointer_facts(decompilation);
+
+    ASSERT_EQ(facts.size(), 1U);
+    EXPECT_EQ(facts.front().pointer_stride, 0U);
+    EXPECT_EQ(facts.front().direct_access_width, 0U);
+}
+
 TEST(SourceMaterializationHighPcode, EnforcesInputAndRelationshipBudgets) {
     core::Decompilation decompilation;
     decompilation.varnode_provenance.push_back({.create_index = 1U, .space = "unique"});

@@ -68,11 +68,19 @@ namespace {
                 if (end > cursor + (has_import_prefix ? prefix.size() : 0U)) {
                     bool is_call = call < source.size() && source[call] == '(';
                     if (!is_call && call < source.size() && source[call] == ')') {
-                        while (call < source.size() && source[call] == ')')
-                            ++call;
-                        while (call < source.size() && std::isspace(static_cast<unsigned char>(source[call])) != 0)
-                            ++call;
-                        is_call = call < source.size() && source[call] == '(';
+                        auto wrapped_call = call;
+                        for (;;) {
+                            while (wrapped_call < source.size() &&
+                                   std::isspace(static_cast<unsigned char>(source[wrapped_call])) != 0)
+                                ++wrapped_call;
+                            if (wrapped_call >= source.size() || source[wrapped_call] != ')')
+                                break;
+                            ++wrapped_call;
+                        }
+                        while (wrapped_call < source.size() &&
+                               std::isspace(static_cast<unsigned char>(source[wrapped_call])) != 0)
+                            ++wrapped_call;
+                        is_call = wrapped_call > call && wrapped_call < source.size() && source[wrapped_call] == '(';
                     }
                 if (is_call) {
                     const auto name_start = cursor + (has_import_prefix ? prefix.size() : 0U);
@@ -751,6 +759,8 @@ BackendSourceRpcService::generated_function_artifact(
     };
     telemetry::Span global_context_span{"source.function.global_context", telemetry::current_operation_id(),
                                         telemetry::SpanKind::internal, "source"};
+    global_context_span.attribute("recode.function.id", function.key.entity.value());
+    global_context_span.attribute("recode.function.entry_address", core::format_address(function.key.entry));
     const auto global_address_index_started = std::chrono::steady_clock::now();
     std::vector<std::uint64_t> global_address_offsets;
     std::vector<std::uint64_t> constant_address_candidates;
@@ -770,6 +780,27 @@ BackendSourceRpcService::generated_function_artifact(
         std::unique(constant_address_candidates.begin(), constant_address_candidates.end()),
         constant_address_candidates.end());
     constexpr auto maximum_global_symbol_ranges = core::contracts::maximum_project_model_symbol_address_ranges;
+    constexpr std::size_t maximum_native_global_source_bytes{64U * 1024U * 1024U};
+    const auto native_global_references =
+        ::recode::services::source_materialization::SourceTextRewriter::collect_native_address_global_references(
+            result->c_source, maximum_native_global_source_bytes, maximum_global_symbol_ranges);
+    global_context_span.attribute("recode.source.function.native_global_reference_count",
+                                  static_cast<std::int64_t>(native_global_references.size()));
+    std::size_t added_native_global_addresses{};
+    for (const auto& [unused_name, address] : native_global_references) {
+        static_cast<void>(unused_name);
+        if (std::ranges::binary_search(global_address_offsets, address))
+            continue;
+        if (global_address_offsets.size() >= maximum_global_symbol_ranges)
+            break;
+        global_address_offsets.push_back(address);
+        ++added_native_global_addresses;
+    }
+    std::ranges::sort(global_address_offsets);
+    global_address_offsets.erase(std::unique(global_address_offsets.begin(), global_address_offsets.end()),
+                                 global_address_offsets.end());
+    global_context_span.attribute("recode.source.function.native_global_address_added_count",
+                                  static_cast<std::int64_t>(added_native_global_addresses));
     if (!constant_address_candidates.empty() && global_address_offsets.size() < maximum_global_symbol_ranges) {
         // Only address constants that fall in mapped program memory can denote a global. One indexed range
         // query returns at most 512 memory regions, then binary search filters this function's candidate values.
@@ -889,6 +920,86 @@ BackendSourceRpcService::generated_function_artifact(
         for (auto& symbol : *selected_symbols)
             function_global_symbols.push_back(std::move(symbol));
     }
+    std::vector<core::Address> native_source_label_addresses;
+    native_source_label_addresses.reserve(native_global_references.size());
+    std::set<std::uint64_t> native_source_label_offsets;
+    for (const auto& [unused_name, address] : native_global_references) {
+        static_cast<void>(unused_name);
+        if (!native_source_label_offsets.emplace(address).second)
+            continue;
+        native_source_label_addresses.emplace_back(ram_space, address);
+    }
+    std::size_t generated_global_label_symbol_count{};
+    if (!native_source_label_addresses.empty()) {
+        // Address-label globals can exist only in durable generated-source artifacts. The indexed SQLite symbol
+        // query below does not contain those artifact-only descriptors, so ask the normal identity resolver to
+        // recover this bounded address set through its reverse-dependency/artifact path.
+        std::vector<std::string> generated_global_ids;
+        generated_global_ids.reserve(native_source_label_offsets.size());
+        for (const auto offset : native_source_label_offsets) {
+            std::ostringstream identity;
+            identity << "global.ram.0x" << std::uppercase << std::hex << offset;
+            generated_global_ids.push_back(identity.str());
+        }
+        std::map<std::string, core::GeneratedGlobalSymbol, std::less<>> generated_global_candidates;
+        std::size_t retained_global_snapshot_hits{};
+        if (const auto retained_globals = context_.source_state.repository.generated_global_symbols()) {
+            for (const auto& id : generated_global_ids)
+                if (const auto found = retained_globals->symbols.find(id); found != retained_globals->symbols.end()) {
+                    generated_global_candidates.try_emplace(found->first, found->second);
+                    ++retained_global_snapshot_hits;
+                }
+        }
+        std::vector<std::string> cached_global_ids;
+        cached_global_ids.reserve(generated_global_ids.size() - generated_global_candidates.size());
+        for (const auto& id : generated_global_ids)
+            if (!generated_global_candidates.contains(id))
+                cached_global_ids.push_back(id);
+        const auto cached_globals = context_.source_state.repository.find_cached_global_symbols(cached_global_ids);
+        for (const auto& [id, global] : cached_globals)
+            generated_global_candidates.try_emplace(id, global);
+        std::vector<std::string> durable_fallback_ids;
+        durable_fallback_ids.reserve(cached_global_ids.size() - cached_globals.size());
+        for (const auto& id : cached_global_ids)
+            if (!generated_global_candidates.contains(id))
+                durable_fallback_ids.push_back(id);
+        if (!durable_fallback_ids.empty()) {
+            auto durable_globals = project_global_symbols_by_identity(query, durable_fallback_ids);
+            for (auto& [id, global] : durable_globals)
+                generated_global_candidates.try_emplace(id, std::move(global));
+        }
+        global_context_span.attribute("recode.source.function.address_label_snapshot_hit_count",
+                                      static_cast<std::int64_t>(retained_global_snapshot_hits));
+        global_context_span.attribute("recode.source.function.address_label_lru_hit_count",
+                                      static_cast<std::int64_t>(cached_globals.size()));
+        global_context_span.attribute("recode.source.function.address_label_durable_fallback_count",
+                                      static_cast<std::int64_t>(durable_fallback_ids.size()));
+        std::set<std::string, std::less<>> selected_symbol_ids;
+        for (const auto& symbol : function_global_symbols)
+            if (!symbol.id.value().empty())
+                selected_symbol_ids.emplace(symbol.id.value());
+        for (const auto& [unused_id, global] : generated_global_candidates) {
+            static_cast<void>(unused_id);
+            if (global.space != "ram" || global.id.empty() ||
+                !native_source_label_offsets.contains(global.address) ||
+                !selected_symbol_ids.emplace(global.id).second)
+                continue;
+            core::Symbol symbol;
+            symbol.id = core::EntityId{global.id};
+            symbol.address = core::Address{core::AddressSpaceId{global.space}, global.address};
+            symbol.name = global.name;
+            symbol.namespace_name = global.namespace_name;
+            symbol.kind = core::SymbolKind::data;
+            symbol.primary = true;
+            symbol.data_type = global.type_id.empty() ? std::nullopt
+                                                      : std::optional{core::DataTypeId{global.type_id}};
+            symbol.namespace_id = global.namespace_id;
+            function_global_symbols.push_back(std::move(symbol));
+            ++generated_global_label_symbol_count;
+        }
+    }
+    global_context_span.attribute("recode.source.function.address_label_generated_symbol_count",
+                                  static_cast<std::int64_t>(generated_global_label_symbol_count));
     std::map<std::pair<std::string, std::uint64_t>, std::vector<std::size_t>> symbols_by_address;
     for (std::size_t index{}; index < function_global_symbols.size(); ++index) {
         const auto& symbol = function_global_symbols[index];
@@ -1184,16 +1295,85 @@ BackendSourceRpcService::generated_function_artifact(
                 return core::SourceMaterializationFunctionSignatureRecovery{
                     std::move(*signature), 0U, std::move(declaration_name), c_linkage};
             },
-        .imported_function_calls = [&function_source_text_context, &find_function_type](
-                                       const core::FunctionSnapshot&, std::string_view source_text,
-                                       std::span<const core::FunctionSnapshot> called_functions) {
+        .imported_function_calls = [query, &function_source_text_context, &find_function_type,
+                                    queried_import_names = std::set<std::string, std::less<>>{},
+                                    imported_candidates_by_name =
+                                        std::map<std::string, std::vector<core::FunctionSnapshot>, std::less<>>{}](
+                                       const core::FunctionSnapshot& function, std::string_view source_text,
+                                       std::span<const core::FunctionSnapshot> called_functions) mutable {
             const auto imported_names = imported_names_in_source(source_text);
             if (imported_names.empty())
                 return std::vector<core::SourceMaterializationImportedFunctionCall>{};
 
-            // `called_functions` contains only snapshots reached through exact call-target addresses. The source
-            // token is used to associate the already-resolved snapshot with its printed spelling; no project entity
-            // lookup is performed by name.
+            telemetry::Span import_resolution_span{"source.function.import_name_resolution",
+                                                    telemetry::current_operation_id(),
+                                                    telemetry::SpanKind::internal, "source"};
+            import_resolution_span.attribute("recode.function.id", function.key.entity.value());
+            import_resolution_span.attribute("recode.import.source_call_count",
+                                             static_cast<std::int64_t>(imported_names.size()));
+            import_resolution_span.attribute("recode.import.address_candidate_count",
+                                             static_cast<std::int64_t>(called_functions.size()));
+            constexpr std::size_t maximum_import_name_attribute_bytes{1024U};
+            const auto summarize_import_names = [&](const auto& names) {
+                std::string result;
+                for (const auto& [name, unused_iat] : names) {
+                    static_cast<void>(unused_iat);
+                    const auto separator_size = result.empty() ? 0U : 1U;
+                    if (name.size() > maximum_import_name_attribute_bytes -
+                                          std::min(maximum_import_name_attribute_bytes,
+                                                   result.size() + separator_size))
+                        break;
+                    if (!result.empty())
+                        result.push_back(',');
+                    result.append(name);
+                }
+                return result;
+            };
+            import_resolution_span.attribute("recode.import.requested_names", summarize_import_names(imported_names));
+            std::vector<std::pair<std::string, bool>> requested_iat_names;
+            requested_iat_names.reserve(imported_names.size());
+            for (const auto& imported_name : imported_names)
+                if (imported_name.second)
+                    requested_iat_names.push_back(imported_name);
+            import_resolution_span.attribute("recode.import.iat_name_count",
+                                             static_cast<std::int64_t>(requested_iat_names.size()));
+            import_resolution_span.attribute("recode.import.iat_names", summarize_import_names(requested_iat_names));
+
+            // Prefer callees resolved from exact call-target addresses. Decompiled C can also print a named IAT
+            // call after the import table has lost its callsite edge; in that case resolve only this function's
+            // bounded set of exact spellings through the indexed project-name query. The query caps results at 512
+            // and does not walk unrelated functions.
+            std::vector<std::string> unresolved_names;
+            for (const auto& [name, unused_iat] : imported_names) {
+                static_cast<void>(unused_iat);
+                const bool has_address_candidate = std::ranges::any_of(called_functions, [&](const auto& candidate) {
+                    return candidate.external && candidate.name == name;
+                });
+                if (!has_address_candidate && !queried_import_names.contains(name))
+                    unresolved_names.push_back(name);
+            }
+            if (!unresolved_names.empty() && query) {
+                const auto candidates = query->function_snapshots_by_name(unresolved_names);
+                if (!candidates) {
+                    import_resolution_span.fail(candidates.error(), "lookup_imported_function_names");
+                    throw RpcError{-32001, "Unable to resolve imported function names from the project index: " +
+                                               candidates.error().message};
+                }
+                for (const auto& name : unresolved_names)
+                    queried_import_names.emplace(name);
+                for (auto& candidate : *candidates)
+                    if (candidate.external)
+                        imported_candidates_by_name[candidate.name].push_back(std::move(candidate));
+            }
+            std::size_t unique_name_candidate_count{};
+            for (const auto& [name, candidates] : imported_candidates_by_name) {
+                static_cast<void>(name);
+                unique_name_candidate_count += candidates.size();
+            }
+            import_resolution_span.attribute("recode.import.name_lookup_count",
+                                             static_cast<std::int64_t>(unresolved_names.size()));
+            import_resolution_span.attribute("recode.import.name_candidate_count",
+                                             static_cast<std::int64_t>(unique_name_candidate_count));
 
             std::vector<core::SourceMaterializationImportedFunctionCall> bindings;
             bindings.reserve(imported_names.size());
@@ -1201,17 +1381,30 @@ BackendSourceRpcService::generated_function_artifact(
                 const core::FunctionSnapshot* match{};
                 bool ambiguous{};
                 static_cast<void>(is_iat);
-                // Entity lookup already happened by exact address in called_functions; this name comparison only
-                // finds which source token should be rewritten.
-                for (const auto& candidate : called_functions) {
+                std::string_view matched_identity;
+                const auto consider_candidate = [&](const core::FunctionSnapshot& candidate) {
                     if (!candidate.external || candidate.name != name)
-                        continue;
-                    if (match != nullptr) {
+                        return;
+                    const auto& identity = candidate.key.entity.value();
+                    if (!matched_identity.empty() && matched_identity != identity) {
                         ambiguous = true;
-                        break;
+                        return;
                     }
-                    match = std::addressof(candidate);
-                }
+                    if (matched_identity.empty()) {
+                        matched_identity = identity;
+                        match = std::addressof(candidate);
+                    }
+                };
+                for (const auto& candidate : called_functions)
+                    consider_candidate(candidate);
+                if (!ambiguous)
+                    if (const auto found = imported_candidates_by_name.find(name);
+                        found != imported_candidates_by_name.end())
+                        for (const auto& candidate : found->second) {
+                            consider_candidate(candidate);
+                            if (ambiguous)
+                                break;
+                        }
                 if (match == nullptr || ambiguous)
                     continue;
                 const auto header = GeneratedSourceRepository::imported_library_header_relative_path(*match);
@@ -1306,7 +1499,34 @@ BackendSourceRpcService::generated_function_artifact(
                                     std::move(pointer_pointee_type_spellings), std::move(void_pointer_parameters),
                                     pointer_return, std::move(integral_union_member_names)});
             }
+            std::vector<std::pair<std::string, bool>> unresolved_import_names;
+            unresolved_import_names.reserve(imported_names.size());
+            std::vector<std::pair<std::string, bool>> unresolved_iat_names;
+            unresolved_iat_names.reserve(requested_iat_names.size());
+            for (const auto& requested : imported_names)
+                if (std::ranges::none_of(bindings, [&](const auto& binding) {
+                        return binding.imported_symbol_name == requested.first;
+                    }))
+                    unresolved_import_names.push_back(requested);
+            for (const auto& requested : requested_iat_names)
+                if (std::ranges::none_of(bindings, [&](const auto& binding) {
+                        return binding.imported_symbol_name == requested.first;
+                    }))
+                    unresolved_iat_names.push_back(requested);
+            import_resolution_span.attribute("recode.import.unresolved_name_count",
+                                             static_cast<std::int64_t>(unresolved_import_names.size()));
+            import_resolution_span.attribute("recode.import.unresolved_names",
+                                             summarize_import_names(unresolved_import_names));
+            import_resolution_span.attribute("recode.import.unresolved_iat_name_count",
+                                             static_cast<std::int64_t>(unresolved_iat_names.size()));
+            import_resolution_span.attribute("recode.import.unresolved_iat_names",
+                                             summarize_import_names(unresolved_iat_names));
             if (!bindings.empty() || !imported_names.empty()) {
+                import_resolution_span.attribute("recode.import.binding_count",
+                                                 static_cast<std::int64_t>(bindings.size()));
+                import_resolution_span.result(bindings.size() == imported_names.size()
+                                                  ? "all_imports_bound"
+                                                  : "some_imports_unresolved");
                 telemetry::log(
                     bindings.size() == imported_names.size() ? telemetry::Severity::debug
                                                               : telemetry::Severity::warning,
@@ -1318,6 +1538,7 @@ BackendSourceRpcService::generated_function_artifact(
                                telemetry::Field{"recode.import.binding_count",
                                                 static_cast<std::int64_t>(bindings.size())}});
             }
+            import_resolution_span.end();
             return bindings;
         },
         .render_function_declaration =
@@ -1458,6 +1679,8 @@ BackendSourceRpcService::generated_function_artifact(
                                   build_mode == source::GeneratedFunctionArtifactBuildMode::source_text
                                       ? "source_text"
                                       : "complete");
+    artifact_build_span.attribute("recode.function.id", build_function.key.entity.value());
+    artifact_build_span.attribute("recode.function.entry_address", core::format_address(build_function.key.entry));
     auto artifact = source::GeneratedFunctionArtifactBuilder::build(build_function, *result, context, build_mode);
     artifact_build_span.attribute("recode.source.function.artifact_source_bytes",
                                   static_cast<std::int64_t>(artifact.source.size()));
@@ -1467,6 +1690,8 @@ BackendSourceRpcService::generated_function_artifact(
                                   global_file_path_lookup_elapsed_us);
     artifact_build_span.attribute("recode.source.function.global_symbol_count",
                                   static_cast<std::int64_t>(artifact.globals.size()));
+    artifact_build_span.attribute("recode.source.function.global_header_lookup_count",
+                                  static_cast<std::int64_t>(global_file_path_lookup_count));
     const auto artifact_builder_elapsed_us =
         function_artifact_timings.setup_elapsed_us + function_artifact_timings.varnode_reconciliation_elapsed_us +
         function_artifact_timings.recovered_variable_reconciliation_elapsed_us +

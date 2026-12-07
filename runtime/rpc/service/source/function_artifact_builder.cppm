@@ -8,12 +8,14 @@ import recode.runtime.rpc.service.source.generated_function_artifact;
 import recode.runtime.rpc.service.source.generated_global_symbol;
 import recode.runtime.rpc.protocol.error;
 import recode.observability.telemetry;
+import recode.services.source_materialization.source_text_rewriter;
 import std;
 
 export namespace recode::runtime::rpc::service::source {
 
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
+namespace source_materialization = recode::services::source_materialization;
 
 /// Selects whether one build retains the complete debugger graph or only source-presentation data.
 enum class GeneratedFunctionArtifactBuildMode {
@@ -1614,6 +1616,56 @@ public:
         }
         for (const auto& name : non_global_native_names)
             global_names_by_native_name.erase(name);
+        constexpr std::size_t maximum_native_global_source_bytes{64U * 1024U * 1024U};
+        constexpr std::size_t maximum_native_global_references{512U};
+        const auto native_global_references = source_materialization::SourceTextRewriter::
+            collect_native_address_global_references(artifact.source, maximum_native_global_source_bytes,
+                                                      maximum_native_global_references);
+        if (!native_global_references.empty()) {
+            telemetry::Span native_global_span{"source.function.address_label_global_resolution",
+                                               telemetry::current_operation_id(),
+                                               telemetry::SpanKind::internal, "source"};
+            native_global_span.attribute("recode.function.id", function.key.entity.value());
+            native_global_span.attribute("recode.function.entry_address",
+                                         core::format_address(function.key.entry));
+            native_global_span.attribute("recode.source.global.native_label_candidate_count",
+                                         static_cast<std::int64_t>(native_global_references.size()));
+            std::size_t resolved_native_global_count{};
+            std::size_t unresolved_native_global_count{};
+            for (const auto& [native_name, address] : native_global_references) {
+                if (non_global_native_names.contains(native_name) ||
+                    ambiguous_global_native_names.contains(native_name))
+                    continue;
+                core::DecompilationVarnodeProvenance address_label;
+                address_label.space = "ram";
+                address_label.offset = address;
+                address_label.size = context.target_pointer_size == 0U
+                                         ? 1U
+                                         : static_cast<std::uint32_t>(context.target_pointer_size);
+                address_label.high_variable_name = native_name;
+                const auto qualified_name = resolve_global_varnode(address_label, false);
+                if (!qualified_name) {
+                    ++unresolved_native_global_count;
+                    continue;
+                }
+                const auto [existing, inserted] =
+                    global_names_by_native_name.try_emplace(native_name, *qualified_name);
+                if (!inserted && existing->second != *qualified_name) {
+                    global_names_by_native_name.erase(existing);
+                    ambiguous_global_native_names.emplace(native_name);
+                    ++unresolved_native_global_count;
+                    continue;
+                }
+                ++resolved_native_global_count;
+            }
+            native_global_span.attribute("recode.source.global.native_label_resolved_count",
+                                         static_cast<std::int64_t>(resolved_native_global_count));
+            native_global_span.attribute("recode.source.global.native_label_unresolved_count",
+                                         static_cast<std::int64_t>(unresolved_native_global_count));
+            native_global_span.result(resolved_native_global_count != 0U ? "address_globals_resolved"
+                                                                          : "no_address_globals_resolved");
+            native_global_span.end();
+        }
         std::vector<core::SourceMaterializationFunctionByteStorage> verified_global_byte_storage;
         if (context.read_readonly_global_bytes) {
             std::size_t remaining_reads{64U};
@@ -1679,23 +1731,28 @@ public:
         if (context.timings != nullptr)
             stage_started_at = Clock::now();
         std::vector<core::SourceMaterializationFunctionTextEdit> final_source_edits;
-        std::set<std::string, std::less<>> markup_global_names;
+        std::size_t markup_edits_delegated_to_native_fallback{};
         for (const auto& node : result->markup_nodes) {
             if (!node.varnode_ref)
                 continue;
             const auto* varnode = find_markup_varnode(*node.varnode_ref);
-            if (varnode != nullptr && !global_address_space_for_varnode(*varnode).empty() &&
-                !varnode->high_variable_name.empty())
-                markup_global_names.emplace(varnode->high_variable_name);
             const auto rendered_name = global_names_by_markup.find(node.id);
             if (node.content.empty() || rendered_name == global_names_by_markup.end() ||
                 rendered_name->second == node.content)
                 continue;
+            // The bounded native-token edit below rewrites every occurrence of its exact identifier. Delegate this
+            // node to that edit when both paths resolve the same source spelling; otherwise two global-reference
+            // edits with one target can cause the source rewriter to discard the whole batch as ambiguous.
+            const auto native_edit = global_names_by_native_name.find(node.content);
+            if (native_edit != global_names_by_native_name.end() && native_edit->second == rendered_name->second) {
+                ++markup_edits_delegated_to_native_fallback;
+                continue;
+            }
             final_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
                                           node.content, rendered_name->second, {}});
         }
         for (const auto& [native_name, qualified_name] : global_names_by_native_name) {
-            if (qualified_name == native_name || markup_global_names.contains(native_name))
+            if (qualified_name == native_name)
                 continue;
             final_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
                                           native_name, qualified_name, {}});
@@ -1733,7 +1790,60 @@ public:
         }
         final_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::scoped_msvc_global_names,
                                       {}, {}, {}});
+        std::size_t resolved_native_global_reference_count{};
+        for (const auto& [native_name, unused_address] : native_global_references) {
+            static_cast<void>(unused_address);
+            if (!non_global_native_names.contains(native_name) &&
+                !ambiguous_global_native_names.contains(native_name) &&
+                global_names_by_native_name.contains(native_name))
+                ++resolved_native_global_reference_count;
+        }
+        const auto planned_global_reference_edit_count = static_cast<std::size_t>(std::ranges::count_if(
+            final_source_edits, [](const auto& edit) {
+                return edit.kind == core::SourceMaterializationFunctionTextEditKind::global_reference;
+            }));
         apply_source_edits(std::move(final_source_edits));
+        if (!native_global_references.empty()) {
+            const auto remaining_native_global_references =
+                source_materialization::SourceTextRewriter::collect_native_address_global_references(
+                    artifact.source, maximum_native_global_source_bytes, maximum_native_global_references);
+            telemetry::Span rewrite_span{"source.function.global_reference_rewrite",
+                                         telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
+            rewrite_span.attribute("recode.function.id", function.key.entity.value());
+            rewrite_span.attribute("recode.function.entry_address", core::format_address(function.key.entry));
+            rewrite_span.attribute("recode.source.global.native_label_candidate_count",
+                                   static_cast<std::int64_t>(native_global_references.size()));
+            rewrite_span.attribute("recode.source.global.native_label_resolved_count",
+                                   static_cast<std::int64_t>(resolved_native_global_reference_count));
+            rewrite_span.attribute("recode.source.global.reference_edit_count",
+                                   static_cast<std::int64_t>(planned_global_reference_edit_count));
+            rewrite_span.attribute("recode.source.global.markup_replacement_count",
+                                   static_cast<std::int64_t>(global_names_by_markup.size()));
+            rewrite_span.attribute("recode.source.global.markup_delegated_to_native_fallback_count",
+                                   static_cast<std::int64_t>(markup_edits_delegated_to_native_fallback));
+            rewrite_span.attribute("recode.source.global.native_label_remaining_count",
+                                   static_cast<std::int64_t>(remaining_native_global_references.size()));
+            std::string remaining_names;
+            for (const auto& [name, unused_address] : remaining_native_global_references) {
+                static_cast<void>(unused_address);
+                if (!remaining_names.empty())
+                    remaining_names.push_back(',');
+                remaining_names.append(name);
+                if (remaining_names.size() >= 1024U)
+                    break;
+            }
+            if (!remaining_names.empty())
+                rewrite_span.attribute("recode.source.global.native_label_remaining_names", remaining_names);
+            rewrite_span.result(remaining_native_global_references.empty() ? "all_address_labels_rewritten"
+                                                                           : "address_labels_remain");
+            rewrite_span.end();
+            if (!remaining_native_global_references.empty())
+                telemetry::log(telemetry::Severity::trace, "source",
+                               "Native address labels remain after generated source rewriting",
+                               std::array{telemetry::Field{"recode.function.id", function.key.entity.value()},
+                                          telemetry::Field{"recode.source.global.native_label_remaining_count",
+                                              static_cast<std::int64_t>(remaining_native_global_references.size())}});
+        }
         auto nested_member_rewrite = context.materialization_service->rewrite_nested_parameter_member_paths(
             std::move(artifact.source), artifact.signature,
             [&context](std::string_view type_id) { return type_descriptor(context, type_id); },
@@ -1776,6 +1886,28 @@ public:
         artifact.imported_function_calls = imported_function_calls;
         core::SourceMaterializationFunctionSourceRequest source_request;
         source_request.source = std::move(artifact.source);
+        source_request.opaque_pointer_facts = core::source_materialization_opaque_pointer_facts(*result);
+        if (!source_request.opaque_pointer_facts.empty() &&
+            (source_request.source.find("void_t*") != std::string::npos ||
+             source_request.source.find("void_t *") != std::string::npos ||
+             source_request.source.find("void *") != std::string::npos)) {
+            telemetry::Span opaque_pointer_span{"source.function.opaque_pointer_type_recovery",
+                                                telemetry::current_operation_id(),
+                                                telemetry::SpanKind::internal, "source"};
+            opaque_pointer_span.attribute("recode.function.id", function.key.entity.value());
+            opaque_pointer_span.attribute("recode.source.opaque_pointer.fact_count",
+                                          static_cast<std::int64_t>(source_request.opaque_pointer_facts.size()));
+            opaque_pointer_span.attribute(
+                "recode.source.opaque_pointer.stride_fact_count",
+                static_cast<std::int64_t>(std::ranges::count_if(source_request.opaque_pointer_facts,
+                    [](const auto& fact) { return fact.pointer_stride != 0U; })));
+            opaque_pointer_span.attribute(
+                "recode.source.opaque_pointer.direct_width_fact_count",
+                static_cast<std::int64_t>(std::ranges::count_if(source_request.opaque_pointer_facts,
+                    [](const auto& fact) { return fact.direct_access_width != 0U; })));
+            opaque_pointer_span.result("native_pointer_access_facts_captured");
+            opaque_pointer_span.end();
+        }
         source_request.implicit_global_integer_names = std::move(implicit_global_integer_names);
         source_request.verified_global_byte_storage = std::move(verified_global_byte_storage);
         source_request.function_name = function.name;

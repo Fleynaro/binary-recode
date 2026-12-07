@@ -835,6 +835,41 @@ public:
         return std::nullopt;
     }
 
+    /// Finds a bounded identity set in one pass over the function-artifact LRU.
+    /// @param symbol_ids Stable generated-global identities selected by the caller.
+    /// @return Cached descriptors keyed by their stable identities; misses remain absent.
+    [[nodiscard]] std::map<std::string, GeneratedGlobalSymbol>
+    find_cached_global_symbols(std::span<const std::string> symbol_ids) const {
+        std::unordered_set<std::string_view> remaining;
+        remaining.reserve(symbol_ids.size());
+        for (const auto& symbol_id : symbol_ids)
+            if (!symbol_id.empty())
+                remaining.emplace(symbol_id);
+        if (remaining.empty())
+            return {};
+
+        std::vector<GeneratedArtifactHandle> artifacts;
+        {
+            const std::scoped_lock lock{mutex_};
+            artifacts.reserve(recent_artifact_keys_.size());
+            for (const auto& key : recent_artifact_keys_)
+                if (const auto artifact = artifacts_.find(key); artifact != artifacts_.end())
+                    artifacts.push_back(make_artifact_handle(artifact->second));
+        }
+
+        std::map<std::string, GeneratedGlobalSymbol> found_symbols;
+        for (const auto& artifact : artifacts) {
+            for (const auto& symbol : artifact->globals) {
+                if (!remaining.erase(symbol.id))
+                    continue;
+                found_symbols.try_emplace(symbol.id, symbol);
+            }
+            if (remaining.empty())
+                break;
+        }
+        return found_symbols;
+    }
+
     /// Copies the retained global snapshot and merges declarations from the bounded function-artifact LRU.
     /// @return A transient global inventory containing retained symbols and currently cached artifact discoveries.
     [[nodiscard]] std::map<std::string, GeneratedGlobalSymbol> collect_cached_global_symbols() const {

@@ -552,8 +552,12 @@ public:
         auto identifier = source_identifier(name);
         if (stable_id.empty())
             return identifier;
+        const auto stable_suffix = stable_identity_suffix(stable_id);
+        if (identifier.size() > stable_suffix.size() + 2U &&
+            identifier.ends_with("__" + stable_suffix))
+            return identifier;
         identifier += "__";
-        identifier += stable_identity_suffix(stable_id);
+        identifier += stable_suffix;
         return identifier;
     }
 

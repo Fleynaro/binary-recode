@@ -11517,7 +11517,7 @@ private:
                     input_fingerprints->contains(function_identity)
                         ? input_fingerprints->at(function_identity)
                         : std::string{},
-                    retry_completed_missing_function_artifacts));
+                    task_options.force_native_decompilation || retry_completed_missing_function_artifacts));
             }
             const auto enqueued = task_queue_->enqueue_page(requests);
             if (!enqueued)

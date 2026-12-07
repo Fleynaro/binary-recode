@@ -911,7 +911,9 @@ TEST(SourceMaterializationTypeRendering, DeclaresNativeUnknownWidthsAndUnambiguo
                   std::string::npos);
     }
     EXPECT_NE(header.find("::std::uint8_t bytes[Width];"), std::string::npos);
-    EXPECT_NE(header.find("explicit constexpr operator ::std::uint64_t() const"), std::string::npos);
+    EXPECT_NE(header.find("unknown_bytes(const Value& value) noexcept"), std::string::npos);
+    EXPECT_NE(header.find("constexpr operator ::std::uint64_t() const noexcept"), std::string::npos);
+    EXPECT_NE(header.find("::std::memcpy(bytes, ::std::addressof(value), copy_size);"), std::string::npos);
     EXPECT_NE(header.find("requires (::std::is_integral_v<Index>)\n"
                           "    [[nodiscard]] constexpr Element& operator[](Index index)"), std::string::npos);
     EXPECT_NE(header.find("constexpr const Element& operator[](Index index) const"), std::string::npos);

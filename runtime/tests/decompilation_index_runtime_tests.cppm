@@ -102,28 +102,39 @@ public:
                                std::uint32_t limit) const override {
         ++dependency_page_reads;
         EXPECT_EQ(dependency.entity_kind, core::SourceDependencyEntityKind::global_symbol);
-        EXPECT_EQ(dependency.entity_id, requested_global_id);
+        const auto selected_owner_ids = owner_function_ids_by_global.find(dependency.entity_id);
+        const auto& selected_function_ids = selected_owner_ids == owner_function_ids_by_global.end()
+                                                ? owner_function_ids
+                                                : selected_owner_ids->second;
         std::size_t offset{};
         if (!after_identity.empty()) {
-            const auto previous = std::ranges::find(owner_function_ids, after_identity);
-            if (previous == owner_function_ids.end())
+            const auto previous = std::ranges::find(selected_function_ids, after_identity);
+            if (previous == selected_function_ids.end())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
                                                          "Test owner cursor was not found"));
-            offset = static_cast<std::size_t>(std::distance(owner_function_ids.begin(), previous)) + 1U;
+            offset = static_cast<std::size_t>(std::distance(selected_function_ids.begin(), previous)) + 1U;
         }
-        const auto count = std::min<std::size_t>(limit, owner_function_ids.size() - offset);
-        std::vector<std::string> selected(owner_function_ids.begin() + static_cast<std::ptrdiff_t>(offset),
-                                          owner_function_ids.begin() + static_cast<std::ptrdiff_t>(offset + count));
-        const auto has_more = offset + count < owner_function_ids.size();
+        const auto count = std::min<std::size_t>(limit, selected_function_ids.size() - offset);
+        std::vector<std::string> selected(selected_function_ids.begin() + static_cast<std::ptrdiff_t>(offset),
+                                          selected_function_ids.begin() + static_cast<std::ptrdiff_t>(offset + count));
+        const auto has_more = offset + count < selected_function_ids.size();
         return core::SourceMaterializationDependentFunctionPage{
-            std::move(selected), has_more ? std::optional<std::string>{owner_function_ids[offset + count - 1U]}
+            std::move(selected), has_more ? std::optional<std::string>{selected_function_ids[offset + count - 1U]}
                                           : std::nullopt,
             7U, core::SourceDependencyCoverage::complete};
     }
     [[nodiscard]] core::Result<std::optional<std::string>>
     source_durable_artifact_json(std::string_view function_identity) const override {
         ++durable_artifact_reads;
-        EXPECT_TRUE(std::ranges::find(owner_function_ids, function_identity) != owner_function_ids.end());
+        durable_artifact_function_ids.emplace_back(function_identity);
+        const auto is_known_owner = std::ranges::find(owner_function_ids, function_identity) != owner_function_ids.end() ||
+                                    std::ranges::any_of(owner_function_ids_by_global, [function_identity](const auto& entry) {
+                                        return std::ranges::find(entry.second, function_identity) != entry.second.end();
+                                    });
+        EXPECT_TRUE(is_known_owner);
+        if (const auto found = artifact_json_by_function.find(std::string{function_identity});
+            found != artifact_json_by_function.end())
+            return std::optional<std::string>{found->second};
         return std::optional<std::string>{artifact_json};
     }
     [[nodiscard]] core::Result<core::Bytes> read_project_memory(core::Address, std::size_t) const override {
@@ -134,11 +145,13 @@ public:
         return unused_source_runtime_access<core::DecodedInstruction>();
     }
 
-    std::string requested_global_id{"global.ram.0x1234"};
     std::vector<std::string> owner_function_ids{"function.owner"};
+    std::unordered_map<std::string, std::vector<std::string>> owner_function_ids_by_global;
+    std::unordered_map<std::string, std::string> artifact_json_by_function;
     std::string artifact_json;
     mutable std::size_t dependency_page_reads{};
     mutable std::size_t durable_artifact_reads{};
+    mutable std::vector<std::string> durable_artifact_function_ids;
 };
 
 TEST(SourceMaterializationRuntimeProvider, IdentifiesStackAndRegisterReferencesAsNonMemoryTargets) {
@@ -182,7 +195,7 @@ TEST(SourceMaterializationRuntimeProvider, RecoversTypedGlobalsFromDurableArtifa
 TEST(SourceMaterializationRuntimeProvider, StopsDurableGlobalRecoveryAtItsArtifactReadBudget) {
     auto runtime = std::make_shared<GlobalArtifactRuntimeAccess>();
     runtime->owner_function_ids.clear();
-    for (std::size_t index{}; index < 40U; ++index)
+    for (std::size_t index{}; index < 160U; ++index)
         runtime->owner_function_ids.push_back(std::format("function.{:03}", index));
     runtime->artifact_json = R"({"rpcArtifact":{"globals":[]}})";
     source_materialization::ProjectSourceMaterializationQueryProvider provider{
@@ -193,8 +206,33 @@ TEST(SourceMaterializationRuntimeProvider, StopsDurableGlobalRecoveryAtItsArtifa
 
     ASSERT_TRUE(recovered);
     EXPECT_TRUE(recovered->empty());
-    EXPECT_EQ(runtime->dependency_page_reads, 2U);
-    EXPECT_EQ(runtime->durable_artifact_reads, 32U);
+    EXPECT_EQ(runtime->dependency_page_reads, 8U);
+    EXPECT_EQ(runtime->durable_artifact_reads, 128U);
+}
+
+TEST(SourceMaterializationRuntimeProvider, SharesArtifactBudgetAcrossGlobalOwnersFairly) {
+    auto runtime = std::make_shared<GlobalArtifactRuntimeAccess>();
+    runtime->owner_function_ids.clear();
+    for (std::size_t index{}; index < 200U; ++index)
+        runtime->owner_function_ids_by_global["global.ram.0x1000"].push_back(
+            std::format("function.high_fanout.{:03}", index));
+    runtime->owner_function_ids_by_global["global.ram.0x2000"].push_back("function.target_owner");
+    runtime->artifact_json = R"({"rpcArtifact":{"globals":[]}})";
+    runtime->artifact_json_by_function["function.target_owner"] =
+        R"({"rpcArtifact":{"globals":[{"id":"global.ram.0x2000","name":"target","typeId":"type.u32","space":"ram","address":"8192","size":4}]}})";
+    source_materialization::ProjectSourceMaterializationQueryProvider provider{
+        std::shared_ptr<const core::contracts::IProjectQuery>{}, runtime};
+    const std::array<std::string, 2U> requested{"global.ram.0x1000", "global.ram.0x2000"};
+
+    const auto recovered = provider.recover_global_symbols_from_durable_artifacts(requested);
+
+    ASSERT_TRUE(recovered);
+    ASSERT_EQ(recovered->size(), 1U);
+    EXPECT_EQ(recovered->at("global.ram.0x2000").type_id, "type.u32");
+    EXPECT_GE(runtime->dependency_page_reads, 2U);
+    EXPECT_EQ(runtime->durable_artifact_reads, 128U);
+    ASSERT_GE(runtime->durable_artifact_function_ids.size(), 2U);
+    EXPECT_EQ(runtime->durable_artifact_function_ids[1], "function.target_owner");
 }
 
 TEST(SourceMaterializationRuntimeProvider, RejectsMalformedDurableArtifactJson) {

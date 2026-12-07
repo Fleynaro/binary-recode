@@ -264,6 +264,104 @@ struct SourceMaterializationExpressionRoot final {
     std::string type_id;
 };
 
+/// Carries native P-code evidence for an otherwise void-typed pointer expression.
+struct SourceMaterializationOpaquePointerFact final {
+    /// Exact source identifier assigned to the mapped variable by native HighVariable analysis.
+    std::string name;
+    /// Byte stride carried by native three-input pointer addition; zero means absent or ambiguous.
+    std::uint32_t pointer_stride{};
+    /// Uniform direct LOAD/STORE width at the pointer base; zero means absent or ambiguous.
+    std::uint32_t direct_access_width{};
+};
+
+/// Collects bounded pointer stride and direct memory access facts from one native decompilation.
+/// Only facts attached directly to a named HighVariable are returned; ambiguous widths are cleared.
+[[nodiscard]] inline std::vector<SourceMaterializationOpaquePointerFact>
+source_materialization_opaque_pointer_facts(const Decompilation& decompilation) {
+    constexpr std::size_t maximum_varnodes = 250000U;
+    constexpr std::size_t maximum_operations = 500000U;
+    constexpr std::size_t maximum_named_variables = 32768U;
+    if (decompilation.varnode_provenance.size() > maximum_varnodes ||
+        decompilation.pcode_provenance.size() > maximum_operations)
+        return {};
+
+    std::unordered_map<std::uint32_t, const DecompilationVarnodeProvenance*> varnodes;
+    varnodes.reserve(decompilation.varnode_provenance.size());
+    for (const auto& varnode : decompilation.varnode_provenance)
+        varnodes.try_emplace(varnode.create_index, std::addressof(varnode));
+
+    struct MutableFact final {
+        std::uint32_t stride{};
+        std::uint32_t direct_width{};
+        bool stride_ambiguous{};
+        bool direct_width_ambiguous{};
+    };
+    std::unordered_map<std::string, MutableFact> facts;
+    const auto add_fact = [&](std::string_view name) -> MutableFact* {
+        if (name.empty())
+            return nullptr;
+        if (facts.size() >= maximum_named_variables && !facts.contains(std::string{name}))
+            return nullptr;
+        return std::addressof(facts[std::string{name}]);
+    };
+    const auto record_unique = [](std::uint32_t value, std::uint32_t& selected, bool& ambiguous) {
+        if (value == 0U)
+            return;
+        if (selected == 0U)
+            selected = value;
+        else if (selected != value)
+            ambiguous = true;
+    };
+
+    for (const auto& operation : decompilation.pcode_provenance) {
+        if (operation.opcode == "+" && operation.input_varnodes.size() == 3U) {
+            const auto base = varnodes.find(operation.input_varnodes[0]);
+            const auto stride = varnodes.find(operation.input_varnodes[2]);
+            if (base != varnodes.end() && stride != varnodes.end() && stride->second->space == "const" &&
+                stride->second->offset > 0U && stride->second->offset <= std::numeric_limits<std::uint32_t>::max()) {
+                if (auto* fact = add_fact(base->second->high_variable_name))
+                    record_unique(static_cast<std::uint32_t>(stride->second->offset), fact->stride,
+                                  fact->stride_ambiguous);
+            }
+            continue;
+        }
+
+        const bool load = operation.opcode == "load";
+        const bool store = operation.opcode == "store";
+        if ((!load && !store) || operation.input_varnodes.size() < (load ? 2U : 3U))
+            continue;
+        const auto pointer = varnodes.find(operation.input_varnodes[1]);
+        if (pointer == varnodes.end())
+            continue;
+        std::uint32_t width{};
+        if (load) {
+            if (operation.output_varnode) {
+                const auto output = varnodes.find(*operation.output_varnode);
+                if (output != varnodes.end())
+                    width = output->second->size;
+            }
+        } else {
+            const auto value = varnodes.find(operation.input_varnodes.back());
+            if (value != varnodes.end())
+                width = value->second->size;
+        }
+        if (auto* fact = add_fact(pointer->second->high_variable_name))
+            record_unique(width, fact->direct_width, fact->direct_width_ambiguous);
+    }
+
+    std::vector<SourceMaterializationOpaquePointerFact> result;
+    result.reserve(facts.size());
+    for (const auto& [name, fact] : facts) {
+        const auto stride = fact.stride_ambiguous ? 0U : fact.stride;
+        const auto width = fact.direct_width_ambiguous ? 0U : fact.direct_width;
+        if (stride == 0U && width == 0U)
+            continue;
+        result.push_back({name, stride, width});
+    }
+    std::ranges::sort(result, {}, &SourceMaterializationOpaquePointerFact::name);
+    return result;
+}
+
 /// Requests complete source composition for one already-rewritten function translation unit.
 /// Project queries and generated-path resolution happen in runtime; include ordering and C++ composition happen here.
 struct SourceMaterializationFunctionSourceRequest final {
@@ -287,6 +385,8 @@ struct SourceMaterializationFunctionSourceRequest final {
     std::vector<SourceMaterializationImportedFunctionCall> imported_function_calls;
     /// Typed roots used to recover integral member expressions for necessary C++ pointer conversions.
     std::vector<SourceMaterializationExpressionRoot> expression_roots;
+    /// Native pointer arithmetic and direct-memory widths for void-typed expressions in this definition.
+    std::vector<SourceMaterializationOpaquePointerFact> opaque_pointer_facts;
     /// Bounded type lookup used with `expression_roots` during this synchronous composition request.
     std::function<const DataTypeDescriptor*(std::string_view)> find_expression_type;
     /// Additional type headers needed by the function body, including local types not declared in its own header.

@@ -260,7 +260,21 @@ mixed reference targets from being mistaken for missing source definitions.
 `ISourceMaterializationRuntimeAccess` port implemented by `ProjectFacade` for
 bounded project-memory, instruction-decode, and persisted ABI reads. It has no
 dependency on the RPC module or concrete facade type. The two MASM RPC adapters
-route indexed entity/reference reads through this runtime provider. Generated
+route indexed entity/reference reads through this runtime provider. Generated-
+global recovery first queries selected typed `DataObject` roots for exact
+missing-type addresses in batches of at most 128. This uses the indexed
+address-to-data-object path and selected type-size lookup; current global names,
+namespaces, and identities remain authoritative. If no typed root is available,
+artifact-only recovery walks reverse-use pages in round-robin order across the
+requested IDs. That fallback reads at most 128 distinct function artifacts and
+parses at most 64 MiB cumulatively per request, using at most 16 identities per
+dependency page. One serialized artifact and its parsed JSON are live at a time;
+the existing durable-artifact decoder limits a single artifact to 512 MiB. At
+most 500 requested IDs are retained, plus at most 8,000 candidate identities and
+their page metadata. The round-robin order prevents one high-fanout global from
+consuming the entire artifact budget before later globals are considered.
+Remaining unresolved type facts and budget exhaustion are reported through
+provider telemetry. Generated
 C++ function/generated-file publication and MASM companion/data-section publication
 use runtime filesystem providers. MASM RPC constructs a
 `ProjectGeneratedArtifactProvider` with the active project root and supplies only

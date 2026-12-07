@@ -421,11 +421,14 @@ public:
     }
 
     /// Recovers artifact-only global descriptors through the reverse-use index and current durable presentations.
-    /// The scan is capped at 32 owner artifacts total per request and pages at 16 function identities at a time.
+    /// Candidate functions are scanned round-robin across requested globals, with a 128-artifact / 64 MiB
+    /// request budget and 16-function identity pages. This keeps later global IDs from being starved by a single
+    /// high-fanout dependency while bounding disk reads, JSON parsing, and transient source data.
     [[nodiscard]] core::Result<std::map<std::string, core::GeneratedGlobalSymbol>>
     recover_global_symbols_from_durable_artifacts(std::span<const std::string> symbol_ids) const {
         constexpr std::uint32_t dependency_page_size{16U};
-        constexpr std::size_t maximum_owner_artifact_reads{32U};
+        constexpr std::size_t maximum_owner_artifact_reads{128U};
+        constexpr std::size_t maximum_artifact_bytes{64U * 1024U * 1024U};
         telemetry::Span span{"source.provider.recover_global_symbols_from_artifacts", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "source"};
         span.attribute("recode.source.provider.requested_symbol_count", static_cast<std::int64_t>(symbol_ids.size()));
@@ -484,93 +487,168 @@ public:
                                                static_cast<std::uint32_t>(size), std::move(namespace_name)};
         };
 
+        struct GlobalOwnerCursor {
+            std::string symbol_id;
+            std::optional<std::string> after_function_id;
+            std::vector<std::string> function_identities;
+            std::size_t next_function_index{};
+        };
+
         std::map<std::string, core::GeneratedGlobalSymbol> recovered;
+        std::unordered_set<std::string> requested_global_ids;
+        requested_global_ids.reserve(symbol_ids.size());
+        std::vector<GlobalOwnerCursor> cursors;
+        cursors.reserve(symbol_ids.size());
+        for (const auto& symbol_id : symbol_ids) {
+            const auto address_marker = symbol_id.rfind(".0x");
+            if (!symbol_id.starts_with("global.") || address_marker == std::string::npos ||
+                address_marker <= std::string_view{"global."}.size() ||
+                !requested_global_ids.insert(symbol_id).second)
+                continue;
+            cursors.push_back(GlobalOwnerCursor{.symbol_id = symbol_id});
+        }
+
         std::size_t dependency_page_count{};
         std::size_t owner_artifact_reads{};
         std::size_t artifact_bytes{};
         std::optional<std::uint64_t> indexed_revision;
-        for (const auto& symbol_id : symbol_ids) {
-            if (recovered.contains(symbol_id) || !symbol_id.starts_with("global."))
-                continue;
-            const auto address_marker = symbol_id.rfind(".0x");
-            if (address_marker == std::string::npos || address_marker <= std::string_view{"global."}.size())
-                continue;
+        const auto load_next_page = [&](GlobalOwnerCursor& cursor) -> core::Result<bool> {
+            const auto previous_cursor = cursor.after_function_id;
+            const auto page = runtime_access_->source_dependent_functions(
+                {core::SourceDependencyEntityKind::global_symbol, cursor.symbol_id,
+                 {}},
+                previous_cursor.value_or(std::string{}), dependency_page_size);
+            if (!page)
+                return std::unexpected(page.error());
+            ++dependency_page_count;
+            if (indexed_revision && *indexed_revision != page->indexed_revision)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "Global dependency index revision changed during recovery"));
+            indexed_revision = page->indexed_revision;
+            if (page->function_identities.size() > dependency_page_size)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "Global dependency index exceeded the requested page size"));
 
-            std::optional<std::string> after_function_id;
-            do {
-                const auto previous_cursor = after_function_id;
-                const auto page = runtime_access_->source_dependent_functions(
-                    {core::SourceDependencyEntityKind::global_symbol, symbol_id, {}},
-                    after_function_id.value_or(std::string{}), dependency_page_size);
-                if (!page)
-                    return fail(page.error(), "dependency_page_failed");
-                ++dependency_page_count;
-                if (indexed_revision && *indexed_revision != page->indexed_revision)
-                    return fail(core::Error::make(core::DiagnosticCode::conflict,
-                                                  "Global dependency index revision changed during recovery"),
-                                "dependency_revision_changed");
-                indexed_revision = page->indexed_revision;
-                if (page->function_identities.size() > dependency_page_size)
-                    return fail(core::Error::make(core::DiagnosticCode::conflict,
-                                                  "Global dependency index exceeded the requested page size"),
-                                "invalid_dependency_page");
+            std::string previous_identity = previous_cursor.value_or(std::string{});
+            for (const auto& function_id : page->function_identities) {
+                if (function_id.empty() || function_id.size() > 512U ||
+                    (!previous_identity.empty() && function_id <= previous_identity))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "Global dependency index returned an invalid cursor page"));
+                previous_identity = function_id;
+            }
+            if (page->next_cursor &&
+                (page->next_cursor->empty() || page->next_cursor->size() > 512U ||
+                 page->function_identities.empty() ||
+                 (previous_cursor && *page->next_cursor <= *previous_cursor) ||
+                 *page->next_cursor < page->function_identities.back()))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "Global dependency index returned a non-advancing continuation"));
 
-                std::string previous_identity = previous_cursor.value_or(std::string{});
-                for (const auto& function_id : page->function_identities) {
-                    if (function_id.empty() || function_id.size() > 512U ||
-                        (!previous_identity.empty() && function_id <= previous_identity))
-                        return fail(core::Error::make(core::DiagnosticCode::conflict,
-                                                      "Global dependency index returned an invalid cursor page"),
-                                    "invalid_dependency_page");
-                    previous_identity = function_id;
-                    if (owner_artifact_reads >= maximum_owner_artifact_reads)
-                        break;
-                    ++owner_artifact_reads;
-                    const auto artifact = runtime_access_->source_durable_artifact_json(function_id);
-                    if (!artifact)
-                        return fail(artifact.error(), "durable_artifact_read_failed");
-                    if (!artifact->has_value())
-                        continue;
-                    artifact_bytes += artifact->value().size();
-                    nlohmann::json envelope;
-                    try {
-                        envelope = nlohmann::json::parse(artifact->value());
-                    } catch (const nlohmann::json::exception&) {
-                        return fail(core::Error::make(core::DiagnosticCode::io_failure,
-                                                      "A durable generated-global owner artifact is malformed"),
-                                    "malformed_durable_artifact");
-                    }
-                    const auto presentation = envelope.find("rpcArtifact");
-                    if (presentation == envelope.end() || !presentation->is_object())
-                        continue;
-                    const auto globals = presentation->find("globals");
-                    if (globals == presentation->end() || !globals->is_array())
-                        continue;
-                    for (const auto& value : *globals)
-                        if (const auto global = parse_global(value); global)
-                            recovered.try_emplace(global->id, *global);
-                    if (recovered.contains(symbol_id))
-                        break;
-                }
-                if (recovered.contains(symbol_id))
+            cursor.function_identities = page->function_identities;
+            cursor.next_function_index = 0U;
+            cursor.after_function_id = page->next_cursor;
+            return !cursor.function_identities.empty();
+        };
+
+        for (auto& cursor : cursors) {
+            const auto first_page = load_next_page(cursor);
+            if (!first_page)
+                return fail(first_page.error(), "dependency_page_failed");
+        }
+
+        std::unordered_set<std::string> scanned_function_ids;
+        scanned_function_ids.reserve(maximum_owner_artifact_reads);
+        bool artifact_byte_budget_exhausted{};
+        while (owner_artifact_reads < maximum_owner_artifact_reads && !artifact_byte_budget_exhausted) {
+            bool made_progress{};
+            for (auto& cursor : cursors) {
+                const auto already_typed = [&] {
+                    return std::ranges::all_of(requested_global_ids, [&recovered](const auto& id) {
+                        const auto found = recovered.find(id);
+                        return found != recovered.end() && !found->second.type_id.empty();
+                    });
+                };
+                if (already_typed())
                     break;
 
-                after_function_id = page->next_cursor;
-                if (after_function_id &&
-                    (after_function_id->empty() || after_function_id->size() > 512U ||
-                     page->function_identities.empty() ||
-                     (previous_cursor && *after_function_id <= *previous_cursor) ||
-                     *after_function_id < page->function_identities.back()))
-                    return fail(core::Error::make(core::DiagnosticCode::conflict,
-                                                  "Global dependency index returned a non-advancing continuation"),
-                                "invalid_dependency_cursor");
-            } while (after_function_id.has_value() && owner_artifact_reads < maximum_owner_artifact_reads);
+                if (cursor.next_function_index >= cursor.function_identities.size()) {
+                    if (!cursor.after_function_id)
+                        continue;
+                    const auto next_page = load_next_page(cursor);
+                    if (!next_page)
+                        return fail(next_page.error(), "dependency_page_failed");
+                    if (!*next_page)
+                        continue;
+                }
+                if (cursor.next_function_index >= cursor.function_identities.size())
+                    continue;
+
+                const auto& function_id = cursor.function_identities[cursor.next_function_index++];
+                made_progress = true;
+                if (!scanned_function_ids.insert(function_id).second)
+                    continue;
+
+                ++owner_artifact_reads;
+                const auto artifact = runtime_access_->source_durable_artifact_json(function_id);
+                if (!artifact)
+                    return fail(artifact.error(), "durable_artifact_read_failed");
+                if (!artifact->has_value())
+                    continue;
+                artifact_bytes += artifact->value().size();
+                if (artifact->value().size() > maximum_artifact_bytes || artifact_bytes > maximum_artifact_bytes) {
+                    artifact_byte_budget_exhausted = true;
+                    break;
+                }
+                nlohmann::json envelope;
+                try {
+                    envelope = nlohmann::json::parse(artifact->value());
+                } catch (const nlohmann::json::exception&) {
+                    return fail(core::Error::make(core::DiagnosticCode::io_failure,
+                                                  "A durable generated-global owner artifact is malformed"),
+                                "malformed_durable_artifact");
+                }
+                const auto presentation = envelope.find("rpcArtifact");
+                if (presentation == envelope.end() || !presentation->is_object())
+                    continue;
+                const auto globals = presentation->find("globals");
+                if (globals == presentation->end() || !globals->is_array())
+                    continue;
+                for (const auto& value : *globals) {
+                    const auto global = parse_global(value);
+                    if (!global || !requested_global_ids.contains(global->id))
+                        continue;
+                    const auto existing = recovered.find(global->id);
+                    if (existing == recovered.end())
+                        recovered.emplace(global->id, *global);
+                    else if (existing->second.type_id.empty() && !global->type_id.empty())
+                        existing->second = *global;
+                }
+                if (owner_artifact_reads >= maximum_owner_artifact_reads)
+                    break;
+            }
+            if (!made_progress)
+                break;
         }
         span.attribute("recode.source.provider.dependency_pages", static_cast<std::int64_t>(dependency_page_count));
         span.attribute("recode.source.provider.owner_artifact_reads", static_cast<std::int64_t>(owner_artifact_reads));
         span.attribute("recode.source.provider.artifact_bytes", static_cast<std::int64_t>(artifact_bytes));
         span.attribute("recode.source.provider.recovered_symbol_count", static_cast<std::int64_t>(recovered.size()));
-        span.result("recovered");
+        const auto typed_symbol_count = static_cast<std::size_t>(std::ranges::count_if(
+            recovered, [](const auto& entry) { return !entry.second.type_id.empty(); }));
+        span.attribute("recode.source.provider.typed_symbol_count",
+                       static_cast<std::int64_t>(typed_symbol_count));
+        span.attribute("recode.source.provider.read_budget_exhausted",
+                       owner_artifact_reads >= maximum_owner_artifact_reads || artifact_byte_budget_exhausted);
+        span.result(requested_global_ids.empty()
+                        ? "no_requested_globals"
+                        : typed_symbol_count == requested_global_ids.size()
+                              ? "all_requested_types_recovered"
+                              : recovered.empty() ? "no_artifact_facts" : "partial_artifact_facts");
         return recovered;
     }
 

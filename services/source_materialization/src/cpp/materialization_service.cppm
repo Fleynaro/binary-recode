@@ -231,6 +231,34 @@ public:
         return type && type->kind == core::DataTypeKind::pointer;
     }
 
+    /// @param spelling Complete emitted type-id used as the target of a native cast.
+    /// @return True for a generated unknown-width byte wrapper whose constructor preserves the source bytes.
+    [[nodiscard]] bool is_unknown_byte_type(std::string_view spelling) const {
+        spelling = trim(spelling);
+        while (spelling.starts_with("::"))
+            spelling.remove_prefix(2U);
+        if (spelling.starts_with("re::unknown_bytes<") && spelling.ends_with('>'))
+            return true;
+        if (spelling.find_first_of("*&[]()") != std::string_view::npos)
+            return false;
+        if (const auto* type = resolve_alias(spelling); type != nullptr)
+            return type->kind == core::DataTypeKind::unknown;
+        if (find_type_ && spelling.find("::") == std::string_view::npos) {
+            const auto identity = "type." + std::string{spelling};
+            if (const auto* type = resolve_alias(identity); type != nullptr)
+                return type->kind == core::DataTypeKind::unknown;
+        }
+        // Builtin unknown-width aliases are part of every generated project even when a small function closure
+        // omitted their descriptors from the request-local type snapshot.
+        constexpr std::string_view prefix{"undefined"};
+        if (!spelling.starts_with(prefix))
+            return false;
+        const auto width = spelling.substr(prefix.size());
+        return width.empty() || std::ranges::all_of(width, [](unsigned char character) {
+            return std::isdigit(character) != 0;
+        });
+    }
+
     /// Resolves a complete native byte slice assigned to a pointer field, never to an integral field or bitfield.
     /// @param receiver Root identifier for the selected field.
     /// @param member Emitted member name used after `.` or `->`.
@@ -1934,6 +1962,8 @@ public:
         }
         // Match grouped composition: declaration-based repair must see C++ type tokens, not a native provider ID.
         static_cast<void>(SourceTextRewriter::rewrite_native_type_id_spellings(request.source));
+        static_cast<void>(SourceTextRewriter::rewrite_opaque_void_pointer_expressions(
+            request.source, request.opaque_pointer_facts, request.maximum_output_bytes));
         if (request.find_expression_type) {
             FunctionExpressionTypes types{request.find_expression_type, request.target_pointer_size};
             std::size_t remaining_expression_root_bytes = maximum_expression_root_bytes;
@@ -1945,6 +1975,8 @@ public:
                 remaining_expression_root_bytes -= root.name.size() + root.type_id.size();
                 types.add(root.name, root.type_id);
             }
+            static_cast<void>(SourceTextRewriter::rewrite_unknown_byte_casts(
+                request.source, [&types](auto spelling) { return types.is_unknown_byte_type(spelling); }));
             // Normalize native byte-slice pseudo-members before checking the destination type. Otherwise a
             // separately published function misses the cast that the grouped renderer applies after this step.
             if (request.source.contains("._") || request.source.contains("->_"))
@@ -3842,6 +3874,43 @@ private:
             }
         }
 
+        std::optional<telemetry::Span> global_declaration_span;
+        if (!selected_globals.empty()) {
+            global_declaration_span.emplace("source.materialization.global_declarations",
+                                            telemetry::current_operation_id(), telemetry::SpanKind::internal, "source");
+            global_declaration_span->attribute("recode.source.file.path", input.file.relative_path);
+            global_declaration_span->attribute("recode.source.materialization.global_count",
+                                               static_cast<std::int64_t>(selected_globals.size()));
+            std::int64_t typed_global_count{};
+            std::int64_t resolved_global_type_count{};
+            std::int64_t unresolved_global_type_count{};
+            std::string untyped_global_id_sample;
+            for (const auto& [id, global] : selected_globals) {
+                if (global.type_id.empty()) {
+                    ++unresolved_global_type_count;
+                    if (untyped_global_id_sample.size() < 1024U) {
+                        if (!untyped_global_id_sample.empty())
+                            untyped_global_id_sample.push_back(',');
+                        const auto remaining = 1024U - untyped_global_id_sample.size();
+                        untyped_global_id_sample.append(id.substr(0U, remaining));
+                    }
+                    continue;
+                }
+                ++typed_global_count;
+                if (context.find_type && context.find_type(global.type_id) != nullptr)
+                    ++resolved_global_type_count;
+            }
+            global_declaration_span->attribute("recode.source.materialization.typed_global_count",
+                                               typed_global_count);
+            global_declaration_span->attribute("recode.source.materialization.resolved_global_type_count",
+                                               resolved_global_type_count);
+            global_declaration_span->attribute("recode.source.materialization.unresolved_global_type_count",
+                                               unresolved_global_type_count);
+            if (!untyped_global_id_sample.empty())
+                global_declaration_span->attribute("recode.source.materialization.untyped_global_ids",
+                                                   std::move(untyped_global_id_sample));
+        }
+
         const auto type_source =
             selected_types.empty()
                 ? std::string{}
@@ -3930,6 +3999,8 @@ private:
                     selected_globals, context, {}, {}, {}, std::addressof(input.file), initializer_expressions,
                     {}, true);
             }();
+        if (global_declaration_span)
+            global_declaration_span->result("declarations_rendered");
         struct ExtractedBlock final {
             std::string id;
             std::string body;
@@ -5273,6 +5344,12 @@ private:
             std::ranges::sort(address_cells);
             static_cast<void>(SourceTextRewriter::rewrite_native_type_id_spellings(definition));
             constexpr std::size_t maximum_definition_bytes = 72U * 1024U * 1024U;
+            if (decompilation != decompilations_by_id.end()) {
+                const auto opaque_pointer_facts =
+                    core::source_materialization_opaque_pointer_facts(*decompilation->second);
+                static_cast<void>(SourceTextRewriter::rewrite_opaque_void_pointer_expressions(
+                    definition, opaque_pointer_facts, maximum_definition_bytes));
+            }
             std::vector<std::string> enum_index_variables;
             const auto find_type_by_identity_or_source_name = [&render_context, &source_name_types](
                                                                   std::string_view type_name)
@@ -5730,6 +5807,10 @@ private:
                  [&expression_types](auto expression) { return expression_types.is_integral_member(expression); },
                   [&expression_types](auto name) { return expression_types.is_pointer(name); }, address_cells,
                   [&expression_types](auto spelling) { return expression_types.is_pointer_alias(spelling); }));
+            static_cast<void>(SourceTextRewriter::rewrite_unknown_byte_casts(
+                definition, [&expression_types](auto spelling) {
+                    return expression_types.is_unknown_byte_type(spelling);
+                }));
             const auto typed_parameters = typed_function_pointer_parameters(signature, render_context);
             static_cast<void>(SourceTextRewriter::rewrite_erased_indirect_calls(
                 definition, maximum_definition_bytes, typed_parameters));

@@ -751,7 +751,8 @@ TEST(MasmMaterialization, RejectsMissingPersistedFunctionLinkage) {
     const auto applied = masm::MaterializationService{}.apply_function_linkages(input, linkages);
 
     ASSERT_FALSE(applied);
-    EXPECT_NE(applied.error().message.find("no linker metadata for function fn.alpha"), std::string::npos);
+    EXPECT_NE(applied.error().message.find("Resolved structured MASM linkage is missing for function fn.alpha"),
+              std::string::npos);
 }
 
 TEST(MasmMaterialization, RejectsEmptyOrDuplicatePersistedFunctionLinkages) {
