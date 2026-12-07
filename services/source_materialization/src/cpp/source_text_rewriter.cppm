@@ -8317,7 +8317,8 @@ public:
         std::string& source, std::size_t body_start, const core::FunctionSnapshot& callee,
         std::string_view source_name_alias, bool has_aggregate_return_storage = false,
         std::string_view return_type_spelling = {}, std::string_view source_calling_convention = {},
-        std::uint32_t observed_integer_return_width = 0U) {
+        std::uint32_t observed_integer_return_width = 0U,
+        const std::function<bool(std::string_view)>& unverified_pointer_result_type = {}) {
         if (body_start >= source.size() || !callee.signature || return_type_spelling.empty())
             return false;
 
@@ -8328,6 +8329,9 @@ public:
         const bool observed_value = void_return && (observed_integer_return_width == 1U ||
             observed_integer_return_width == 2U || observed_integer_return_width == 4U ||
             observed_integer_return_width == 8U);
+        const bool allow_pointer_result_fallback = void_return && unverified_pointer_result_type &&
+            !callee.signature->no_return && !callee.no_return && callee.signature->source != "user" &&
+            callee.signature->source != "pdb" && callee.signature->source != "imported";
         const auto normalize_name = [](std::string_view value) {
             while (value.starts_with("::"))
                 value.remove_prefix(2U);
@@ -8490,7 +8494,8 @@ public:
                     const auto supplied_arguments = arguments->second;
                     const bool accepted_variadic_call = callee.signature->variadic &&
                                                         supplied_arguments >= expected_arguments;
-                    if ((supplied_arguments != expected_arguments && !accepted_variadic_call) || observed_value) {
+                    if ((supplied_arguments != expected_arguments && !accepted_variadic_call) || observed_value ||
+                        allow_pointer_result_fallback) {
                         // Ghidra can line-break between a class/namespace scope and its call operator. Replace
                         // that whole qualified expression so the adapter does not leave a dangling scope prefix.
                         auto call_expression_start = token_start;
@@ -8550,6 +8555,29 @@ public:
                         const auto after = source.find_first_not_of(" \t\r\n", arguments->first + 1U);
                         std::string result_conversion;
                         bool value_context{};
+                        bool pointer_result_fallback{};
+                        // An explicit native pointer cast contradicts a weak void prototype. Without a
+                        // surviving CALL output, use an explicitly unverified pointer-width invocation,
+                        // never a fabricated result. Strict execution rejects unverified_call_target.
+                        if (allow_pointer_result_fallback && !observed_value &&
+                            before != std::string::npos && before >= body_start && source[before] == ')') {
+                            const auto open = source.rfind('(', before);
+                            if (open != std::string::npos && open >= body_start) {
+                                const auto type = std::string_view{source}.substr(open + 1U, before - open - 1U);
+                                const auto prefix = open == 0U ? std::string::npos :
+                                    source.find_last_not_of(" \t\r\n", open - 1U);
+                                // Do not confuse a control-flow condition with a cast.
+                                const bool cast_context = prefix != std::string::npos &&
+                                    (std::string_view{"=,(?:"}.find(source[prefix]) != std::string_view::npos ||
+                                     std::string_view{source}.substr(0U, prefix + 1U).ends_with("return"));
+                                if (cast_context && !type.empty() &&
+                                    std::ranges::all_of(type, [](unsigned char ch) {
+                                        return std::isalnum(ch) != 0 || std::isspace(ch) != 0 ||
+                                               ch == '_' || ch == ':' || ch == '*';
+                                    }) && unverified_pointer_result_type(type))
+                                    pointer_result_fallback = true;
+                            }
+                        }
                         if (observed_value && before != std::string::npos && before >= body_start) {
                             if (source[before] == '=' && before != 0U &&
                                 std::string_view{"=!<>+-*/%&|^"}.find(source[before - 1U]) == std::string_view::npos) {
@@ -8596,14 +8624,15 @@ public:
                             }
                         }
                         const bool use_observed_value = observed_value && value_context;
-                        if (!use_observed_value && (supplied_arguments == expected_arguments || accepted_variadic_call)) {
+                        if (!use_observed_value && !pointer_result_fallback &&
+                            (supplied_arguments == expected_arguments || accepted_variadic_call)) {
                             cursor = token_end;
                             continue;
                         }
                         const auto effective_convention = source_calling_convention;
                         std::string function_pointer_type = use_observed_value
                             ? "::std::uint" + std::to_string(observed_integer_return_width * 8U) + "_t"
-                            : std::string{return_type_spelling};
+                            : pointer_result_fallback ? std::string{"::std::uintptr_t"} : std::string{return_type_spelling};
                         if (!effective_convention.empty()) {
                             function_pointer_type += " (";
                             function_pointer_type += effective_convention;

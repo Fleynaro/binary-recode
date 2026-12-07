@@ -287,6 +287,20 @@ TEST(SourceMaterializationFunctionSource, ConvertsUnknownByteCallResultUsingCano
     EXPECT_NE(result->source.find("static_cast<uint2*>( native_call() )"), std::string::npos) << result->source;
 }
 
+TEST(SourceMaterializationFunctionSource, ConvertsExplicitUnknownByteLoadsToPointerValues) {
+    const service::SourceMaterializationService renderer;
+    core::SourceMaterializationFunctionSourceRequest request;
+    request.source = "void f(int8 base) {\n  uint2* p;\n"
+                     "  p = reinterpret_cast<uint2*>(*(undefined8 *)(base + 8));\n}";
+    request.function_name = "f";
+    request.target_pointer_size = 8U;
+    request.find_expression_type = [](std::string_view) -> const core::DataTypeDescriptor* { return nullptr; };
+    const auto result = renderer.compose_function_source(std::move(request));
+    ASSERT_TRUE(result) << (result ? "" : result.error().message);
+    EXPECT_NE(result->source.find("static_cast<uint2*>( *(undefined8 *)(base + 8) )"), std::string::npos)
+        << result->source;
+}
+
 TEST(SourceMaterializationFunctionSource, RejectsUnsafeIncludePathsAndBudgetViolations) {
     const service::SourceMaterializationService renderer;
     core::SourceMaterializationFunctionSourceRequest unsafe_path;

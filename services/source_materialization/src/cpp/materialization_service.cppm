@@ -2930,13 +2930,16 @@ public:
                                                               bool has_aggregate_return_storage,
                                                               std::string_view return_type_spelling,
                                                               std::string_view calling_convention,
-                                                              std::uint32_t observed_integer_return_width = 0U) const override {
+                                                              std::uint32_t observed_integer_return_width = 0U,
+                                                              const std::function<bool(std::string_view)>&
+                                                                  unverified_pointer_result_type = {}) const override {
         return SourceTextRewriter::rewrite_mismatched_direct_call_arities(source, body_start, callee,
                                                                           source_name_alias,
                                                                           has_aggregate_return_storage,
                                                                           return_type_spelling,
                                                                           calling_convention,
-                                                                          observed_integer_return_width);
+                                                                          observed_integer_return_width,
+                                                                          unverified_pointer_result_type);
     }
 
     /// Reconstructs one-member aggregate values only at verified direct-call argument boundaries.

@@ -2221,7 +2221,8 @@ public:
         if (context.expression_type_ids_by_spelling && expression_source.contains("::") &&
             ((!source_request.implicit_global_integer_names.empty() &&
               expression_source.find_first_of("=!<>") != std::string::npos) ||
-             expression_source.contains("subpiece<") || direct_pointer_binding_count != 0U))
+             expression_source.contains("subpiece<") || direct_pointer_binding_count != 0U ||
+             expression_source.find('(') != std::string::npos))
             expression_type_spellings = context.expression_type_ids_by_spelling(expression_source);
         if (!source_request.expression_roots.empty() || !expression_type_spellings.empty() ||
             std::ranges::any_of(source_request.imported_function_calls, [](const auto& binding) {
@@ -2633,7 +2634,21 @@ public:
                         const auto found = integer_call_return_widths.find(
                             {callee.key.entry.space.name(), callee.key.entry.offset});
                         return found == integer_call_return_widths.end() ? 0U : found->second;
-                    }()));
+                    }(),
+                    context.target_pointer_size == 8U && !callee.external
+                        ? std::function<bool(std::string_view)>{[&](std::string_view type) {
+                            const auto first = type.find_first_not_of(" \t\r\n");
+                            if (first == std::string_view::npos) return false;
+                            type = type.substr(first, type.find_last_not_of(" \t\r\n") - first + 1U);
+                            if (type.ends_with('*')) return true;
+                            if (type.starts_with("::")) type.remove_prefix(2U);
+                            auto id = type;
+                            if (const auto found = expression_type_spellings.find(type);
+                                found != expression_type_spellings.end())
+                                id = found->second;
+                            const auto* resolved = resolve_typedef(id);
+                            return resolved && resolved->kind == core::DataTypeKind::pointer;
+                        }} : std::function<bool(std::string_view)>{}));
             }
             // Call qualification above can reintroduce an archive owner namespace on lambda function addresses.
             // Normalize those after every callee-specific rewrite; lambda operator functions are not always indexed

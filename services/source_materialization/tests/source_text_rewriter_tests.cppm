@@ -2511,6 +2511,30 @@ TEST(SourceMaterializationTextRewrite, PreservesObservedIntegerCallResultEvenWit
     EXPECT_EQ(no_evidence.find("register_result_cast"), std::string::npos);
 }
 
+TEST(SourceMaterializationTextRewrite, PreservesExplicitPointerUseOfWeakVoidCallWithoutRegisterEvidence) {
+    core::FunctionSnapshot callee;
+    callee.name = "target";
+    callee.signature.emplace();
+    callee.signature->return_type = core::DataTypeId{"type.void"};
+    std::string text = "void f() {\n  void_t* ptr;\n"
+                       "  ptr = (void_t*)target();\n"
+                       "  ptr = (api::Handle)target();\n"
+                       "  if (ptr) target();\n"
+                       "  target();\n}";
+    const auto body = text.find('{') + 1U;
+    const auto pointer_type = [](std::string_view type) { return type.ends_with('*') || type == "api::Handle"; };
+    auto authoritative = text;
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_mismatched_direct_call_arities(
+        text, body, callee, "target", false, "void_t", "", 0U, pointer_type));
+    EXPECT_NE(text.find("(void_t*)(*reinterpret_cast<::std::uintptr_t (*)(...)>"), std::string::npos) << text;
+    EXPECT_NE(text.find("(api::Handle)(*reinterpret_cast<::std::uintptr_t (*)(...)>"), std::string::npos) << text;
+    EXPECT_NE(text.find("if (ptr) target();"), std::string::npos) << text;
+    EXPECT_NE(text.find("\n  target();"), std::string::npos) << text;
+    callee.signature->source = "user";
+    EXPECT_FALSE(source::SourceTextRewriter::rewrite_mismatched_direct_call_arities(
+        authoritative, body, callee, "target", false, "void_t", "", 0U, pointer_type));
+}
+
 TEST(SourceMaterializationTextRewrite, CountsExplicitReceiverForThiscallArity) {
     core::FunctionSnapshot callee;
     callee.name = "operator_lambda";
