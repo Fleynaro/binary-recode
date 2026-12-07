@@ -1582,10 +1582,33 @@ BackendSourceRpcService::generated_function_artifact(
             return context_.project_state.facade->register_name(space, offset, size);
         },
         .called_functions = [this, query, source_map_instructions, pcode_call_targets, pcode_call_sites,
-                             pcode_indirect_call_sites, pcode_callsite_provenance_complete](const auto& target) {
-            return called_functions(target, source_map_instructions, query, pcode_call_targets,
-                                    pcode_call_sites, pcode_indirect_call_sites,
-                                    pcode_callsite_provenance_complete);
+                             pcode_indirect_call_sites, pcode_callsite_provenance_complete, &artifact_span](const auto& target) {
+            auto callees = called_functions(target, source_map_instructions, query, pcode_call_targets,
+                                             pcode_call_sites, pcode_indirect_call_sites,
+                                             pcode_callsite_provenance_complete);
+            // The index may have only an address/name or an old provisional ABI. Use the exact durable
+            // prototype that header generation also consumes; never enqueue native work from this path.
+            constexpr std::size_t maximum_durable_callee_recoveries{64U};
+            std::size_t recovery_count{};
+            for (auto& callee : callees) {
+                if (callee.external || recovery_count >= maximum_durable_callee_recoveries)
+                    continue;
+                if (callee.signature) {
+                    const auto& signature = *callee.signature;
+                    if (signature.source == "user" || signature.source == "pdb" ||
+                        signature.source == "imported" ||
+                        (!signature.parameters.empty() && signature.return_type.value() != "type.void"))
+                        continue;
+                }
+                ++recovery_count;
+                auto lookup = callee;
+                lookup.signature.reset();
+                if (auto signature = recoverable_function_signature(lookup, query, false))
+                    callee.signature = std::move(signature);
+            }
+            artifact_span.attribute("recode.source.function.durable_callee_prototype_lookups",
+                                    static_cast<std::int64_t>(recovery_count));
+            return callees;
         },
         .function_source_relative_path =
             [this, query](const auto& target, std::string_view extension) {

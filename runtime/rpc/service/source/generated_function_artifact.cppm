@@ -249,7 +249,8 @@ namespace rpc = recode::runtime::rpc;
         {"pointerPointeeTypeSpellings", string_array(call.pointer_pointee_type_spellings)},
         {"voidPointerParameters", boolean_array(call.void_pointer_parameters)},
         {"pointerReturn", call.pointer_return},
-        {"integralUnionMemberNames", string_array(call.integral_union_member_names)}};
+        {"integralUnionMemberNames", string_array(call.integral_union_member_names)},
+        {"exactDirectCall", call.exact_direct_call}, {"returnPointerType", call.return_pointer_type}};
 }
 
 /// Restores one verified imported-call binding after validating its bounded ABI metadata arrays.
@@ -297,7 +298,9 @@ namespace rpc = recode::runtime::rpc;
         .void_pointer_parameters = parse_booleans(value.at("voidPointerParameters"), "void-pointer parameters"),
         .pointer_return = pointer_return->boolean(),
         .integral_union_member_names =
-            parse_strings(value.at("integralUnionMemberNames"), "integral union member names")};
+            parse_strings(value.at("integralUnionMemberNames"), "integral union member names"),
+        .exact_direct_call = value.find("exactDirectCall") && value.at("exactDirectCall").boolean(),
+        .return_pointer_type = value.find("returnPointerType") ? value.at("returnPointerType").string() : std::string{}};
 }
 
 } // namespace generated_function_artifact_detail
@@ -342,7 +345,8 @@ struct GeneratedFunctionArtifact final {
     // Version 27 rebuilds ordinary source composed before typed member-to-pointer repair; version 28 retains C
     // language linkage recovered from native decompiler input so MASM never has to inspect generated C++; version 29
     // persists the exact recovered typed ABI so source maps and later file workers do not parse generated C++.
-    static constexpr std::int64_t presentation_schema_version{30};
+    // Version 31 retains exact direct-call ABI bindings and rebuilds sources after global/opaque-load repairs.
+    static constexpr std::int64_t presentation_schema_version{31};
 
     /// Reports whether a durable source presentation was produced by the current source-generation rules.
     /// Older schemas remain parseable as cached data, but their generated source must be rebuilt from native input.

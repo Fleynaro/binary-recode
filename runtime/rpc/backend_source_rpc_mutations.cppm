@@ -355,6 +355,13 @@ BackendSourceRpcService::recoverable_function_signature(const core::FunctionSnap
 
 [[nodiscard]] std::optional<core::FunctionSignature>
 BackendSourceRpcService::signature_from_durable_artifact(const decompilation_index::FunctionArtifactEnvelope& artifact, const JsonValue& envelope) {
+    // A finalized presentation has the effective typed declaration actually emitted to the header.
+    // Prefer it only for the current schema, otherwise recover from native provenance.
+    if (const auto* presentation = envelope.find("rpcArtifact");
+        presentation && GeneratedFunctionArtifact::has_current_presentation_schema(*presentation)) {
+        if (const auto* signature = presentation->find("signature"); signature && !signature->is_null())
+            return source::GeneratedFunctionArtifact::from_source_text_json(*presentation, std::nullopt, {}).signature;
+    }
     if (const auto signature = parse_durable_signature(artifact.inferred_prototype_json); signature)
         return signature;
     const auto* recovered_signature = envelope.find("recoveredSignature");

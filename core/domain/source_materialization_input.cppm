@@ -123,6 +123,8 @@ struct SourceMaterializationImportedFunctionCall final {
     std::vector<std::string> integral_union_member_names;
     /// For an internal call, matches the emitted callable spelling exactly without performing IAT or name rewrites.
     bool exact_direct_call{};
+    /// Exact emitted pointer return type, when known, for adapting an incompatible destination pointer.
+    std::string return_pointer_type;
 };
 
 /// Carries one unresolved address label whose native HighVariable metatype proves it is a pointer value.

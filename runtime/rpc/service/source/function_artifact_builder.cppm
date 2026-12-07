@@ -2056,16 +2056,19 @@ public:
             binding.exact_direct_call = true;
             const auto* return_type = resolve_call_type(callee->signature->return_type.value());
             binding.pointer_return = return_type && return_type->kind == core::DataTypeKind::pointer;
+            if (binding.pointer_return)
+                binding.return_pointer_type = context.source_parameter_type(callee->signature->return_type.value());
             for (const auto& parameter : callee->signature->parameters) {
                 const auto* type = resolve_call_type(parameter.type.value());
                 const auto* pointee = type && type->kind == core::DataTypeKind::pointer
                                           ? resolve_call_type(type->element_type) : nullptr;
+                const bool pointer = type && type->kind == core::DataTypeKind::pointer;
                 const bool object_pointer = pointee && pointee->kind != core::DataTypeKind::function_definition;
                 const bool void_pointer = object_pointer && pointee->kind == core::DataTypeKind::void_type;
-                binding.pointer_parameters.push_back(object_pointer);
+                binding.pointer_parameters.push_back(pointer);
                 binding.typed_object_pointer_parameters.push_back(object_pointer && !void_pointer);
                 binding.void_pointer_parameters.push_back(void_pointer);
-                binding.parameter_type_spellings.push_back(object_pointer ? context.source_parameter_type(parameter.type.value())
+                binding.parameter_type_spellings.push_back(pointer ? context.source_parameter_type(parameter.type.value())
                                                                           : std::string{});
                 binding.pointer_pointee_type_spellings.push_back(object_pointer ? context.source_parameter_type(type->element_type)
                                                                                 : std::string{});
@@ -2201,6 +2204,8 @@ public:
             context.timings->global_include_resolution_elapsed_us = elapsed_us(stage_started_at);
         if (context.timings != nullptr)
             stage_started_at = Clock::now();
+        // Retain direct bindings as well as imports for later grouped-file materialization.
+        artifact.imported_function_calls = source_request.imported_function_calls;
         auto composed_source = context.materialization_service->compose_function_source(std::move(source_request));
         if (!composed_source)
             throw RpcError{-32001, "Could not compose generated function source: " + composed_source.error().message};

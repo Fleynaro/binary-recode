@@ -128,8 +128,13 @@ BackendSourceRpcService::publish_queued_function_source(const core::FunctionSnap
             // Reuse only its source and ABI here; restoring the complete High-Pcode/map DTO duplicates work that
             // the RPC reader will perform lazily and serializes every file publisher behind unnecessary parsing.
             generated_source = presented_source->string();
-            if (!generated_signature)
-                generated_signature = signature_from_durable_artifact(artifact, *task_envelope);
+            // Use the same effective declaration as the saved implementation, even when the project row
+            // still carries a provisional prototype. Authoritative edits are handled by the overlay path.
+            if (!generated_signature || (generated_signature->source != "user" &&
+                generated_signature->source != "pdb" && generated_signature->source != "imported")) {
+                if (auto recovered = signature_from_durable_artifact(artifact, *task_envelope))
+                    generated_signature = std::move(recovered);
+            }
             preparation_span.attribute("recode.source.artifact.preparation_path", "durable_presentation");
             preparation_span.result("source_reused");
         } else if (has_builder_input) {
