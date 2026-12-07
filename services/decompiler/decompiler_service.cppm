@@ -5743,17 +5743,27 @@ public:
         // Recover only exact, indexed durable artifacts; never enqueue source reconstruction from a call-site query.
         bool has_callee_artifact_signature{};
         if (found && !found->external && !is_root && !is_imported_tail_target &&
-            (!found->signature || is_provisional_empty_signature(*found->signature))) {
+            (!found->signature || is_provisional_empty_signature(*found->signature) ||
+             weak_void_return(*found->signature))) {
             if (auto recovered = recover_existing_callee_signature(*found)) {
                 // A generated `void` header is only a prior decompiler guess when the project has no canonical
                 // signature. Preserve its recovered parameters, but keep the platform return register available to
                 // this call site; callers can consume EAX/RAX even when no authoritative return datatype was saved.
-                if (recovered->return_type.value() == "type.void") {
+                if (weak_void_return(*recovered)) {
                     recovered->return_type = core::DataTypeId{inferred_unknown_return_type()};
                     recovered->return_storage.clear();
                 }
-                found->signature = std::move(recovered);
-                has_callee_artifact_signature = true;
+                if (found->signature && !is_provisional_empty_signature(*found->signature)) {
+                    // A partial signature can have valid input storage even when its return is missing.
+                    // Recover the output independently instead of discarding the declared input ABI.
+                    if (!is_void_return_type(recovered->return_type.value())) {
+                        found->signature->return_type = recovered->return_type;
+                        found->signature->return_storage = recovered->return_storage;
+                    }
+                } else {
+                    found->signature = std::move(recovered);
+                    has_callee_artifact_signature = true;
+                }
             }
         }
         // Function symbols can outlive or exist independently from FunctionSnapshot rows. Install the fixup onto
@@ -5933,12 +5943,12 @@ public:
             result.infer_inputs = false;
         }
         result.return_type = signature.return_type.value();
-        if (is_root && !found->external && !result.no_return && !signature.no_return && result.infer_inputs &&
-            non_authoritative_unknown_abi && signature.return_storage.empty() &&
-            result.return_type == "type.void") {
-            // An incomplete imported ABI can also have a placeholder void return. Let the native root
-            // analysis inspect RETURN data flow before publishing an output type. Exact import, user, PDB,
-            // and forwarded thunk prototypes keep their declared returns.
+        if (is_root && !found->external && !result.no_return &&
+            !has_forwarded_import && !has_forwarded_external_callee && !found->thunk_target &&
+            weak_void_return(signature)) {
+            // Return inference is independent of input inference. A known calling convention or a
+            // fixed parameter list does not establish that the binary has no return value.
+            // Native RETURN analysis remains free to recover a genuine void function.
             result.return_type = inferred_unknown_return_type();
         }
         result.return_storage_pieces.reserve(signature.return_storage.size());
@@ -6036,6 +6046,32 @@ public:
     }
 
 private:
+    /// A void spelling may be a canonical primitive, an archive alias, or a typedef of either.
+    [[nodiscard]] bool is_void_return_type(std::string_view spelling) const {
+        std::string id{spelling};
+        for (std::size_t depth{}; depth < 16U && !id.empty(); ++depth) {
+            if (id == "type.void" || id == "void" || id == "void_t")
+                return true;
+            if (!types_)
+                return false;
+            const auto type = types_->type_by_id(id, query_.get());
+            if (!type)
+                return false;
+            if (type->kind == core::DataTypeKind::void_type)
+                return true;
+            if (type->kind != core::DataTypeKind::typedef_type || type->element_type == id)
+                return false;
+            id = type->element_type;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool weak_void_return(const core::FunctionSignature& signature) const {
+        return signature.source != "user" && signature.source != "pdb" &&
+               signature.source != "imported" && !signature.no_return &&
+               signature.return_storage.empty() && is_void_return_type(signature.return_type.value());
+    }
+
     /// Returns the width-preserving unknown used when GZF omits an authoritative return datatype.
     [[nodiscard]] std::string inferred_unknown_return_type() const {
         return architecture_.pointer_size >= 8U ? "type.undefined8" : "type.undefined4";

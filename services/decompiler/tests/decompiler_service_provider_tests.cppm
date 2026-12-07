@@ -3844,6 +3844,32 @@ TEST(DecompilerServicePrototypeProvider, UnlocksImportedPartialPrototypeWithUnkn
     EXPECT_EQ(pdb->return_type, "type.void");
 }
 
+TEST(DecompilerServicePrototypeProvider, InfersWeakVoidReturnIndependentlyOfFixedInputs) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = {core::EntityId{"weak-return"}, core::Address{code_space, 0x1828U}};
+    root.name = "weak_return";
+    core::FunctionSignature signature;
+    signature.source = "ghidra.gzf";
+    signature.return_type = core::DataTypeId{"void_t"};
+    signature.calling_convention.name = "__cdecl";
+    signature.parameters.push_back(core::FunctionParameter{
+        .name = "value", .type = core::DataTypeId{"type.int4"}, .ordinal = 0U});
+    root.signature = signature;
+    QueryPrototypeProvider provider{nullptr, code_space, root};
+    const auto inferred = provider.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(inferred);
+    EXPECT_FALSE(inferred->infer_inputs);
+    EXPECT_EQ(inferred->return_type, "type.undefined8");
+    ASSERT_EQ(inferred->parameters.size(), 1U);
+
+    root.signature->source = "user";
+    QueryPrototypeProvider explicit_void{nullptr, code_space, root};
+    const auto authoritative = explicit_void.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(authoritative);
+    EXPECT_EQ(authoritative->return_type, "void_t");
+}
+
 /// Keeps a known non-empty imported thunk ABI fixed even when its saved convention label is unknown.
 TEST(DecompilerServicePrototypeProvider, LocksImportedThunkPrototypeWithUnknownCallingConvention) {
     const core::AddressSpaceId code_space{"ram"};
