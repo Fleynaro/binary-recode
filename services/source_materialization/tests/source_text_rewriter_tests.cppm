@@ -978,6 +978,23 @@ TEST(SourceMaterializationTextRewrite, RepairsAddressValuedAssignmentsWithoutCha
     EXPECT_NE(text.find("raw = typed;"), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, PreservesPointerBitsInTypedScalarStores) {
+    std::string text = "void f(int8 base, uint4* input) {\n"
+                       "  uint8 slots[2];\n"
+                       "  uint4 narrow[2];\n"
+                       "  *(uint8*)(base + 8) = input;\n"
+                       "  slots[1] = input;\n"
+                       "  object.address = input;\n"
+                       "  narrow[1] = input;\n"
+                       "}";
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, {}, {}, {}, {}, {}, [](auto name) { return name == "object.address"; }));
+    EXPECT_NE(text.find("*(uint8*)(base + 8) = reinterpret_cast<::std::uintptr_t>(input)"), std::string::npos) << text;
+    EXPECT_NE(text.find("slots[1] = reinterpret_cast<::std::uintptr_t>(input)"), std::string::npos) << text;
+    EXPECT_NE(text.find("object.address = reinterpret_cast<::std::uintptr_t>(input)"), std::string::npos) << text;
+    EXPECT_NE(text.find("narrow[1] = input;"), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, RepairsPointerValuedStoresAndReturnsAndTypedGlobalAddresses) {
     std::string text = "void_t** f(void_t* raw, undefined1** other, int8 base) {\n"
                        "  undefined8 array[4];\n"

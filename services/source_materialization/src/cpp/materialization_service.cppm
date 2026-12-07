@@ -288,12 +288,30 @@ public:
 
     /// A pointer-width scalar storage cell may receive an address without truncating it.
     [[nodiscard]] bool is_pointer_width_integer(std::string_view expression) const {
+        const auto is_address_scalar = [&](const core::DataTypeDescriptor* type) {
+            return target_pointer_size_ != 0U && type && type->size == target_pointer_size_ &&
+                   (type->kind == core::DataTypeKind::signed_integer ||
+                    type->kind == core::DataTypeKind::unsigned_integer ||
+                    type->kind == core::DataTypeKind::unknown);
+        };
         const auto root = root_type(expression);
-        return target_pointer_size_ != 0U && root.pointer_depth == 0U && root.array_rank == 0U &&
-               root.descriptor && root.descriptor->size == target_pointer_size_ &&
-               (root.descriptor->kind == core::DataTypeKind::signed_integer ||
-                root.descriptor->kind == core::DataTypeKind::unsigned_integer ||
-                root.descriptor->kind == core::DataTypeKind::unknown);
+        if (root.pointer_depth == 0U && root.array_rank == 0U && is_address_scalar(root.descriptor))
+            return true;
+        // Resolve a complete member lvalue using the same bounded traversal as pointer-field repair.
+        const auto dot = expression.rfind('.');
+        const auto arrow = expression.rfind("->");
+        const bool through_pointer = arrow != std::string_view::npos &&
+            (dot == std::string_view::npos || arrow > dot);
+        const auto separator = through_pointer ? arrow : dot;
+        if (separator == std::string_view::npos)
+            return false;
+        const auto member = trim(expression.substr(separator + (through_pointer ? 2U : 1U)));
+        if (member.empty() || !std::ranges::all_of(member, [](unsigned char ch) {
+                return std::isalnum(ch) != 0 || ch == '_';
+            }))
+            return false;
+        const auto* selected = member_of(expression.substr(0U, separator), member, through_pointer);
+        return selected && selected->bit_size == 0U && is_address_scalar(resolve_alias(selected->type_id));
     }
 
     /// @param spelling Exact emitted typedef name, not a guessed type inferred from an identifier's prefix.

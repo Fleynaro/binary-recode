@@ -5224,14 +5224,7 @@ public:
             element_type = element_type.substr(0U, pointer);
             return is_integral_type(element_type);
         };
-        const auto is_pointer_width_integer_local = [&](std::string_view name) {
-            const auto variable = std::ranges::find(local_variables, name, &DeclaredVariable::name);
-            if (variable == local_variables.end())
-                return std::ranges::binary_search(address_storage, name) ||
-                    (resolve_pointer_width_integer && resolve_pointer_width_integer(name));
-            if (variable->is_array)
-                return false;
-            auto type = std::string_view{variable->type_spelling};
+        const auto is_pointer_width_integer_type = [](std::string_view type) {
             if (type.find_first_of("*&[]") != std::string_view::npos)
                 return false;
             if (const auto separator = type.rfind("::"); separator != std::string_view::npos)
@@ -5253,8 +5246,16 @@ public:
                 std::string_view{"unsignedlonglong"}, std::string_view{"unsignedlonglongint"},
                 std::string_view{"__int64"}, std::string_view{"unsigned__int64"}, std::string_view{"qword"}};
             return std::ranges::find(pointer_width_integer_types, normalized) !=
-                   pointer_width_integer_types.end() ||
-                   (resolve_pointer_width_integer && resolve_pointer_width_integer(name));
+                   pointer_width_integer_types.end();
+        };
+        const auto is_pointer_width_integer_local = [&](std::string_view name) {
+            const auto variable = std::ranges::find(local_variables, name, &DeclaredVariable::name);
+            if (variable == local_variables.end())
+                return std::ranges::binary_search(address_storage, name) ||
+                    (resolve_pointer_width_integer && resolve_pointer_width_integer(name));
+            return !variable->is_array &&
+                (is_pointer_width_integer_type(variable->type_spelling) ||
+                 (resolve_pointer_width_integer && resolve_pointer_width_integer(name)));
         };
         const auto find_direct_assignment_target = [&](std::size_t expression_start,
                                                        std::string_view return_pointer_type) -> std::optional<std::string> {
@@ -6563,6 +6564,7 @@ public:
                 if (skip != cursor) { cursor = skip; continue; }
                 std::string target;
                 std::string target_pointee;
+                bool integer_store{};
                 std::size_t rhs_begin{};
                 if (!return_pointee.empty() && source.compare(cursor, 6U, "return") == 0 &&
                     (cursor == 0U || !is_identifier(source[cursor - 1U])) &&
@@ -6576,19 +6578,51 @@ public:
                     const auto boundary = source.find_last_of(";{}", cursor - 1U);
                     const auto begin = boundary == std::string::npos ? body_open + 1U : boundary + 1U;
                     const auto lhs = trimmed(std::string_view{source}.substr(begin, cursor - begin));
-                    if (lhs.starts_with('*') && lhs.size() <= 4096U) {
+                    if (lhs.size() <= 4096U && lhs.starts_with('*')) {
                         if (const auto pointee = local_pointer_pointee(lhs)) {
                             target_pointee = *pointee;
                             // decltype is unevaluated, so this does not repeat address calculations or side effects.
                             target = "::std::remove_reference_t<decltype(" + std::string{lhs} + ")>";
                             rhs_begin = cursor + 1U;
+                        } else {
+                            // A scalar LOAD/STORE through an explicit pointer declarator uses that
+                            // pointee's storage width, not the address expression's type.
+                            const auto address = trimmed(lhs.substr(1U));
+                            if (const auto pointee = local_pointer_pointee(address);
+                                pointee && is_pointer_width_integer_type(*pointee))
+                                integer_store = true;
                         }
+                    } else if (lhs.size() <= 4096U && !lhs.empty()) {
+                        // Array subscripts do not denote the array itself. Require one complete,
+                        // proven integral element before storing pointer bits in it.
+                        const auto bracket = lhs.find('[');
+                        if (bracket != std::string_view::npos && is_integral_local(lhs)) {
+                            const auto root = trimmed(lhs.substr(0U, bracket));
+                            const auto local = std::ranges::find(local_variables, root, &DeclaredVariable::name);
+                            if (local != local_variables.end()) {
+                                auto type = trimmed(local->type_spelling);
+                                if (!local->is_array && type.ends_with('*'))
+                                    type = trimmed(type.substr(0U, type.size() - 1U));
+                                integer_store = is_pointer_width_integer_type(type);
+                            }
+                        }
+                        if (!integer_store && resolve_pointer_width_integer)
+                            integer_store = resolve_pointer_width_integer(lhs);
                     }
+                    if (integer_store)
+                        rhs_begin = cursor + 1U;
                 }
                 if (rhs_begin != 0U) {
                     if (const auto end = statement_end(rhs_begin)) {
                         const auto rhs = trimmed(std::string_view{source}.substr(rhs_begin, *end - rhs_begin));
-                        if (const auto source_pointee = local_pointer_pointee(rhs)) {
+                        if (integer_store) {
+                            if (local_pointer_pointee(rhs) ||
+                                (resolve_pointer_target && resolve_pointer_target(rhs))) {
+                                const auto begin = static_cast<std::size_t>(rhs.data() - source.data());
+                                assignment_edits.push_back({begin, begin + rhs.size(),
+                                    "reinterpret_cast<::std::uintptr_t>(" + std::string{rhs} + ")"});
+                            }
+                        } else if (const auto source_pointee = local_pointer_pointee(rhs)) {
                             const auto cast = pointer_boundary_cast(target_pointee, *source_pointee);
                             if (!cast.empty()) {
                                 const auto begin = static_cast<std::size_t>(rhs.data() - source.data());
