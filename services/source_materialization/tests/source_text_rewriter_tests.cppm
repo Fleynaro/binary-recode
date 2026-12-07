@@ -11,6 +11,52 @@ import std;
 namespace recode::services::source_materialization::tests {
 namespace source = recode::services::source_materialization;
 
+TEST(SourceMaterializationTextRewrite, AdaptsBareAddressStoresWithoutGlobalMetadata) {
+    std::string text =
+        "#include \"globals/data/snapshot/default.h\"\n"
+        "namespace snapshot {\n"
+        "// <recode-function id=\"fixture\">\n"
+        "void publish(uint4* parameter)\n"
+        "{\n"
+        "  uint4 *p;\n"
+        "  uint4 *local;\n"
+        "  uint8 bits;\n"
+        "  int4 scalar;\n"
+        "  p = parameter;\n"
+        "  local = p;\n"
+        "  bits = p;\n"
+        "  published = p;\n"
+        "  snapshot::graph = parameter;\n"
+        "  ordinary = scalar;\n"
+        "  *p = 7;\n"
+        "  object.member = p;\n"
+        "  array[0] = p;\n"
+        "  if (p == 0) {}\n"
+        "}\n"
+        "// </recode-function>\n"
+        "}\n";
+    const auto original = text;
+    const auto rewrite = [](std::string& source_text, bool allow_unbound) {
+        return source::SourceTextRewriter::rewrite_imported_function_calls(
+            source_text, {}, {}, {}, {}, {}, {}, {}, {}, allow_unbound);
+    };
+    auto without_global_headers = original;
+    static_cast<void>(rewrite(without_global_headers, false));
+    EXPECT_NE(without_global_headers.find("published = p;"), std::string::npos);
+    EXPECT_TRUE(rewrite(text, true));
+    EXPECT_NE(text.find("published = ::re::address_store_value<decltype(published)>(p);"), std::string::npos)
+        << text;
+    EXPECT_NE(text.find("snapshot::graph = ::re::address_store_value<decltype(snapshot::graph)>(parameter);"),
+              std::string::npos) << text;
+    EXPECT_NE(text.find("bits = reinterpret_cast<::std::uintptr_t>(p);"), std::string::npos) << text;
+    for (const auto* unchanged : {"p = parameter;", "local = p;", "ordinary = scalar;",
+                                  "*p = 7;", "object.member = p;", "array[0] = p;", "if (p == 0)"})
+        EXPECT_NE(text.find(unchanged), std::string::npos) << text;
+    const auto once = text;
+    EXPECT_FALSE(rewrite(text, true)) << text;
+    EXPECT_EQ(text, once);
+}
+
 TEST(SourceMaterializationTextRewrite, NormalizesProvenPointerAddressEquality) {
     std::string text =
         "void f(void_t** p, undefined1** q, int8 address) {\n"

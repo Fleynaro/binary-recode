@@ -181,6 +181,16 @@ BackendSourceRpcService::publish_queued_function_source(const core::FunctionSnap
         if (generated_source.empty())
             throw std::runtime_error("The generated function source is empty");
 
+        // Trace the final source selected for publication, including durable-presentation reuse.
+        // This makes an omitted address-store rewrite distinguishable from a stale artifact on disk.
+        constexpr std::string_view address_store_adapter{"::re::address_store_value<"};
+        std::int64_t address_store_adapter_count{};
+        for (std::size_t offset{}; (offset = generated_source.find(address_store_adapter, offset)) !=
+                                   std::string::npos; offset += address_store_adapter.size())
+            ++address_store_adapter_count;
+        span.attribute("recode.source.artifact.address_store_adapter_count", address_store_adapter_count);
+        span.attribute("recode.source.artifact.presentation_schema_current", has_current_presentation);
+
         const auto output_layout_started_at = std::chrono::steady_clock::now();
         auto source_relative = source::GeneratedSourceRepository::function_source_relative_path(
             function, ".cpp", context_.query_state.project_function_count);
