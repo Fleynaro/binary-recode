@@ -125,6 +125,8 @@ struct SourceMaterializationImportedFunctionCall final {
     bool exact_direct_call{};
     /// Exact emitted pointer return type, when known, for adapting an incompatible destination pointer.
     std::string return_pointer_type;
+    /// Stable type identity of the actual emitted callable result (not the caller's inferred result).
+    std::string return_type_id;
 };
 
 /// Carries one unresolved address label whose native HighVariable metatype proves it is a pointer value.

@@ -1502,7 +1502,8 @@ BackendSourceRpcService::generated_function_artifact(
                                     std::move(typed_object_pointer_parameters), std::move(pointer_parameters),
                                     std::move(pointer_pointee_type_spellings), std::move(void_pointer_parameters),
                                     pointer_return, std::move(integral_union_member_names), false,
-                                    std::move(return_pointer_type)});
+                                    std::move(return_pointer_type),
+                                    match->signature ? match->signature->return_type.value() : std::string{}});
             }
             std::vector<std::pair<std::string, bool>> unresolved_import_names;
             unresolved_import_names.reserve(imported_names.size());

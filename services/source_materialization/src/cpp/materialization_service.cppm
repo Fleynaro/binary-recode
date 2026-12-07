@@ -223,9 +223,42 @@ public:
                         type->kind == core::DataTypeKind::enumeration);
     }
 
+    /// Records a callable result separately from a variable root; ambiguous names carry no type evidence.
+    void add_call_result(std::string_view name, std::string_view type_id) {
+        if (name.empty() || type_id.empty())
+            return;
+        auto key = normalize_call_name(name);
+        const auto [found, inserted] = call_results_.try_emplace(std::move(key), type_id);
+        if (!inserted && found->second != type_id)
+            found->second.clear();
+    }
+
     /// An unknown byte scalar has an explicit representation-preserving conversion to pointer types.
     [[nodiscard]] bool is_unknown_byte_operand(std::string_view expression) const {
-        const auto root = root_type(expression);
+        auto root = root_type(expression);
+        if (!root.descriptor && root.pointer_depth == 0U && root.array_rank == 0U) {
+            // Recognize a complete direct call expression, not a call embedded in larger arithmetic.
+            expression = trim(expression);
+            const auto open = expression.find('(');
+            if (open != std::string_view::npos && expression.ends_with(')')) {
+                const auto name = trim(expression.substr(0U, open));
+                if (!name.empty() && std::ranges::all_of(name, [](unsigned char ch) {
+                        return std::isalnum(ch) != 0 || ch == '_' || ch == ':';
+                    })) {
+                    std::size_t depth{};
+                    std::size_t cursor = open;
+                    for (; cursor < expression.size(); ++cursor) {
+                        if (expression[cursor] == '(') ++depth;
+                        else if (expression[cursor] == ')' && --depth == 0U) break;
+                        else if (expression[cursor] == '"' || expression[cursor] == '\'') break;
+                    }
+                    if (cursor + 1U == expression.size()) {
+                        if (const auto found = call_results_.find(normalize_call_name(name)); found != call_results_.end())
+                            root.descriptor = resolve_alias(found->second);
+                    }
+                }
+            }
+        }
         return root.pointer_depth == 0U && root.array_rank == 0U && root.descriptor &&
                root.descriptor->kind == core::DataTypeKind::unknown && root.descriptor->size != 0U &&
                target_pointer_size_ != 0U && root.descriptor->size <= target_pointer_size_;
@@ -266,6 +299,8 @@ public:
         spelling = trim(spelling);
         while (spelling.starts_with("::"))
             spelling.remove_prefix(2U);
+        if (spelling.starts_with("decltype(") && spelling.ends_with(')'))
+            return is_unknown_byte_operand(spelling.substr(9U, spelling.size() - 10U));
         if (spelling.starts_with("re::unknown_bytes<") && spelling.ends_with('>'))
             return true;
         if (spelling.find_first_of("*&[]()") != std::string_view::npos)
@@ -344,6 +379,20 @@ private:
         name = trim(name);
         return name.starts_with("::") ? name.substr(2U) : name;
     }
+
+    [[nodiscard]] static std::string normalize_call_name(std::string_view spelling) {
+        std::string name{normalize_name(spelling)};
+        if (name.starts_with("FUN_") && name.size() > 4U &&
+            std::ranges::all_of(std::string_view{name}.substr(4U), [](unsigned char ch) {
+                return std::isxdigit(ch) != 0;
+            }))
+            std::transform(name.begin() + 4, name.end(), name.begin() + 4, [](unsigned char ch) {
+                return static_cast<char>(std::toupper(ch));
+            });
+        return name;
+    }
+
+    std::map<std::string, std::string, std::less<>> call_results_;
 
     /// @param id Identity or uniquely resolvable spelling from the bounded function context.
     /// @return Final descriptor after expanding aliases; missing and cyclic paths produce no evidence.
@@ -2007,6 +2056,8 @@ public:
                 remaining_expression_root_bytes -= root.name.size() + root.type_id.size();
                 types.add(root.name, root.type_id);
             }
+            for (const auto& binding : request.imported_function_calls)
+                types.add_call_result(binding.call_name, binding.return_type_id);
             static_cast<void>(SourceTextRewriter::rewrite_unknown_byte_casts(
                 request.source, [&types](auto spelling) { return types.is_unknown_byte_type(spelling); },
                 [&types](auto expression) { return types.is_unknown_byte_operand(expression); },
@@ -5840,6 +5891,9 @@ private:
                 static_cast<void>(SourceTextRewriter::rewrite_implicit_this_identifier(
                     definition, emitted_receiver_name));
             }
+            if (artifact != artifacts_by_id.end())
+                for (const auto& binding : artifact->second->imported_function_calls)
+                    expression_types.add_call_result(binding.call_name, binding.return_type_id);
             static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
                 definition, artifact != artifacts_by_id.end()
                                 ? std::span<const core::SourceMaterializationImportedFunctionCall>{

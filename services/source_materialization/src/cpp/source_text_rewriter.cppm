@@ -5293,8 +5293,8 @@ public:
             };
             const auto destination = compact(local->type_spelling);
             const auto returned = compact(return_pointer_type);
-            if (!destination.ends_with('*') || destination == returned ||
-                destination == "void*" || destination == "void_t*")
+            if ((!destination.ends_with('*') && (!resolve_pointer_target || !resolve_pointer_target(target))) ||
+                destination == returned || destination == "void*" || destination == "void_t*")
                 return std::nullopt;
             return std::string{target};
         };
@@ -6271,7 +6271,9 @@ public:
             const auto variable = std::ranges::find(
                 local_variables, name, &DeclaredVariable::name);
             const bool address_cell = variable == local_variables.end() && std::ranges::binary_search(address_storage, name);
-            if (!address_cell && (variable == local_variables.end() || variable->is_array ||
+            const bool integer_destination = !address_cell && variable != local_variables.end() &&
+                !variable->is_array && is_pointer_width_integer_local(name);
+            if (!address_cell && !integer_destination && (variable == local_variables.end() || variable->is_array ||
                 (variable->type_spelling.find('*') == std::string::npos &&
                  (!resolve_pointer_target || !resolve_pointer_target(name)))))
                 return true;
@@ -6366,22 +6368,38 @@ public:
             if (statement_end == source.size() || statement_end == expression_start)
                 return true;
             const auto expression = std::string_view{source}.substr(expression_start, statement_end - expression_start);
-            if (address_cell) {
-                // The fallback has no declared pointee, so preserve the bits only when the complete RHS is a
-                // declared pointer. Do not reinterpret any integer computations or inferred function results.
-                const auto last = expression.find_last_not_of(" \t\r\n");
-                if (last == std::string_view::npos)
-                    return true;
-                const auto operand = expression.substr(0U, last + 1U);
-                if (!local_pointer_pointee(operand) && (!resolve_pointer_target || !resolve_pointer_target(operand)))
-                    return true;
-            } else if (!is_integral_expression(is_integral_expression, expression) || is_zero_integer_literal(expression)) {
-                return true;
-            }
             const auto first = expression.find_first_not_of(" \t\r\n");
+            const auto last = expression.find_last_not_of(" \t\r\n");
+            if (first == std::string_view::npos)
+                return true;
+            const auto operand = expression.substr(first, last - first + 1U);
+            const auto source_pointee = local_pointer_pointee(operand);
+            std::string cast_prefix;
+            if (address_cell || integer_destination) {
+                // Array decay and pointer-to-integer conversion preserve an address, not the
+                // array's first element. A real uintptr_t intermediate also works with byte wrappers.
+                if (!source_pointee && (!resolve_pointer_target || !resolve_pointer_target(operand)))
+                    return true;
+                cast_prefix = address_cell ? "reinterpret_cast<decltype(" + std::string{name} + ")>("
+                                           : "reinterpret_cast<::std::uintptr_t>(";
+            } else if (is_integral_expression(is_integral_expression, operand) && !is_zero_integer_literal(operand)) {
+                cast_prefix = "reinterpret_cast<decltype(" + std::string{name} + ")>(";
+            } else {
+                const auto target_pointee = local_pointer_pointee(name);
+                if (!target_pointee || !source_pointee || *target_pointee == *source_pointee)
+                    return true;
+                const bool target_void = *target_pointee == "void" || *target_pointee == "void_t";
+                const bool source_void = *source_pointee == "void" || *source_pointee == "void_t";
+                if (target_void || (source_pointee->find("const") != std::string::npos &&
+                    target_pointee->find("const") == std::string::npos) ||
+                    (source_pointee->find("volatile") != std::string::npos &&
+                    target_pointee->find("volatile") == std::string::npos))
+                    return true;
+                cast_prefix = (source_void ? "static_cast<decltype(" : "reinterpret_cast<decltype(") +
+                    std::string{name} + ")>(";
+            }
             assignment_edits.push_back({expression_start, statement_end,
-                                         "reinterpret_cast<decltype(" + std::string{name} + ")>(" +
-                                            std::string{expression.substr(first)} + ")"});
+                                         cast_prefix + std::string{operand} + ")"});
             return true;
         }));
         std::ranges::sort(assignment_edits, [](const AssignmentEdit& left, const AssignmentEdit& right) {

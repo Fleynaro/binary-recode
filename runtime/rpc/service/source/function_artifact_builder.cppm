@@ -2062,7 +2062,8 @@ public:
             core::SourceMaterializationImportedFunctionCall binding;
             binding.call_name = spelling;
             binding.exact_direct_call = true;
-            const auto* return_type = resolve_call_type(callee->signature->return_type.value());
+            binding.return_type_id = callee->signature->return_type.value();
+            const auto* return_type = resolve_call_type(binding.return_type_id);
             binding.pointer_return = return_type && return_type->kind == core::DataTypeKind::pointer;
             if (binding.pointer_return)
                 binding.return_pointer_type = context.source_parameter_type(callee->signature->return_type.value());
@@ -2093,7 +2094,8 @@ public:
                 binding.void_pointer_parameters = {true};
                 binding.pointer_pointee_type_spellings = {"void"};
             }
-            if (binding.pointer_return || std::ranges::any_of(binding.pointer_parameters, std::identity{})) {
+            if (binding.pointer_return || (return_type && return_type->kind == core::DataTypeKind::unknown) ||
+                std::ranges::any_of(binding.pointer_parameters, std::identity{})) {
                 source_request.imported_function_calls.push_back(std::move(binding));
                 ++direct_pointer_binding_count;
             }
@@ -2129,7 +2131,10 @@ public:
               expression_source.find_first_of("=!<>") != std::string::npos) ||
              expression_source.contains("subpiece<")))
             expression_type_spellings = context.expression_type_ids_by_spelling(expression_source);
-        if (!source_request.expression_roots.empty() || !expression_type_spellings.empty()) {
+        if (!source_request.expression_roots.empty() || !expression_type_spellings.empty() ||
+            std::ranges::any_of(source_request.imported_function_calls, [](const auto& binding) {
+                return !binding.return_type_id.empty();
+            })) {
             source_request.find_expression_type = [&context, &expression_type_spellings](std::string_view id) {
                 if (const auto* type = type_descriptor(context, id))
                     return type;

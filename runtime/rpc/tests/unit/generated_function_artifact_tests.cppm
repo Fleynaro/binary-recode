@@ -2149,6 +2149,7 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, SourceTextPresentationRestoresCLinkage
     binding.imported_symbol_name = "consume";
     binding.exact_direct_call = true;
     binding.return_pointer_type = "void_t**";
+    binding.return_type_id = "type.example.pointer";
     generated.imported_function_calls.push_back(binding);
     auto presentation = generated.to_json();
     presentation.object().insert_or_assign(
@@ -2185,6 +2186,7 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, SourceTextPresentationRestoresCLinkage
     EXPECT_EQ(restored.imported_function_calls.front().call_name, "api::consume");
     EXPECT_TRUE(restored.imported_function_calls.front().exact_direct_call);
     EXPECT_EQ(restored.imported_function_calls.front().return_pointer_type, "void_t**");
+    EXPECT_EQ(restored.imported_function_calls.front().return_type_id, "type.example.pointer");
     EXPECT_TRUE(restored.high_pcode_operations.empty());
 }
 

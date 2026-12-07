@@ -894,6 +894,17 @@ TEST(SourceMaterializationTextRewrite, AdaptsNativePointerLoadsAndAddressLabelCa
     EXPECT_NE(text.find("FUN_14000889c(reinterpret_cast<code*>(callback))"), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, RepairsAddressValuedAssignmentsWithoutChangingStorage) {
+    std::string text = "void f(void_t* raw, undefined1** input) {\n"
+                       "  uint8 address;\n  undefined8 array[4];\n  int4* typed;\n  void_t** slot;\n"
+                       "  address = array;\n  typed = raw;\n  slot = input;\n  raw = typed;\n}";
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text));
+    EXPECT_NE(text.find("address = reinterpret_cast<::std::uintptr_t>(array)"), std::string::npos) << text;
+    EXPECT_NE(text.find("typed = static_cast<decltype(typed)>(raw)"), std::string::npos) << text;
+    EXPECT_NE(text.find("slot = reinterpret_cast<decltype(slot)>(input)"), std::string::npos) << text;
+    EXPECT_NE(text.find("raw = typed;"), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, KeepsStandardObjectToVoidPointerConversionImplicit) {
     std::string text = "void f() {\n"
                        "int8* object_address;\n"
