@@ -738,7 +738,8 @@ namespace {
     std::span<const core::Symbol> symbols = {},
     std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_typed_global_symbol = {},
     std::span<const core::DataObject> data_objects = {},
-    std::function<std::optional<core::Bytes>(std::uint64_t, std::uint32_t)> read_readonly_global_bytes = {}) {
+    std::function<std::optional<core::Bytes>(std::uint64_t, std::uint32_t)> read_readonly_global_bytes = {},
+    bool typed_call_boundaries = false) {
     const std::map<std::string, std::pair<std::string, std::string>> variable_renames;
     const std::map<std::string, std::pair<std::string, std::string>> global_renames;
     const std::map<std::string, std::pair<std::string, std::string>> function_renames;
@@ -783,6 +784,7 @@ namespace {
     const source::GeneratedFunctionArtifactBuildContext build_context{
         .materialization_service = std::addressof(materialization_service),
         .data_types = data_types,
+        .target_pointer_size = typed_call_boundaries ? 8U : 0U,
         .namespace_path_mappings = std::move(namespace_path_mappings),
         .data_objects = data_objects,
         .symbols = symbols,
@@ -822,6 +824,11 @@ namespace {
             const auto found = type_names.find(std::string{type_id});
             return found == type_names.end() ? std::string{type_id} : found->second;
         },
+        .source_parameter_type = typed_call_boundaries
+            ? std::function<std::string(std::string_view)>{[&source_type_declaration](std::string_view id) {
+                return source_type_declaration(id, {});
+            }}
+            : std::function<std::string(std::string_view)>{},
         .type_source_path = [type_source_paths = std::move(type_source_paths)](
                                 std::string_view type_id) -> std::optional<std::string> {
             const auto found = type_source_paths.find(std::string{type_id});
@@ -913,6 +920,43 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, UsesCanonicalNameInPlaceOfNativeAddres
     EXPECT_NE(artifact.source.find("void_t __cdecl __acrt_errno_map_os_error_ptd(uint8 param_1)"), std::string::npos)
         << artifact.source;
     EXPECT_EQ(artifact.source.find("FUN_140002AB4"), std::string::npos) << artifact.source;
+}
+
+TEST(RuntimeRpcGeneratedFunctionArtifact, RepairsDirectCallWithRecoveredDeclaratorTypeIds) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot caller;
+    caller.key = {core::EntityId{"FUN_140001000"}, core::Address{ram, 0x140001000U}};
+    caller.name = "caller";
+    core::FunctionSnapshot callee;
+    callee.key = {core::EntityId{"FUN_140001100"}, core::Address{ram, 0x140001100U}};
+    callee.name = "consume";
+    callee.namespace_name = "api";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"void_t**"};
+    signature.parameters = {
+        core::FunctionParameter{.name = "address", .type = core::DataTypeId{"int8"}, .ordinal = 0U},
+        core::FunctionParameter{.name = "pointer", .type = core::DataTypeId{"void_t**"}, .ordinal = 1U},
+    };
+    callee.signature = signature;
+    core::Decompilation decompilation;
+    decompilation.function = caller.key;
+    decompilation.c_source = "void caller() {\n"
+        "  undefined8 storage[4];\n"
+        "  undefined1** result;\n"
+        "  result = consume(storage, (undefined1**)0x1234);\n"
+        "}";
+    const std::array callees{callee};
+    const std::array types{core::DataTypeDescriptor{.id = "type.int8", .name = "int8",
+        .kind = core::DataTypeKind::signed_integer, .size = 8U}};
+    const auto artifact = build_named_function_artifact(
+        caller, decompilation, types, nullptr, {}, {}, callees, {}, {},
+        source::GeneratedFunctionArtifactBuildMode::source_text, {}, {}, {}, {}, {}, {}, {}, {}, true);
+    EXPECT_NE(artifact.source.find("reinterpret_cast<::std::uintptr_t>(storage)"), std::string::npos)
+        << artifact.source;
+    EXPECT_NE(artifact.source.find("reinterpret_cast<void_t**>((undefined1**)0x1234)"), std::string::npos)
+        << artifact.source;
+    EXPECT_NE(artifact.source.find("reinterpret_cast<decltype(result)>(api::consume("), std::string::npos)
+        << artifact.source;
 }
 
 /// Uses a compact-through-void static_cast only when direct thiscall receiver structures differ.

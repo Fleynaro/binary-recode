@@ -2069,17 +2069,34 @@ public:
         const auto resolve_call_type = [&](std::string_view id) -> const core::DataTypeDescriptor* {
             for (std::size_t depth{}; depth < 16U && !id.empty(); ++depth) {
                 const auto* type = type_descriptor(context, id);
+                if (!type) {
+                    // Recovered signatures can store a native spelling rather than a catalog identity.
+                    if (const auto builtin = source_materialization::TypeRendering::builtin_type_identity_from_source(id))
+                        type = type_descriptor(context, builtin->value());
+                }
                 if (!type || type->kind != core::DataTypeKind::typedef_type)
                     return type;
                 id = type->element_type;
             }
             return nullptr;
         };
+        const auto emitted_pointer_pointee = [](std::string_view declarator) {
+            std::string compact;
+            for (const unsigned char ch : declarator)
+                if (!std::isspace(ch)) compact.push_back(static_cast<char>(ch));
+            if (compact.starts_with("::")) compact.erase(0U, 2U);
+            if (!compact.ends_with('*') || compact.find_first_of("&[]()") != std::string::npos)
+                return std::string{};
+            compact.pop_back();
+            return compact;
+        };
         if (artifact.signature && context.source_parameter_type) {
             const auto& return_id = artifact.signature->return_type.value();
-            if (const auto* result_type = resolve_call_type(return_id);
-                result_type && result_type->kind == core::DataTypeKind::pointer)
-                source_request.function_return_pointer_type = context.source_parameter_type(return_id);
+            const auto* result_type = resolve_call_type(return_id);
+            auto rendered = context.source_parameter_type(return_id);
+            if (!emitted_pointer_pointee(rendered).empty() ||
+                (result_type && result_type->kind == core::DataTypeKind::pointer))
+                source_request.function_return_pointer_type = std::move(rendered);
         }
         std::size_t direct_pointer_binding_count{};
         for (const auto& [spelling, callee] : direct_prototypes) {
@@ -2093,32 +2110,42 @@ public:
             binding.exact_direct_call = true;
             binding.return_type_id = callee->signature->return_type.value();
             const auto* return_type = resolve_call_type(binding.return_type_id);
-            binding.pointer_return = return_type && return_type->kind == core::DataTypeKind::pointer;
+            auto rendered_return = context.source_parameter_type(binding.return_type_id);
+            binding.pointer_return = !emitted_pointer_pointee(rendered_return).empty() ||
+                (return_type && return_type->kind == core::DataTypeKind::pointer);
             if (binding.pointer_return)
-                binding.return_pointer_type = context.source_parameter_type(callee->signature->return_type.value());
+                binding.return_pointer_type = std::move(rendered_return);
             for (const auto& parameter : callee->signature->parameters) {
                 const auto* type = resolve_call_type(parameter.type.value());
                 const auto* pointee = type && type->kind == core::DataTypeKind::pointer
                                           ? resolve_call_type(type->element_type) : nullptr;
-                const bool pointer = type && type->kind == core::DataTypeKind::pointer;
-                const bool address_scalar = type && context.target_pointer_size != 0U &&
+                auto rendered = context.source_parameter_type(parameter.type.value());
+                // The C++ header can intentionally render an opaque native pointer as void*, and recovered
+                // signature IDs can be literal declarators (e.g. undefined1**). Prefer the emitted declarator
+                // over its native pointee descriptor; otherwise the cast may target a different type than MSVC sees.
+                auto emitted_pointee = emitted_pointer_pointee(rendered);
+                const bool pointer = !emitted_pointee.empty() ||
+                    (type && type->kind == core::DataTypeKind::pointer);
+                const bool address_scalar = !pointer && type && context.target_pointer_size != 0U &&
                     type->size == context.target_pointer_size &&
                     (type->kind == core::DataTypeKind::signed_integer ||
                      type->kind == core::DataTypeKind::unsigned_integer ||
                      type->kind == core::DataTypeKind::unknown);
-                const auto rendered = (pointer || address_scalar)
-                    ? context.source_parameter_type(parameter.type.value()) : std::string{};
                 binding.pointer_width_scalar_parameters.push_back(address_scalar);
                 const bool function_pointer = (pointee && pointee->kind == core::DataTypeKind::function_definition) ||
-                    rendered == "code*" || rendered == "code *" || rendered == "::code*" || rendered == "::code *";
-                const bool object_pointer = pointee && !function_pointer;
-                const bool void_pointer = object_pointer && pointee->kind == core::DataTypeKind::void_type;
+                    emitted_pointee == "code";
+                if (emitted_pointee.empty() && pointee && !function_pointer)
+                    emitted_pointee = context.source_parameter_type(type->element_type);
+                const bool object_pointer = pointer && !function_pointer && !emitted_pointee.empty();
+                const bool void_pointer = object_pointer &&
+                    (emitted_pointee == "void" || emitted_pointee == "void_t" ||
+                     emitted_pointee == "::void" || emitted_pointee == "::void_t" ||
+                     (pointee && pointee->kind == core::DataTypeKind::void_type));
                 binding.pointer_parameters.push_back(pointer);
                 binding.typed_object_pointer_parameters.push_back(object_pointer && !void_pointer);
                 binding.void_pointer_parameters.push_back(void_pointer);
-                binding.parameter_type_spellings.push_back(rendered);
-                binding.pointer_pointee_type_spellings.push_back(object_pointer ? context.source_parameter_type(type->element_type)
-                                                                                : std::string{});
+                binding.parameter_type_spellings.push_back(pointer || address_scalar ? std::move(rendered) : std::string{});
+                binding.pointer_pointee_type_spellings.push_back(object_pointer ? std::move(emitted_pointee) : std::string{});
             }
             if (source_materialization::TypeRendering::host_crt_declaration(callee->name, callee->namespace_name) ==
                 source_materialization::TypeRendering::HostCrtDeclaration::msize_base) {
