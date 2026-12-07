@@ -267,8 +267,10 @@ struct SourceMaterializationFunctionTextRewriteRequest final {
 struct SourceMaterializationExpressionRoot final {
     /// Exact source identifier at the start of a member or array expression.
     std::string name;
-    /// Stable data-type identity for the identifier, including pointer or array wrappers.
+    /// Stable data-type identity, possibly missing for an address-resolved global declaration.
     std::string type_id;
+    /// True only for an address-resolved global with a generated declaration, not a recovered local.
+    bool global_declaration{};
 };
 
 /// Carries native P-code evidence for an otherwise void-typed pointer expression.

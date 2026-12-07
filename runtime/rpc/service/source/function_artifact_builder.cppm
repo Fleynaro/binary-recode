@@ -2215,13 +2215,14 @@ public:
             if (type.empty() || !descriptor || descriptor->kind == core::DataTypeKind::void_type ||
                 (descriptor->kind == core::DataTypeKind::unknown && descriptor->size == 0U))
                 type = primitive_global_type_id(global.size);
-            if (type.empty()) continue;
             const auto source_namespace = context.source_namespace_name
                                               ? context.source_namespace_name(global.namespace_name)
                                               : global.namespace_name;
             const auto name = context.materialization_service->source_global_qualified_name(
                 global.name, source_namespace, global.id);
-            source_request.expression_roots.push_back({name, std::move(type)});
+            // Identity and type are independent facts. The global header can recover a type or
+            // extent from other functions or selected data objects after this artifact is built.
+            source_request.expression_roots.push_back({name, std::move(type), true});
         }
         // Parameters and globals win for identities supplied by durable declarations. Recovered locals provide
         // evidence for otherwise untyped receivers and for typedef names appearing in explicit native casts.

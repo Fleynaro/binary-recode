@@ -122,6 +122,25 @@ public:
             roots_.try_emplace(std::string{normalize_name(name)}, Root{std::string{type}, array_rank});
     }
 
+    /// Retains a verified global identity even when this function has no type descriptor for it.
+    void add_global(std::string_view name, std::string_view type) {
+        if (!name.empty())
+            global_names_.emplace(normalize_name(name));
+        add(name, type);
+    }
+
+    /// Match the actual emitted global identity, never a leaf in an unrelated namespace.
+    /// The assignment scanner separately rejects local declarations that shadow a global.
+    [[nodiscard]] bool is_global(std::string_view name) const {
+        name = trim(name);
+        const auto key = normalize_name(name);
+        if (global_names_.contains(key))
+            return true;
+        return !source_namespace_.empty() && name == key && !key.empty() &&
+               key.find("::") == std::string_view::npos &&
+               global_names_.contains(source_namespace_ + "::" + std::string{key});
+    }
+
     /// Looks up a field only along a chain of named members and indexed array/pointer expressions.
     /// @param operand Receiver expression, without the final member operator.
     /// @param member Exact source spelling of the final field.
@@ -621,6 +640,7 @@ private:
     std::string source_namespace_;
     /// Only names from selected parameters, locals, and resolved globals; released after this function.
     std::map<std::string, Root, std::less<>> roots_;
+    std::set<std::string, std::less<>> global_names_;
 };
 
 } // namespace
@@ -2186,7 +2206,10 @@ public:
                     return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
                                                        "Function expression roots exceed their text budget", {}});
                 remaining_expression_root_bytes -= root.name.size() + root.type_id.size();
-                types.add(root.name, root.type_id);
+                if (root.global_declaration)
+                    types.add_global(root.name, root.type_id);
+                else
+                    types.add(root.name, root.type_id);
             }
             // The durable expression roots may omit a native temporary. Preserve local shadowing
             // before resolving short global names in the enclosing namespace.
@@ -2218,7 +2241,8 @@ public:
                 [&types](auto target) { return types.is_pointer(target); }, request.implicit_global_integer_names,
                 [&types](auto name) { return types.is_pointer_alias(name); },
                 [&types](auto name) { return types.is_pointer_width_integer(name); },
-                request.function_return_pointer_type));
+                request.function_return_pointer_type,
+                [&types](auto name) { return types.is_global(name); }));
             static_cast<void>(SourceTextRewriter::rewrite_unknown_byte_casts(
                 request.source, [&types](auto spelling) { return types.is_unknown_byte_type(spelling); },
                 [&types](auto expression) { return types.is_unknown_byte_operand(expression); },
@@ -5686,7 +5710,7 @@ private:
                      (descriptor->kind == core::DataTypeKind::unknown && descriptor->size == 0U)) &&
                     (global.size == 1U || global.size == 2U || global.size == 4U || global.size == 8U))
                     type = "type.uint" + std::to_string(global.size);
-                expression_types.add(TypeRendering::source_global_qualified_name(
+                expression_types.add_global(TypeRendering::source_global_qualified_name(
                     global.name, global.namespace_name, global.id, render_context.source_namespace_name), type);
             }
             const auto resolve_alias = [&find_type_by_identity_or_source_name](
@@ -6065,7 +6089,8 @@ private:
                   [&expression_types](auto spelling) { return expression_types.is_pointer_alias(spelling); },
                   [&expression_types](auto name) { return expression_types.is_pointer_width_integer(name); },
                   signature && render_context.source_type_spelling
-                      ? render_context.source_type_spelling(signature->return_type.value()) : std::string{}));
+                      ? render_context.source_type_spelling(signature->return_type.value()) : std::string{},
+                  [&expression_types](auto name) { return expression_types.is_global(name); }));
             static_cast<void>(SourceTextRewriter::rewrite_unknown_byte_casts(
                 definition, [&expression_types](auto spelling) {
                     return expression_types.is_unknown_byte_type(spelling);

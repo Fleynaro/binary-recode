@@ -383,6 +383,46 @@ TEST(SourceMaterializationFunctionSource, ResolvesUnqualifiedPointerWidthGlobals
     }
 }
 
+TEST(SourceMaterializationFunctionSource, DefersAddressStoresToActualGlobalDeclarations) {
+    const service::SourceMaterializationService renderer;
+    const core::DataTypeDescriptor stale_pointer{.id = "type.stale_pointer", .name = "uint4*",
+                                                 .kind = core::DataTypeKind::pointer, .size = 8U};
+    core::SourceMaterializationFunctionSourceRequest request;
+    request.function_name = "publish";
+    request.function_namespace = "snapshot";
+    request.target_pointer_size = 8U;
+    request.source = "uint4 __fastcall publish(void)\n{\n"
+                     "  uint4 *puVar1;\n"
+                     "  uint4 *shadow;\n"
+                     "  puVar1 = (uint4 *)(*::re::unverified_call_target\n"
+                     "    (reinterpret_cast<undefined8 (*)(undefined8)>(&KERNEL32_DLL::LocalAlloc)))(0x40);\n"
+                     "  if (puVar1 == 0) { return 0; }\n"
+                     "  *puVar1 = 0x345;\n"
+                     "  puVar1[1] = 0x789;\n"
+                     "  published = puVar1;\n"
+                     "  graph = puVar1;\n"
+                     "  snapshot::graph = puVar1;\n"
+                     "  shadow = puVar1;\n"
+                     "  foreign = puVar1;\n"
+                     "  return puVar1[1] ^ *puVar1;\n"
+                     "}";
+    request.expression_roots = {{"snapshot::published", "", true},
+                                {"snapshot::graph", stale_pointer.id, true},
+                                {"snapshot::shadow", "", true},
+                                {"other::foreign", "", true}};
+    request.find_expression_type = [&](std::string_view id) -> const core::DataTypeDescriptor* {
+        return id == stale_pointer.id ? &stale_pointer : nullptr;
+    };
+    const auto result = renderer.compose_function_source(std::move(request));
+    ASSERT_TRUE(result) << (result ? "" : result.error().message);
+    for (const auto* expected : {
+             "published = ::re::address_store_value<decltype(published)>(puVar1);",
+             "graph = ::re::address_store_value<decltype(graph)>(puVar1);",
+             "snapshot::graph = ::re::address_store_value<decltype(snapshot::graph)>(puVar1);",
+             "shadow = puVar1;", "foreign = puVar1;", "*puVar1 = 0x345;", "puVar1[1] = 0x789;"})
+        EXPECT_NE(result->source.find(expected), std::string::npos) << result->source;
+}
+
 TEST(SourceMaterializationFunctionSource, RejectsUnsafeIncludePathsAndBudgetViolations) {
     const service::SourceMaterializationService renderer;
     core::SourceMaterializationFunctionSourceRequest unsafe_path;

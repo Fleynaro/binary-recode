@@ -2712,6 +2712,8 @@ TEST(SourceMaterializationService, OmitsCallDispatchHelpersFromBuiltins) {
     EXPECT_EQ(output->files.front().content.find("function_pointer_traits"), std::string::npos);
     EXPECT_EQ(output->files.front().content.find("invoke_return_storage"), std::string::npos);
     EXPECT_EQ(output->files.front().content.find("namespace recode_call"), std::string::npos);
+    EXPECT_NE(output->files.front().content.find("inline auto address_store_value(Value value)"), std::string::npos);
+    EXPECT_NE(output->files.front().content.find("sizeof(Target) == sizeof(Value)"), std::string::npos);
     EXPECT_EQ(output->files.front().content.find("invoke_unknown"), std::string::npos)
         << output->files.front().content;
 }

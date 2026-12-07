@@ -5108,6 +5108,7 @@ public:
     /// @param resolve_pointer_target Optional type evidence for store targets declared with pointer aliases.
     /// @param address_storage Sorted names backed by emitted pointer-width integer storage outside the function.
     /// @param resolve_pointer_type Optional proof that an exact type spelling denotes a pointer alias.
+    /// @param resolve_global_target Optional identity evidence for a separately emitted global declaration.
     /// @return True when a call expression or a pointer assignment was rewritten.
     [[nodiscard]] static bool rewrite_imported_function_calls(
         std::string& source,
@@ -5117,7 +5118,8 @@ public:
         std::span<const std::string> address_storage = {},
         const std::function<bool(std::string_view)>& resolve_pointer_type = {},
         const std::function<bool(std::string_view)>& resolve_pointer_width_integer = {},
-        std::string_view function_return_pointer_type = {}) {
+        std::string_view function_return_pointer_type = {},
+        const std::function<bool(std::string_view)>& resolve_global_target = {}) {
         constexpr std::string_view import_prefix{"__imp_"};
         auto local_variables = collect_simple_declared_variables(source, 16U * 1024U * 1024U);
         // The same argument-type evidence is needed for formal parameters and function locals. Recover the
@@ -6471,8 +6473,12 @@ public:
             const auto variable = std::ranges::find(
                 local_variables, name, &DeclaredVariable::name);
             const bool address_cell = variable == local_variables.end() && std::ranges::binary_search(address_storage, name);
-            const bool integer_destination = !address_cell && is_pointer_width_integer_local(name);
-            if (!address_cell && !integer_destination && (variable == local_variables.end() || variable->is_array ||
+            const bool global_destination = !address_cell && variable == local_variables.end() &&
+                resolve_global_target && resolve_global_target(name);
+            const bool integer_destination = !address_cell && !global_destination &&
+                is_pointer_width_integer_local(name);
+            if (!address_cell && !global_destination && !integer_destination &&
+                (variable == local_variables.end() || variable->is_array ||
                 (variable->type_spelling.find('*') == std::string::npos &&
                  (!resolve_pointer_target || !resolve_pointer_target(name)))))
                 return true;
@@ -6578,7 +6584,13 @@ public:
             const auto operand = expression.substr(first, last - first + 1U);
             const auto source_pointee = address_expression_pointee(operand);
             std::string cast_prefix;
-            if (address_cell || integer_destination) {
+            if (global_destination) {
+                if (!is_address_expression(operand))
+                    return true;
+                // The global declaration is materialized independently and may have stronger type
+                // evidence than this function. Let C++ resolve its actual type at the store boundary.
+                cast_prefix = "::re::address_store_value<decltype(" + std::string{name} + ")>(";
+            } else if (address_cell || integer_destination) {
                 // Array decay and pointer-to-integer conversion preserve an address, not the
                 // array's first element. A real uintptr_t intermediate also works with byte wrappers.
                 if (!is_address_expression(operand))
