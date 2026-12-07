@@ -3681,8 +3681,8 @@ public:
 
         // These imported CRT entry points already have platform declarations in the target's C runtime headers.
         // Re-emitting an archive prototype with a different return type or exception specification is ill-formed.
-        const bool platform_declares_function = function.namespace_name.empty() &&
-                                                (function.name == "__doserrno" || function.name == "_msize_base");
+        const bool platform_declares_function = TypeRendering::host_crt_declaration(function.name,
+            function.namespace_name) != TypeRendering::HostCrtDeclaration::none;
         const bool member_function = signature && signature->this_call;
         const auto qualified_function_name = TypeRendering::source_qualified_function_name(
             function.name, function.namespace_name, context.source_namespace_name);

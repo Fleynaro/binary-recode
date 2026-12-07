@@ -1426,6 +1426,7 @@ BackendSourceRpcService::generated_function_artifact(
                 std::vector<bool> void_pointer_parameters;
                 std::vector<std::string> integral_union_member_names;
                 bool pointer_return{};
+                std::string return_pointer_type;
                 if (match->signature) {
                     const auto resolve_aliases = [&](std::string_view id) -> const core::DataTypeDescriptor* {
                         for (std::size_t depth{}; depth < 16U && !id.empty(); ++depth) {
@@ -1439,6 +1440,9 @@ BackendSourceRpcService::generated_function_artifact(
                     const auto* resolved_return_type = resolve_aliases(match->signature->return_type.value());
                     pointer_return = resolved_return_type != nullptr &&
                                      resolved_return_type->kind == core::DataTypeKind::pointer;
+                    if (pointer_return)
+                        return_pointer_type = source::GeneratedSourceTextBuilder::render_signature_type_declaration(
+                            match->signature->return_type.value(), {}, function_source_text_context);
                     parameter_type_spellings.reserve(match->signature->parameters.size());
                     typed_object_pointer_parameters.reserve(match->signature->parameters.size());
                     pointer_parameters.reserve(match->signature->parameters.size());
@@ -1497,7 +1501,8 @@ BackendSourceRpcService::generated_function_artifact(
                                     header.generic_string(), std::move(parameter_type_spellings),
                                     std::move(typed_object_pointer_parameters), std::move(pointer_parameters),
                                     std::move(pointer_pointee_type_spellings), std::move(void_pointer_parameters),
-                                    pointer_return, std::move(integral_union_member_names)});
+                                    pointer_return, std::move(integral_union_member_names), false,
+                                    std::move(return_pointer_type)});
             }
             std::vector<std::pair<std::string, bool>> unresolved_import_names;
             unresolved_import_names.reserve(imported_names.size());
@@ -1596,8 +1601,7 @@ BackendSourceRpcService::generated_function_artifact(
                 if (callee.signature) {
                     const auto& signature = *callee.signature;
                     if (signature.source == "user" || signature.source == "pdb" ||
-                        signature.source == "imported" ||
-                        (!signature.parameters.empty() && signature.return_type.value() != "type.void"))
+                        signature.source == "imported")
                         continue;
                 }
                 ++recovery_count;

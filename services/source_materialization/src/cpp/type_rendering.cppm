@@ -28,6 +28,17 @@ public:
     using SourceNamespaceNameRenderer = std::function<std::string(std::string_view)>;
     using SourceTypeNameRenderer = std::function<std::string(const core::DataTypeDescriptor&)>;
 
+    /// Some CRT symbols are declared by the target SDK rather than by ReCode. Header generation
+    /// and call adaptation must consult the same contract, not the archived decompiler signature.
+    enum class HostCrtDeclaration { none, doserrno, msize_base };
+    [[nodiscard]] static HostCrtDeclaration host_crt_declaration(std::string_view name,
+                                                               std::string_view name_space) noexcept {
+        if (!name_space.empty()) return HostCrtDeclaration::none;
+        if (name == "__doserrno") return HostCrtDeclaration::doserrno;
+        if (name == "_msize_base") return HostCrtDeclaration::msize_base;
+        return HostCrtDeclaration::none;
+    }
+
     /// Reports whether a GZF pointer's unknown pointee is emitted as `void_t*` for the target ABI.
     /// C++ declaration rendering and ABI name encoding share this rule so a missing imported pointee
     /// contract cannot turn into a different linker type than the declaration that was actually emitted.

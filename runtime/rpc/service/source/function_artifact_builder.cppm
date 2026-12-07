@@ -9,6 +9,7 @@ import recode.runtime.rpc.service.source.generated_global_symbol;
 import recode.runtime.rpc.protocol.error;
 import recode.observability.telemetry;
 import recode.services.source_materialization.source_text_rewriter;
+import recode.services.source_materialization.type_rendering;
 import std;
 
 export namespace recode::runtime::rpc::service::source {
@@ -2031,9 +2032,16 @@ public:
                                 : context.materialization_service->qualified_function_name(callee);
             if (spelling.starts_with("::"))
                 spelling.erase(0U, 2U);
-            auto [entry, inserted] = direct_prototypes.try_emplace(std::move(spelling), std::addressof(callee));
-            if (!inserted)
-                entry->second = nullptr;
+            const auto add_spelling = [&](std::string name) {
+                if (name.empty()) return;
+                auto [entry, inserted] = direct_prototypes.try_emplace(std::move(name), std::addressof(callee));
+                if (!inserted && entry->second != std::addressof(callee))
+                    entry->second = nullptr;
+            };
+            add_spelling(std::move(spelling));
+            // The native body can retain an exact address label instead of the resolved display name.
+            if (context.function_source_name)
+                add_spelling(context.function_source_name(callee));
         }
         const auto resolve_call_type = [&](std::string_view id) -> const core::DataTypeDescriptor* {
             for (std::size_t depth{}; depth < 16U && !id.empty(); ++depth) {
@@ -2063,15 +2071,27 @@ public:
                 const auto* pointee = type && type->kind == core::DataTypeKind::pointer
                                           ? resolve_call_type(type->element_type) : nullptr;
                 const bool pointer = type && type->kind == core::DataTypeKind::pointer;
-                const bool object_pointer = pointee && pointee->kind != core::DataTypeKind::function_definition;
+                const auto rendered = pointer ? context.source_parameter_type(parameter.type.value()) : std::string{};
+                const bool function_pointer = (pointee && pointee->kind == core::DataTypeKind::function_definition) ||
+                    rendered == "code*" || rendered == "code *" || rendered == "::code*" || rendered == "::code *";
+                const bool object_pointer = pointee && !function_pointer;
                 const bool void_pointer = object_pointer && pointee->kind == core::DataTypeKind::void_type;
                 binding.pointer_parameters.push_back(pointer);
                 binding.typed_object_pointer_parameters.push_back(object_pointer && !void_pointer);
                 binding.void_pointer_parameters.push_back(void_pointer);
-                binding.parameter_type_spellings.push_back(pointer ? context.source_parameter_type(parameter.type.value())
-                                                                          : std::string{});
+                binding.parameter_type_spellings.push_back(rendered);
                 binding.pointer_pointee_type_spellings.push_back(object_pointer ? context.source_parameter_type(type->element_type)
                                                                                 : std::string{});
+            }
+            if (source_materialization::TypeRendering::host_crt_declaration(callee->name, callee->namespace_name) ==
+                source_materialization::TypeRendering::HostCrtDeclaration::msize_base) {
+                // The SDK's size_t(void*) declaration is authoritative for this boundary, even when
+                // the recovered native signature uses a pointer-width integer for the first slot.
+                binding.parameter_type_spellings = {"void*"};
+                binding.pointer_parameters = {true};
+                binding.typed_object_pointer_parameters = {false};
+                binding.void_pointer_parameters = {true};
+                binding.pointer_pointee_type_spellings = {"void"};
             }
             if (binding.pointer_return || std::ranges::any_of(binding.pointer_parameters, std::identity{})) {
                 source_request.imported_function_calls.push_back(std::move(binding));

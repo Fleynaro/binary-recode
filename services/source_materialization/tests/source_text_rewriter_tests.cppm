@@ -872,6 +872,28 @@ TEST(SourceMaterializationTextRewrite, AdaptsExplicitPointerArgumentsAndPointerR
     EXPECT_NE(text.find("api::callback(reinterpret_cast<code*>(opaque))"), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, AdaptsNativePointerLoadsAndAddressLabelCaseAtCalls) {
+    std::string text = "void f(int8 base, void_t* callback) {\n"
+                       "  acrt::consume(*(undefined1***)(base + 0x120));\n"
+                       "  FUN_14000889c(callback);\n}";
+    core::SourceMaterializationImportedFunctionCall load;
+    load.call_name = "acrt::consume";
+    load.exact_direct_call = true;
+    load.parameter_type_spellings = {"void_t**"};
+    load.pointer_parameters = {true};
+    load.typed_object_pointer_parameters = {true};
+    load.pointer_pointee_type_spellings = {"void_t*"};
+    auto code = load;
+    code.call_name = "FUN_14000889C";
+    code.parameter_type_spellings = {"code*"};
+    code.typed_object_pointer_parameters = {false};
+    code.pointer_pointee_type_spellings = {""};
+    const std::array bindings{load, code};
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, bindings));
+    EXPECT_NE(text.find("acrt::consume(reinterpret_cast<void_t**>(*(undefined1***)(base + 0x120)))"), std::string::npos) << text;
+    EXPECT_NE(text.find("FUN_14000889c(reinterpret_cast<code*>(callback))"), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, KeepsStandardObjectToVoidPointerConversionImplicit) {
     std::string text = "void f() {\n"
                        "int8* object_address;\n"

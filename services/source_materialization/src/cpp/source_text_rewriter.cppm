@@ -5492,6 +5492,16 @@ public:
             expression.remove_prefix(first);
             const auto last = expression.find_last_not_of(" \t\r\n");
             expression = expression.substr(0U, last + 1U);
+            // Each dereference removes one pointer level from the explicitly cast address. This
+            // handles native LOAD expressions such as *(T***)(base + offset), whose value is T**.
+            std::size_t dereferences{};
+            while (expression.starts_with('*')) {
+                ++dereferences;
+                expression.remove_prefix(1U);
+                const auto next = expression.find_first_not_of(" \t\r\n");
+                if (next == std::string_view::npos) return std::nullopt;
+                expression.remove_prefix(next);
+            }
             // A complete native pointer cast proves the argument's type even when its operand is
             // an absolute address rather than a named local. Avoid treating a grouped expression as a type.
             if (expression.starts_with('(')) {
@@ -5502,7 +5512,10 @@ public:
                         std::ranges::all_of(type, [](unsigned char ch) {
                             return std::isalnum(ch) != 0 || ch == '_' || ch == ':' || ch == '*';
                         })) {
-                        type.pop_back();
+                        for (std::size_t level{}; level <= dereferences; ++level) {
+                            if (!type.ends_with('*')) return std::nullopt;
+                            type.pop_back();
+                        }
                         return type;
                     }
                 }
@@ -5524,12 +5537,13 @@ public:
             if (found == local_variables.end() || (address_of && found->is_array))
                 return std::nullopt;
             if (found->is_array || address_of)
-                return trim_type(found->type_spelling);
+                return dereferences == 0U ? std::optional{trim_type(found->type_spelling)} : std::nullopt;
             auto type = trim_type(found->type_spelling);
-            if (!type.ends_with('*'))
-                return std::nullopt;
             // Dereference or array decay removes one layer, not every pointer layer. `*T**` is still a pointer.
-            type.pop_back();
+            for (std::size_t level{}; level <= dereferences; ++level) {
+                if (!type.ends_with('*')) return std::nullopt;
+                type.pop_back();
+            }
             return type;
         };
         const auto is_integral_expression = [&](auto&& self, std::string_view expression) -> bool {
@@ -5978,7 +5992,8 @@ public:
                            index < binding.typed_object_pointer_parameters.size() &&
                            !binding.typed_object_pointer_parameters[index] &&
                            (index >= binding.void_pointer_parameters.size() || !binding.void_pointer_parameters[index]) &&
-                           local_pointer_pointee(expression)) {
+                           (local_pointer_pointee(expression) ||
+                            (resolve_pointer_target && resolve_pointer_target(expression)))) {
                     // Function-pointer formals cannot implicitly accept an object pointer.
                     // The recovered callee declaration supplies the exact callback type.
                     rewritten_arguments += "reinterpret_cast<" + parameter_types[index] + ">(";
@@ -6183,10 +6198,20 @@ public:
                     const bool shadowed = !already_qualified &&
                         std::ranges::find(local_variables, imported_name, &DeclaredVariable::name) !=
                             local_variables.end();
+                    const auto exact_direct_name = [](std::string_view left, std::string_view right) {
+                        if (left == right) return true;
+                        // Only the hexadecimal suffix of a synthetic function identity is case-insensitive.
+                        if (!left.starts_with("FUN_") || !right.starts_with("FUN_") ||
+                            left.size() != right.size() || left.size() <= 4U)
+                            return false;
+                        return std::ranges::equal(left.substr(4U), right.substr(4U), [](unsigned char a, unsigned char b) {
+                            return std::isxdigit(a) != 0 && std::isxdigit(b) != 0 && std::toupper(a) == std::toupper(b);
+                        });
+                    };
                     const auto binding = std::ranges::find_if(bindings, [&](const auto& candidate) {
                         if (candidate.exact_direct_call)
                             return body_open != std::string::npos && cursor > body_open && !member_access &&
-                                   !shadowed && candidate.call_name == qualified_name;
+                                   !shadowed && exact_direct_name(candidate.call_name, qualified_name);
                         return candidate.imported_symbol_name == imported_name &&
                                (!already_qualified || global_unqualified_symbol ||
                                 qualified_name == candidate.call_name);
