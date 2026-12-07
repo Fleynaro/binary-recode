@@ -1037,6 +1037,22 @@ TEST(SourceMaterializationTextRewrite, PreservesPointerBitsInTypedScalarStores) 
     EXPECT_NE(text.find("narrow[1] = input;"), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, KeepsFormalPointerTypesWhenParametersAreReturned) {
+    std::string text = "void_t* f(void_t* param_1, int8 base) {\n"
+                       "  undefined8* p;\n"
+                       "  p = param_1;\n"
+                       "  *(undefined8* *)((int8)base + 0x58) = param_1;\n"
+                       "  return param_1;\n}";
+    const auto declarations = source::SourceTextRewriter::collect_simple_declared_variables(text, 4096U);
+    EXPECT_EQ(std::ranges::find(declarations, "param_1", &source::DeclaredVariable::name), declarations.end());
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, {}, {}, {}, {}, {}, {}, "void_t*"));
+    EXPECT_NE(text.find("p = static_cast<decltype(p)>(param_1);"), std::string::npos) << text;
+    EXPECT_NE(text.find("static_cast<::std::remove_reference_t<decltype(*(undefined8* *)((int8)base + 0x58))>>(param_1)"),
+              std::string::npos) << text;
+    EXPECT_NE(text.find("return param_1;"), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, RepairsPointerValuedStoresAndReturnsAndTypedGlobalAddresses) {
     std::string text = "void_t** f(void_t* raw, undefined1** other, int8 base) {\n"
                        "  undefined8 array[4];\n"

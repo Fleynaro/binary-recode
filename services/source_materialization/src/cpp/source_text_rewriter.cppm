@@ -75,6 +75,15 @@ public:
             line = trim(line);
             if (line.empty() || line.back() != ';')
                 continue;
+            // A statement such as `return param_1;` is not a declaration of param_1.
+            // In particular it must not shadow a real formal parameter in later type repair.
+            const auto first_token_end = line.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+            const auto first_token = line.substr(0U, first_token_end);
+            if (first_token == "return" || first_token == "co_return" || first_token == "co_yield" ||
+                first_token == "throw" || first_token == "goto" || first_token == "delete" ||
+                first_token == "break" || first_token == "continue" || first_token == "case")
+                continue;
             line.remove_suffix(1U);
             line = trim(line);
             if (const auto initializer = line.find('='); initializer != std::string_view::npos)
@@ -5136,14 +5145,21 @@ public:
                         source.substr(open + 1U, close - open - 1U));
                     if (parsed) {
                         for (const auto& parameter : *parsed) {
-                            if (parameter.name.empty() || parameter.type_spelling.empty() ||
-                                std::ranges::find(local_variables, parameter.name, &DeclaredVariable::name) !=
-                                    local_variables.end())
+                            if (parameter.name.empty() || parameter.type_spelling.empty())
                                 continue;
-                            local_variables.push_back({.type_spelling = parameter.type_spelling,
-                                                       .name = parameter.name,
-                                                       .is_array = false,
-                                                       .array_rank = 0U});
+                            // The actual emitted parameter declaration outranks the heuristic local scanner.
+                            // Native functions use distinct local names and cannot redeclare a parameter in
+                            // the outer function scope. An apparent declaration from a statement is stale evidence.
+                            DeclaredVariable declared{.type_spelling = parameter.type_spelling,
+                                                      .name = parameter.name,
+                                                      .is_array = false,
+                                                      .array_rank = 0U};
+                            const auto existing = std::ranges::find(local_variables, parameter.name,
+                                                                    &DeclaredVariable::name);
+                            if (existing == local_variables.end())
+                                local_variables.push_back(std::move(declared));
+                            else
+                                *existing = std::move(declared);
                         }
                     }
                 }
