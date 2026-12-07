@@ -317,9 +317,37 @@ public:
     /// @param name Exact candidate store target, already verified to be a simple declared variable.
     /// @return True for a non-array pointer type, including a pointer alias.
     [[nodiscard]] bool is_pointer(std::string_view name) const {
+        name = trim(name);
+        const bool address_of = name.starts_with('&');
+        if (address_of)
+            name = trim(name.substr(1U));
         const auto type = root_type(name);
-        return type.array_rank == 0U && (type.pointer_depth != 0U ||
-                                       (type.descriptor && type.descriptor->kind == core::DataTypeKind::pointer));
+        if (address_of && (type.descriptor || type.pointer_depth != 0U || type.array_rank != 0U))
+            return true;
+        if (type.array_rank == 0U && (type.pointer_depth != 0U ||
+            (type.descriptor && type.descriptor->kind == core::DataTypeKind::pointer)))
+            return true;
+        // A pointer-valued field or the address of a typed field may be stored as an integer word.
+        // Resolve the entire field path; a matching leaf name alone is not type evidence.
+        const auto dot = name.rfind('.');
+        const auto arrow = name.rfind("->");
+        const bool through_pointer = arrow != std::string_view::npos &&
+            (dot == std::string_view::npos || arrow > dot);
+        const auto separator = through_pointer ? arrow : dot;
+        if (separator == std::string_view::npos)
+            return false;
+        const auto member = trim(name.substr(separator + (through_pointer ? 2U : 1U)));
+        if (member.empty() || !std::ranges::all_of(member, [](unsigned char ch) {
+                return std::isalnum(ch) != 0 || ch == '_';
+            }))
+            return false;
+        const auto* selected = member_of(name.substr(0U, separator), member, through_pointer);
+        if (!selected || selected->bit_size != 0U)
+            return false;
+        if (address_of)
+            return true;
+        const auto* field_type = resolve_alias(selected->type_id);
+        return field_type && field_type->kind == core::DataTypeKind::pointer;
     }
 
     /// A pointer-width scalar storage cell may receive an address without truncating it.

@@ -1003,6 +1003,23 @@ TEST(SourceMaterializationTextRewrite, RepairsAddressValuedAssignmentsWithoutCha
     EXPECT_NE(text.find("raw = typed;"), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, PreservesPointerArithmeticAndCommaAssignmentAddressBits) {
+    std::string text = "void f(uint4* p, uint4* q, int8 offset) {\n"
+                       "  uint8 bits;\n"
+                       "  bits = p + offset;\n"
+                       "  bits = p - q;\n"
+                       "  if ((bits = p, bits != 0)) {}\n"
+                       "  bits = &qualified::global;\n"
+                       "}";
+    const auto pointer = [](std::string_view name) { return name == "&qualified::global"; };
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, {}, {}, pointer));
+    EXPECT_NE(text.find("bits = reinterpret_cast<::std::uintptr_t>(p + offset);"), std::string::npos) << text;
+    EXPECT_NE(text.find("bits = p - q;"), std::string::npos) << text;
+    EXPECT_NE(text.find("bits = reinterpret_cast<::std::uintptr_t>(p), bits"), std::string::npos) << text;
+    EXPECT_NE(text.find("bits = reinterpret_cast<::std::uintptr_t>(&qualified::global);"), std::string::npos) << text;
+    EXPECT_FALSE(source::SourceTextRewriter::rewrite_imported_function_calls(text, {}, {}, pointer)) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, PreservesPointerBitsInTypedScalarStores) {
     std::string text = "void f(int8 base, uint4* input) {\n"
                        "  uint8 slots[2];\n"

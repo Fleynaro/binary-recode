@@ -304,6 +304,24 @@ TEST(SourceMaterializationFunctionSource, ConvertsExplicitUnknownByteLoadsToPoin
         << result->source;
 }
 
+TEST(SourceMaterializationFunctionSource, StoresAddressOfVerifiedGlobalAsIntegerBits) {
+    const service::SourceMaterializationService renderer;
+    const core::DataTypeDescriptor scalar{.id = "type.u32", .name = "uint4",
+                                          .kind = core::DataTypeKind::unsigned_integer, .size = 4U};
+    core::SourceMaterializationFunctionSourceRequest request;
+    request.source = "void f() {\n  uint8 bits;\n  bits = &ns::global;\n}";
+    request.function_name = "f";
+    request.target_pointer_size = 8U;
+    request.expression_roots = {{"ns::global", scalar.id}};
+    request.find_expression_type = [&](std::string_view id) -> const core::DataTypeDescriptor* {
+        return id == scalar.id ? &scalar : nullptr;
+    };
+    const auto result = renderer.compose_function_source(std::move(request));
+    ASSERT_TRUE(result) << (result ? "" : result.error().message);
+    EXPECT_NE(result->source.find("bits = reinterpret_cast<::std::uintptr_t>(&ns::global);"), std::string::npos)
+        << result->source;
+}
+
 TEST(SourceMaterializationFunctionSource, RejectsUnsafeIncludePathsAndBudgetViolations) {
     const service::SourceMaterializationService renderer;
     core::SourceMaterializationFunctionSourceRequest unsafe_path;

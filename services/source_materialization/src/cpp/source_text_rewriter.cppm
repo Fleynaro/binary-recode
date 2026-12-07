@@ -5804,6 +5804,45 @@ public:
             }
             return false;
         };
+        // Preserve the address of a pointer or decayed native array at a pointer-width scalar boundary. A pointer difference is an integer, not an address.
+        // For simple pointer arithmetic, require independent integral evidence for the offset.
+        const auto address_expression_pointee = [&](std::string_view expression) {
+            if (auto pointee = local_pointer_pointee(expression))
+                return pointee;
+            const auto first = expression.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos)
+                return std::optional<std::string>{};
+            expression.remove_prefix(first);
+            std::size_t end{};
+            while (end < expression.size() && is_identifier(expression[end]))
+                ++end;
+            const auto op = expression.find_first_not_of(" \t\r\n", end);
+            if (end == 0U || op == std::string_view::npos ||
+                (expression[op] != '+' && expression[op] != '-') || op + 1U >= expression.size() ||
+                expression[op + 1U] == expression[op] || expression[op + 1U] == '>')
+                return std::optional<std::string>{};
+            const auto pointee = local_pointer_pointee(expression.substr(0U, end));
+            if (!pointee || !is_integral_expression(is_integral_expression, expression.substr(op + 1U)))
+                return std::optional<std::string>{};
+            // Decline compound offsets: their precedence may change the result category.
+            const auto offset = trim_type(expression.substr(op + 1U));
+            if (offset.empty() || !std::ranges::all_of(offset, is_identifier))
+                return std::optional<std::string>{};
+            return pointee;
+        };
+
+        const auto is_address_expression = [&](std::string_view expression) {
+            if (address_expression_pointee(expression) ||
+                (resolve_pointer_target && resolve_pointer_target(expression)))
+                return true;
+            const auto first = expression.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos || !resolve_pointer_type)
+                return false;
+            expression = expression.substr(first, expression.find_last_not_of(" \t\r\n") - first + 1U);
+            const auto local = std::ranges::find(local_variables, expression, &DeclaredVariable::name);
+            return local != local_variables.end() && !local->is_array &&
+                   resolve_pointer_type(local->type_spelling);
+        };
         const auto cast_import_call_arguments = [&](std::size_t opening_parenthesis,
                                                     const core::SourceMaterializationImportedFunctionCall& binding,
                                                     bool erased_pointers_only) {
@@ -5991,46 +6030,6 @@ public:
                 return has_identifier && bracket_depth == 0U && parenthesis_depth == 0U;
             };
 
-            // Preserve the address of a pointer or decayed native array when the emitted formal
-            // is a pointer-width scalar. A pointer difference is an integer, not an address.
-            // For simple pointer arithmetic, require independent integral evidence for the offset.
-            const auto argument_pointer = [&](std::string_view expression) {
-                if (auto pointee = local_pointer_pointee(expression))
-                    return pointee;
-                const auto first = expression.find_first_not_of(" \t\r\n");
-                if (first == std::string_view::npos)
-                    return std::optional<std::string>{};
-                expression.remove_prefix(first);
-                std::size_t end{};
-                while (end < expression.size() && is_identifier(expression[end]))
-                    ++end;
-                const auto op = expression.find_first_not_of(" \t\r\n", end);
-                if (end == 0U || op == std::string_view::npos ||
-                    (expression[op] != '+' && expression[op] != '-') || op + 1U >= expression.size() ||
-                    expression[op + 1U] == expression[op] || expression[op + 1U] == '>')
-                    return std::optional<std::string>{};
-                const auto pointee = local_pointer_pointee(expression.substr(0U, end));
-                if (!pointee || !is_integral_expression(is_integral_expression, expression.substr(op + 1U)))
-                    return std::optional<std::string>{};
-                // Decline compound offsets: their precedence may change the result category.
-                const auto offset = trim_type(expression.substr(op + 1U));
-                if (offset.empty() || !std::ranges::all_of(offset, is_identifier))
-                    return std::optional<std::string>{};
-                return pointee;
-            };
-
-            const auto is_address_argument = [&](std::string_view expression) {
-                if (argument_pointer(expression) ||
-                    (resolve_pointer_target && resolve_pointer_target(expression)))
-                    return true;
-                const auto first = expression.find_first_not_of(" \t\r\n");
-                if (first == std::string_view::npos || !resolve_pointer_type)
-                    return false;
-                expression = expression.substr(first, expression.find_last_not_of(" \t\r\n") - first + 1U);
-                const auto local = std::ranges::find(local_variables, expression, &DeclaredVariable::name);
-                return local != local_variables.end() && !local->is_array &&
-                       resolve_pointer_type(local->type_spelling);
-            };
             std::string rewritten_arguments;
             bool converted{};
             rewritten_arguments.reserve(closing_parenthesis - opening_parenthesis);
@@ -6042,7 +6041,7 @@ public:
                 if (erased_pointers_only && binding.exact_direct_call && index < parameter_types.size() &&
                     !parameter_types[index].empty() && index < binding.pointer_width_scalar_parameters.size() &&
                     binding.pointer_width_scalar_parameters[index] &&
-                    is_address_argument(expression)) {
+                    is_address_expression(expression)) {
                     // uintptr_t captures address bits without introducing an aggregate argument ABI.
                     // The outer cast also supports generated opaque scalar wrappers.
                     const auto first = expression.find_first_not_of(" \t\r\n");
@@ -6092,7 +6091,7 @@ public:
                              binding.typed_object_pointer_parameters[index]) ||
                             (index < binding.void_pointer_parameters.size() &&
                              binding.void_pointer_parameters[index]))) {
-                    const auto source_pointee = binding.exact_direct_call ? argument_pointer(expression)
+                    const auto source_pointee = binding.exact_direct_call ? address_expression_pointee(expression)
                                                                           : local_pointer_pointee(expression);
                     const auto target_pointee = trim_type(binding.pointer_pointee_type_spellings[index]);
                     if (source_pointee && !target_pointee.empty()) {
@@ -6445,7 +6444,7 @@ public:
             // of an lvalue such as `*pointer = integer` or `*(integer_type*)object = address`; those stores target
             // the pointed-to object, not the pointer itself. Accept only a bare variable target or a declaration
             // initializer prefix, whose tokens are limited to a type spelling and pointer declarators.
-            const auto prefix_boundary = source.find_last_of(";{}(", name_start == 0U ? 0U : name_start - 1U);
+            const auto prefix_boundary = source.find_last_of(";{}(,", name_start == 0U ? 0U : name_start - 1U);
             auto target_prefix = std::string_view{source}.substr(
                 prefix_boundary == std::string::npos ? 0U : prefix_boundary + 1U,
                 name_start - (prefix_boundary == std::string::npos ? 0U : prefix_boundary + 1U));
@@ -6518,13 +6517,17 @@ public:
                     statement_end = comment_end + 1U;
                     continue;
                 }
+                // Assignment expressions also occur inside native comma/condition expressions. Stop
+                // at the enclosing expression delimiter, never include the subsequent condition.
+                if (parentheses == 0U && brackets == 0U && braces == 0U &&
+                    (character == ';' || character == ',' || character == ')'))
+                    break;
                 if (character == '(') ++parentheses;
                 else if (character == ')' && parentheses != 0U) --parentheses;
                 else if (character == '[') ++brackets;
                 else if (character == ']' && brackets != 0U) --brackets;
                 else if (character == '{') ++braces;
                 else if (character == '}' && braces != 0U) --braces;
-                else if (character == ';' && parentheses == 0U && brackets == 0U && braces == 0U) break;
             }
             if (statement_end == source.size() || statement_end == expression_start)
                 return true;
@@ -6534,12 +6537,12 @@ public:
             if (first == std::string_view::npos)
                 return true;
             const auto operand = expression.substr(first, last - first + 1U);
-            const auto source_pointee = local_pointer_pointee(operand);
+            const auto source_pointee = address_expression_pointee(operand);
             std::string cast_prefix;
             if (address_cell || integer_destination) {
                 // Array decay and pointer-to-integer conversion preserve an address, not the
                 // array's first element. A real uintptr_t intermediate also works with byte wrappers.
-                if (!source_pointee && (!resolve_pointer_target || !resolve_pointer_target(operand)))
+                if (!is_address_expression(operand))
                     return true;
                 cast_prefix = address_cell ? "reinterpret_cast<decltype(" + std::string{name} + ")>("
                                            : "reinterpret_cast<::std::uintptr_t>(";
@@ -6652,8 +6655,7 @@ public:
                     if (const auto end = statement_end(rhs_begin)) {
                         const auto rhs = trimmed(std::string_view{source}.substr(rhs_begin, *end - rhs_begin));
                         if (integer_store) {
-                            if (local_pointer_pointee(rhs) ||
-                                (resolve_pointer_target && resolve_pointer_target(rhs))) {
+                            if (is_address_expression(rhs)) {
                                 const auto begin = static_cast<std::size_t>(rhs.data() - source.data());
                                 assignment_edits.push_back({begin, begin + rhs.size(),
                                     "reinterpret_cast<::std::uintptr_t>(" + std::string{rhs} + ")"});
