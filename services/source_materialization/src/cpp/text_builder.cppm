@@ -2661,22 +2661,14 @@ public:
                     }
                     emitted_linkages->push_back(std::move(linkage));
                 }
-            } else if (symbol->size == 1 || symbol->size == 2 || symbol->size == 4 || symbol->size == 8) {
-                const auto width = symbol->size * 8U;
-                result += has_primitive_file ? "uint" + std::to_string(symbol->size) + " " + emitted_name
-                                             : "std::uint" + std::to_string(width) + "_t " + emitted_name;
-                if (!declarations_only && emitted_linkages != nullptr)
-                    emitted_linkages->push_back({symbol->id, qualified_name, {},
-                                                 has_primitive_file ? "uint" + std::to_string(symbol->size)
-                                                                    : "std::uint" + std::to_string(width) + "_t",
-                                                 {}, false});
             } else {
-                const auto byte_type = has_primitive_file ? "uint1 " : "std::uint8_t ";
-                result += byte_type + emitted_name + "[" + std::to_string(std::max(1U, symbol->size)) + "]";
+                const auto fallback = TypeRendering::global_storage_fallback(symbol->size, has_primitive_file);
+                result += fallback.base_type + " " + emitted_name;
+                for (const auto extent : fallback.array_extents)
+                    result += "[" + std::to_string(extent) + "]";
                 if (!declarations_only && emitted_linkages != nullptr)
-                    emitted_linkages->push_back({symbol->id, qualified_name, {},
-                                                 has_primitive_file ? "uint1" : "std::uint8_t",
-                                                 {std::max(1U, symbol->size)}, false});
+                    emitted_linkages->push_back({symbol->id, qualified_name, {}, fallback.base_type,
+                                                 fallback.array_extents, false});
             }
             if (declarations_only) {
                 result += ";\n";

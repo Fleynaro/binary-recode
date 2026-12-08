@@ -797,6 +797,14 @@ TEST(SourceMaterializationService, ResolvesFunctionLinkageFromTypedEmittedAbi) {
     EXPECT_EQ(c_linkage->link_name, "run");
     EXPECT_TRUE(c_linkage->c_linkage);
 
+    // The same host C-linkage policy is used by standalone MASM and by C++ declaration generation.
+    const auto host_c_linkage = renderer.resolve_function_linkage(
+        core::SourceMaterializationFunctionLinkageRequest{"function.crt", "_malloc_base", false, &signature},
+        types);
+    ASSERT_TRUE(host_c_linkage);
+    EXPECT_EQ(host_c_linkage->link_name, "_malloc_base");
+    EXPECT_TRUE(host_c_linkage->c_linkage);
+
     signature.variadic = true;
     const auto variadic_linkage = renderer.resolve_function_linkage(
         core::SourceMaterializationFunctionLinkageRequest{"function.3", "n::run", false, &signature}, types);
@@ -845,6 +853,18 @@ TEST(SourceMaterializationService, ResolvesGlobalLinkageFromTypedEmittedDeclarat
         core::SourceMaterializationGlobalLinkageRequest{"global.3", "bytes", {}, "uint1", {64U}, false}, types);
     ASSERT_TRUE(fallback_array) << fallback_array.error().message;
     EXPECT_EQ(fallback_array->link_name, "?bytes@@3PAEA");
+
+    // MASM-only generation has the original storage extent but may not have any C++ declaration.
+    const auto missing_scalar = renderer.resolve_global_linkage(
+        core::SourceMaterializationGlobalLinkageRequest{"global.4", "n::published", {}, {}, {}, false, 0U, 8U},
+        types);
+    ASSERT_TRUE(missing_scalar) << missing_scalar.error().message;
+    EXPECT_EQ(missing_scalar->link_name, "?published@n@@3_KA");
+    const auto missing_array = renderer.resolve_global_linkage(
+        core::SourceMaterializationGlobalLinkageRequest{"global.5", "bytes", "missing.type", {}, {}, false, 0U, 64U},
+        types);
+    ASSERT_TRUE(missing_array) << missing_array.error().message;
+    EXPECT_EQ(missing_array->link_name, fallback_array->link_name);
 }
 
 [[nodiscard]] core::GeneratedSourceFile type_source_file(std::string id, std::string relative_path,

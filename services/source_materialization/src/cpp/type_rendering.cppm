@@ -39,6 +39,23 @@ public:
         return HostCrtDeclaration::none;
     }
 
+    /// Shared fallback for a global whose type descriptor does not describe usable object storage.
+    /// A zero extent is represented by the same one-byte array used by C++ declaration materialization.
+    struct GlobalStorageFallback final {
+        std::string base_type;
+        std::vector<std::uint64_t> array_extents;
+    };
+    [[nodiscard]] static GlobalStorageFallback global_storage_fallback(std::uint32_t size,
+                                                                       bool primitive_aliases = true) {
+        const auto unsigned_type = [primitive_aliases](std::uint32_t width) {
+            return primitive_aliases ? "uint" + std::to_string(width)
+                                     : "std::uint" + std::to_string(width * 8U) + "_t";
+        };
+        if (size == 1U || size == 2U || size == 4U || size == 8U)
+            return {unsigned_type(size), {}};
+        return {unsigned_type(1U), {std::max(1U, size)}};
+    }
+
     /// Reports whether a GZF pointer's unknown pointee is emitted as `void_t*` for the target ABI.
     /// C++ declaration rendering and ABI name encoding share this rule so a missing imported pointee
     /// contract cannot turn into a different linker type than the declaration that was actually emitted.

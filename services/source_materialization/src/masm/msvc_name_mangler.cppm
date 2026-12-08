@@ -77,12 +77,7 @@ public:
             return result;
         }
         for (const auto& parameter : signature->parameters) {
-            auto parameter_code = wrapped_byte_array_pointer_code(parameter.type.value(), types, context);
-            if (parameter_code)
-                *parameter_code = record_type_back_reference(std::move(*parameter_code), context, true,
-                                                            parameter.type.value());
-            else
-                parameter_code = type_code(parameter.type.value(), types, true, context, nullptr, true);
+            const auto parameter_code = function_parameter_type_code(parameter.type.value(), types, context);
             if (!parameter_code) {
                 std::string diagnostic = "A function parameter has no supported MSVC x64 type encoding: `" +
                                          parameter.name + "` (type id `" + parameter.type.value() + "`";
@@ -481,6 +476,19 @@ private:
         return "PEA" + aggregate_parts_code(parts, 'U', std::addressof(context));
     }
 
+    [[nodiscard]] static std::optional<std::string> function_parameter_type_code(
+        std::string_view id, std::span<const core::DataTypeDescriptor> types, TypeEncodingContext& context) {
+        // A repeated complete parameter must be substituted before encoding its nested name fragments.
+        const auto previous = std::ranges::find(context.back_references, id, &TypeBackReference::identity);
+        if (previous != context.back_references.end())
+            if (const auto token = back_reference_token(
+                    static_cast<std::size_t>(std::distance(context.back_references.begin(), previous))))
+                return token;
+        if (auto wrapped = wrapped_byte_array_pointer_code(id, types, context))
+            return record_type_back_reference(std::move(*wrapped), context, true, id);
+        return type_code(id, types, true, context, nullptr, true);
+    }
+
     [[nodiscard]] static std::string qualified_type_name(const core::DataTypeDescriptor& type) {
         if (type.namespace_name.empty())
             return type.name;
@@ -739,8 +747,7 @@ private:
                 }
                 // The type renderer declares every opaque width as re::unknown_bytes<N>. Its COFF type
                 // is a template specialization even at integral-sized widths (1, 2, 4 and 8).
-                if (const auto code = unknown_bytes_code(std::max<std::uint32_t>(1U, type->size),
-                                                         std::addressof(context)))
+                if (const auto code = unknown_bytes_code(type->size, std::addressof(context)))
                     return record_type_back_reference(*code, context, save_type_back_reference, type_id);
                 return std::nullopt;
             case core::DataTypeKind::function_definition:

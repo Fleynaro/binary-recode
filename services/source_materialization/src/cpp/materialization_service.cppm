@@ -2510,7 +2510,9 @@ public:
         const auto terminal_name = std::string_view{request.qualified_name}.substr(
             separator == std::string::npos ? 0U : separator + 2U);
         std::string link_name;
-        if (request.c_linkage || request.qualified_name == "main") {
+        const bool c_linkage = request.c_linkage || request.qualified_name == "main" ||
+            (separator == std::string::npos && TypeRendering::requires_host_c_linkage(terminal_name));
+        if (c_linkage) {
             if (terminal_name.empty() ||
                 TypeRendering::source_function_identifier(terminal_name) != terminal_name)
                 return std::unexpected(core::Error{core::DiagnosticCode::unsupported,
@@ -2527,7 +2529,7 @@ public:
             return std::unexpected(core::Error{core::DiagnosticCode::unsupported,
                                                "Function linker identity exceeds the supported symbol limit", {}});
         return core::SourceMaterializationFunctionLinkage{request.function_id, request.qualified_name,
-                                                          std::move(link_name), request.c_linkage, {}};
+                                                          std::move(link_name), c_linkage, {}};
     }
 
     /// Resolves the exact typed declarator facts reported by the renderer without inspecting generated text.
@@ -2551,14 +2553,10 @@ public:
             const auto type = std::ranges::find(types, type_id, &core::DataTypeDescriptor::id);
             if (type == types.end() || type->kind == core::DataTypeKind::void_type ||
                 (type->kind == core::DataTypeKind::unknown && type->size == 0U)) {
-                const auto size = *request.storage_size;
+                const auto fallback = TypeRendering::global_storage_fallback(*request.storage_size);
                 type_id.clear();
-                if (size == 1U || size == 2U || size == 4U || size == 8U)
-                    base_type = "uint" + std::to_string(size);
-                else {
-                    base_type = "uint1";
-                    extents = {std::max(1U, size)};
-                }
+                base_type = fallback.base_type;
+                extents = fallback.array_extents;
             }
         }
         const recode::source_materialization::masm::MsvcGlobalDeclarator declarator{
