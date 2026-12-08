@@ -77,7 +77,12 @@ public:
             return result;
         }
         for (const auto& parameter : signature->parameters) {
-            const auto parameter_code = type_code(parameter.type.value(), types, true, context, nullptr, true);
+            auto parameter_code = wrapped_byte_array_pointer_code(parameter.type.value(), types, context);
+            if (parameter_code)
+                *parameter_code = record_type_back_reference(std::move(*parameter_code), context, true,
+                                                            parameter.type.value());
+            else
+                parameter_code = type_code(parameter.type.value(), types, true, context, nullptr, true);
             if (!parameter_code) {
                 std::string diagnostic = "A function parameter has no supported MSVC x64 type encoding: `" +
                                          parameter.name + "` (type id `" + parameter.type.value() + "`";
@@ -164,7 +169,8 @@ private:
         std::optional<std::string> code;
         bool pointer_object = is_pointer_object(type_id, types);
         bool top_level_const{};
-        if (emitted_declarator && (declaration_has_intrinsic_type || canonical_aggregate_tag)) {
+        if (emitted_declarator && (declaration_has_intrinsic_type || canonical_aggregate_tag ||
+                                   unknown_bytes_width(emitted_declarator->base_name))) {
             code = emitted_global_declarator_type_code(*emitted_declarator, std::addressof(context));
             pointer_object = emitted_declarator->array_extents.empty() &&
                              emitted_declarator->pointer_depth != 0U;
@@ -354,6 +360,13 @@ private:
         const auto parts = split_qualified_name(name);
         if (parts.empty())
             return std::nullopt;
+        return aggregate_parts_code(parts, tag, context);
+    }
+
+    /// Template specializations are complete name fragments in the enclosing MSVC substitution table.
+    /// The template arguments themselves have a separate substitution scope.
+    [[nodiscard]] static std::string aggregate_parts_code(
+        std::span<const std::string_view> parts, char tag, TypeEncodingContext* context) {
         std::string code(1U, tag);
         const auto terminal = parts.back();
         const auto terminal_reference = context == nullptr
@@ -413,6 +426,61 @@ private:
         return code;
     }
 
+    /// C++ materialization emits undefined-width aliases as class objects, not integral typedefs.
+    [[nodiscard]] static std::optional<std::uint64_t> unknown_bytes_width(std::string_view spelling) {
+        spelling = trim(spelling);
+        if (spelling.starts_with("::"))
+            spelling.remove_prefix(2U);
+        if (spelling.starts_with("type."))
+            spelling.remove_prefix(5U);
+        if (spelling == "undefined")
+            return 1U;
+        constexpr std::string_view prefix{"re::unknown_bytes<"};
+        if (spelling.starts_with(prefix) && spelling.ends_with('>')) {
+            spelling.remove_prefix(prefix.size());
+            spelling.remove_suffix(1U);
+            if (spelling.ends_with('U') || spelling.ends_with('u'))
+                spelling.remove_suffix(1U);
+        } else if (spelling.starts_with("undefined")) {
+            spelling.remove_prefix(9U);
+        } else {
+            return std::nullopt;
+        }
+        std::uint64_t width{};
+        const auto [end, error] = std::from_chars(spelling.data(), spelling.data() + spelling.size(), width);
+        if (error != std::errc{} || end != spelling.data() + spelling.size() || width == 0U ||
+            width > 1'048'576U)
+            return std::nullopt;
+        return width;
+    }
+
+    [[nodiscard]] static std::optional<std::string> unknown_bytes_code(
+        std::uint64_t width, TypeEncodingContext* context) {
+        const auto extent = array_dimension_code(width);
+        if (!extent)
+            return std::nullopt;
+        const std::string specialization = "?$unknown_bytes@$0" + *extent;
+        const std::array<std::string_view, 2> parts{"re", specialization};
+        return aggregate_parts_code(parts, 'U', context);
+    }
+
+    /// A fixed native byte-array pointer at a C++ function ABI boundary is rendered as re::array.
+    /// Do not apply this policy to a global pointer-to-array or an arbitrary nested pointer.
+    [[nodiscard]] static std::optional<std::string> wrapped_byte_array_pointer_code(
+        std::string_view id, std::span<const core::DataTypeDescriptor> types, TypeEncodingContext& context) {
+        const auto extent = recode::services::source_materialization::TypeRendering::fixed_byte_array_pointer_extent(
+            id, [&](std::string_view key) { return find_type(key, types); });
+        if (!extent)
+            return std::nullopt;
+        const auto count = array_dimension_code(*extent);
+        const auto element = unknown_bytes_code(1U, nullptr);
+        if (!count || !element)
+            return std::nullopt;
+        const std::string specialization = "?$array@" + *element + "$0" + *count;
+        const std::array<std::string_view, 2> parts{"re", specialization};
+        return "PEA" + aggregate_parts_code(parts, 'U', std::addressof(context));
+    }
+
     [[nodiscard]] static std::string qualified_type_name(const core::DataTypeDescriptor& type) {
         if (type.namespace_name.empty())
             return type.name;
@@ -450,7 +518,9 @@ private:
     /// @return The function return encoding, or no value when the type is unsupported.
     [[nodiscard]] static std::optional<std::string> function_return_type_code(
         std::string_view type_id, std::span<const core::DataTypeDescriptor> types, TypeEncodingContext& context) {
-        auto code = type_code(type_id, types, false, context);
+        auto code = wrapped_byte_array_pointer_code(type_id, types, context);
+        if (!code)
+            code = type_code(type_id, types, false, context);
         if (!code)
             return std::nullopt;
         if (code->starts_with('U') || code->starts_with('V') || code->starts_with('T') ||
@@ -667,12 +737,11 @@ private:
                                                                std::addressof(context)))
                         return record_type_back_reference(*alias, context, save_type_back_reference, type_id);
                 }
-                if (type->size == 1U) return type->signed_value ? "C" : "E";
-                if (type->size == 2U) return type->signed_value ? "F" : "G";
-                if (type->size == 4U) return type->signed_value ? "H" : "I";
-                if (type->size == 8U)
-                    return record_type_back_reference(type->signed_value ? "_J" : "_K", context,
-                                                      save_type_back_reference, type_id);
+                // The type renderer declares every opaque width as re::unknown_bytes<N>. Its COFF type
+                // is a template specialization even at integral-sized widths (1, 2, 4 and 8).
+                if (const auto code = unknown_bytes_code(std::max<std::uint32_t>(1U, type->size),
+                                                         std::addressof(context)))
+                    return record_type_back_reference(*code, context, save_type_back_reference, type_id);
                 return std::nullopt;
             case core::DataTypeKind::function_definition:
                 if (!parameter_position || !type->function_signature)
@@ -824,8 +893,10 @@ private:
     /// @return The global's base and declarator type encoding, or no value for unsupported syntax.
     [[nodiscard]] static std::optional<std::string> emitted_global_declarator_type_code(
         const EmittedGlobalType& type, TypeEncodingContext* context = nullptr) {
-        auto base_code = transient_type_code(type.base_name, false);
-        const bool transient_is_aggregate = base_code &&
+        const auto opaque_width = unknown_bytes_width(type.base_name);
+        auto base_code = opaque_width ? unknown_bytes_code(*opaque_width, context)
+                                      : transient_type_code(type.base_name, false);
+        const bool transient_is_aggregate = !opaque_width && base_code &&
                                             (base_code->starts_with('U') || base_code->starts_with('T') ||
                                              base_code->starts_with('W'));
         if (transient_is_aggregate) {
@@ -942,7 +1013,12 @@ private:
         std::string base_code;
         if (identity.starts_with("const "))
             identity = trim(identity.substr(6U));
-        if (identity == "void" || identity == "void_t") {
+        if (const auto width = unknown_bytes_width(identity)) {
+            const auto code = unknown_bytes_code(*width, context);
+            if (!code)
+                return std::nullopt;
+            base_code = *code;
+        } else if (identity == "void" || identity == "void_t") {
             if (pointer_depth == 0U)
                 return parameter_position ? std::nullopt : std::optional<std::string>{"X"};
             base_code = "X";

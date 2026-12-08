@@ -203,6 +203,9 @@ struct SourceMaterializationGlobalLinkageRequest final {
     bool base_const{};
     /// Pointer indirections around the base element type, preserved from the renderer's type graph.
     std::size_t pointer_depth{};
+    /// Known original object extent for structured MASM callers without a usable declared type.
+    /// An absent value means the caller supplied exact emitted declarator facts instead.
+    std::optional<std::uint32_t> storage_size;
 };
 
 /// One ordered source-only edit applied to a decompiled function before it is published as C++.

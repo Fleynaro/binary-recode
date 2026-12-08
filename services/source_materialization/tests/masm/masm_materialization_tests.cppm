@@ -1933,6 +1933,34 @@ TEST(MasmMaterialization, EnforcesPerFileOutputBudget) {
     EXPECT_EQ(output.error().code, core::DiagnosticCode::resource_unavailable);
 }
 
+// These names are the COFF definitions emitted by Clang's x86_64-pc-windows-msvc target for
+// the same template aliases. Equal storage width does not imply an equal decorated C++ type.
+TEST(MsvcNameMangler, EncodesOpaqueByteObjectsAndTheirNameSubstitutions) {
+    const std::array types{
+        core::DataTypeDescriptor{.id = "type.undefined4", .name = "undefined4",
+                                 .kind = core::DataTypeKind::unknown, .size = 4U},
+        core::DataTypeDescriptor{.id = "type.undefined8", .name = "undefined8",
+                                 .kind = core::DataTypeKind::unknown, .size = 8U}};
+    const auto g4 = masm::MsvcNameMangler{}.global("g4", types[0].id, types);
+    ASSERT_TRUE(g4);
+    EXPECT_EQ(*g4, "?g4@@3U?$unknown_bytes@$03@re@@A");
+    const auto g8 = masm::MsvcNameMangler{}.global("g8", types[1].id, types);
+    ASSERT_TRUE(g8);
+    EXPECT_EQ(*g8, "?g8@@3U?$unknown_bytes@$07@re@@A");
+    const auto namespaced = masm::MsvcNameMangler{}.global("re::g", types[0].id, types);
+    ASSERT_TRUE(namespaced);
+    EXPECT_EQ(*namespaced, "?g@re@@3U?$unknown_bytes@$03@1@A");
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{types[0].id};
+    signature.parameters = {{"x", core::DataTypeId{types[0].id}},
+                            {"y", core::DataTypeId{types[0].id}},
+                            {"z", core::DataTypeId{types[1].id}},
+                            {"p", core::DataTypeId{"undefined4*"}}};
+    const auto function = masm::MsvcNameMangler{}.function("f", &signature, types);
+    ASSERT_TRUE(function);
+    EXPECT_EQ(*function, "?f@@YA?AU?$unknown_bytes@$03@re@@U12@0U?$unknown_bytes@$07@2@PEAU12@@Z");
+}
+
 TEST(MsvcNameMangler, MatchesTheMSVCX64FreeFunctionPointerMethodAndGlobalSpellings) {
     std::vector<core::DataTypeDescriptor> types;
     core::DataTypeDescriptor void_type;
@@ -1969,7 +1997,7 @@ TEST(MsvcNameMangler, MatchesTheMSVCX64FreeFunctionPointerMethodAndGlobalSpellin
     const auto transient_pointer =
         masm::MsvcNameMangler{}.function("n::pointer", &recovered_transient_signature, types);
     ASSERT_TRUE(transient_pointer) << transient_pointer.error().message;
-    EXPECT_EQ(*transient_pointer, "?pointer@n@@YAXPEA_K@Z");
+    EXPECT_EQ(*transient_pointer, "?pointer@n@@YAXPEAU?$unknown_bytes@$07@re@@@Z");
 
     core::FunctionSignature recovered_unsigned_long_pointer;
     recovered_unsigned_long_pointer.return_type = core::DataTypeId{"ulong*"};
@@ -2588,7 +2616,7 @@ TEST(MsvcNameMangler, EncodesPointerToArraySignaturesAndUnknownVoidPointerPointe
     array_copy.parameters.push_back({"source", core::DataTypeId{array_pointer_type.id}});
     const auto array_name = masm::MsvcNameMangler{}.function("copy", &array_copy, types);
     ASSERT_TRUE(array_name) << array_name.error().message;
-    EXPECT_EQ(*array_name, "?copy@@YAPEAY0CA@EPEAY0CA@E@Z");
+    EXPECT_EQ(*array_name, "?copy@@YAPEAU?$array@U?$unknown_bytes@$00@re@@$0CA@@re@@PEAU12@@Z");
 
     core::FunctionSignature pointer_update;
     pointer_update.return_type = core::DataTypeId{"type.void"};

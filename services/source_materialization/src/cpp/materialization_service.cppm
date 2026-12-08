@@ -2542,10 +2542,29 @@ public:
             }))
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
                                                "Global linker identity has an invalid emitted declarator", {}});
+        auto type_id = request.type_id;
+        auto base_type = request.emitted_base_type;
+        auto extents = request.array_extents;
+        // MASM may be generated before any C++ publication. Reproduce the global declaration
+        // renderer's width-based storage policy from the same structured object facts.
+        if (request.storage_size && base_type.empty()) {
+            const auto type = std::ranges::find(types, type_id, &core::DataTypeDescriptor::id);
+            if (type == types.end() || type->kind == core::DataTypeKind::void_type ||
+                (type->kind == core::DataTypeKind::unknown && type->size == 0U)) {
+                const auto size = *request.storage_size;
+                type_id.clear();
+                if (size == 1U || size == 2U || size == 4U || size == 8U)
+                    base_type = "uint" + std::to_string(size);
+                else {
+                    base_type = "uint1";
+                    extents = {std::max(1U, size)};
+                }
+            }
+        }
         const recode::source_materialization::masm::MsvcGlobalDeclarator declarator{
-            request.emitted_base_type, request.array_extents, request.base_const, request.pointer_depth};
+            base_type, extents, request.base_const, request.pointer_depth};
         const auto mangled = recode::source_materialization::masm::MsvcNameMangler{}.global(
-            request.qualified_name, request.type_id, types, declarator);
+            request.qualified_name, type_id, types, declarator);
         if (!mangled)
             return std::unexpected(mangled.error());
         if (mangled->empty() || mangled->size() > 4096U)

@@ -438,7 +438,7 @@ void BackendSourceRpcService::publish_masm_companion(std::string_view source_fil
                 candidate.symbol.name, candidate.symbol.namespace_name, candidate.symbol.id,
                 source_text_context.source_namespace_name);
             const core::SourceMaterializationGlobalLinkageRequest request{
-                candidate.id, qualified_name, candidate.symbol.type_id, {}, {}, false};
+                candidate.id, qualified_name, candidate.symbol.type_id, {}, {}, false, 0U, candidate.symbol.size};
             const auto linkage = context_.materialization_service->resolve_global_linkage(request, types);
             if (!linkage && linkage.error().code == core::DiagnosticCode::unsupported)
                 continue; // Section-relative references remain available when an opaque local global cannot be mangled.
@@ -2829,7 +2829,7 @@ void BackendSourceRpcService::publish_masm_companion(std::string_view source_fil
         const auto qualified_name = source::TypeRendering::source_global_qualified_name(
             global.name, global.namespace_name, global.id, source_text_context.source_namespace_name);
         const core::SourceMaterializationGlobalLinkageRequest request{
-            id, qualified_name, global.type_id, {}, {}, false};
+            id, qualified_name, global.type_id, {}, {}, false, 0U, global.size};
         const auto linkage = context_.materialization_service->resolve_global_linkage(request, types);
         if (!linkage && linkage.error().code == core::DiagnosticCode::unsupported)
             continue; // Unnamed local data still resolves through its containing PE section and exact address.

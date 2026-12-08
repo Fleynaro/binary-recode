@@ -1855,7 +1855,8 @@ BackendSourceRpcService::regenerate_masm_data_section(
         const auto qualified_name = source::TypeRendering::source_global_qualified_name(
             global.name, global.namespace_name, global.id, source_text_context.source_namespace_name);
         const auto linkage = context_.materialization_service->resolve_global_linkage(
-            core::SourceMaterializationGlobalLinkageRequest{id, qualified_name, global.type_id, {}, {}, false}, types);
+            core::SourceMaterializationGlobalLinkageRequest{
+                id, qualified_name, global.type_id, {}, {}, false, 0U, global.size}, types);
         if (!linkage && linkage.error().code == core::DiagnosticCode::unsupported)
             continue; // Raw section bytes and section-relative relocations preserve opaque local data exactly.
         if (!linkage || linkage->link_name.empty())
