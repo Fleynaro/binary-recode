@@ -7042,6 +7042,10 @@ public:
             append_unique(leaf_namespace + "::" + leaf_name);
         append_unique(canonical_qualified_name);
         append_unique(leaf_name);
+        // A globally qualified native call can also target an entity whose emitted scope was
+        // relocated to avoid a platform declaration collision. Keep this restricted to a proven callee.
+        if (raw_namespace.empty() && qualified_name != leaf_name)
+            append_unique("::" + leaf_name);
 
         // Ghidra models lambda call operators as functions in a synthetic `<lambda_...>` namespace, while their
         // recovered closure types are nested under the owning function's namespace. The C printer can therefore

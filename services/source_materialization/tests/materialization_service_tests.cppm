@@ -777,10 +777,11 @@ TEST(SourceMaterializationService, KeepsRecoveredCrtNamesIndependentFromHostImpo
               "UCRTBASE_DLL::_msize_base");
     core::FunctionSnapshot callee;
     callee.name = "_msize_base";
-    std::string caller = "uint8 recalloc(int8 p) { return _msize_base(p); }";
+    std::string caller = "uint8 recalloc(int8 p) { return _msize_base(p) + ::_msize_base(p); }";
     renderer.qualify_namespaced_calls(caller, caller.find('{') + 1U, callee,
                                       "recode_recovered_crt::_msize_base");
-    EXPECT_NE(caller.find("recode_recovered_crt::_msize_base(p)"), std::string::npos);
+    EXPECT_NE(caller.find("return recode_recovered_crt::_msize_base(p) + recode_recovered_crt::_msize_base(p);"),
+              std::string::npos) << caller;
     const auto linkage = renderer.resolve_function_linkage(
         core::SourceMaterializationFunctionLinkageRequest{
             "function.crt", "recode_recovered_crt::_msize_base", false, nullptr}, {});

@@ -2617,6 +2617,11 @@ TEST(MsvcNameMangler, EncodesPointerToArraySignaturesAndUnknownVoidPointerPointe
     const auto array_name = masm::MsvcNameMangler{}.function("copy", &array_copy, types);
     ASSERT_TRUE(array_name) << array_name.error().message;
     EXPECT_EQ(*array_name, "?copy@@YAPEAU?$array@U?$unknown_bytes@$00@re@@$0CA@@re@@PEAU12@@Z");
+    array_copy.return_type = core::DataTypeId{transient_void.id};
+    array_copy.parameters.push_back({"other", core::DataTypeId{array_pointer_type.id}});
+    const auto repeated = masm::MsvcNameMangler{}.function("r", &array_copy, types);
+    ASSERT_TRUE(repeated);
+    EXPECT_EQ(*repeated, "?r@@YAXPEAU?$array@U?$unknown_bytes@$00@re@@$0CA@@re@@0@Z");
 
     core::FunctionSignature pointer_update;
     pointer_update.return_type = core::DataTypeId{"type.void"};
