@@ -767,6 +767,27 @@ TEST(SourceMaterializationService, QualifiedNamesResolveTheRenderedNamespacePath
     EXPECT_EQ(core::namespace_path_for_qualified_name("global_function", "engine"), "engine");
 }
 
+TEST(SourceMaterializationService, KeepsRecoveredCrtNamesIndependentFromHostImports) {
+    const service::SourceMaterializationService renderer;
+    EXPECT_EQ(service::TypeRendering::source_qualified_function_name("_msize_base"),
+              "recode_recovered_crt::_msize_base");
+    EXPECT_EQ(service::TypeRendering::source_qualified_function_name("__doserrno"),
+              "recode_recovered_crt::__doserrno");
+    EXPECT_EQ(service::TypeRendering::source_qualified_function_name("_msize_base", "UCRTBASE_DLL"),
+              "UCRTBASE_DLL::_msize_base");
+    core::FunctionSnapshot callee;
+    callee.name = "_msize_base";
+    std::string caller = "uint8 recalloc(int8 p) { return _msize_base(p); }";
+    renderer.qualify_namespaced_calls(caller, caller.find('{') + 1U, callee,
+                                      "recode_recovered_crt::_msize_base");
+    EXPECT_NE(caller.find("recode_recovered_crt::_msize_base(p)"), std::string::npos);
+    const auto linkage = renderer.resolve_function_linkage(
+        core::SourceMaterializationFunctionLinkageRequest{
+            "function.crt", "recode_recovered_crt::_msize_base", false, nullptr}, {});
+    ASSERT_TRUE(linkage);
+    EXPECT_EQ(linkage->link_name, "?_msize_base@recode_recovered_crt@@YAXXZ");
+}
+
 TEST(SourceMaterializationService, ResolvesFunctionLinkageFromTypedEmittedAbi) {
     const service::SourceMaterializationService renderer;
     core::DataTypeDescriptor integer;

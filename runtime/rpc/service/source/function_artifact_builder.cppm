@@ -2170,17 +2170,6 @@ public:
                 binding.parameter_type_spellings.push_back(pointer || address_scalar ? std::move(rendered) : std::string{});
                 binding.pointer_pointee_type_spellings.push_back(object_pointer ? std::move(emitted_pointee) : std::string{});
             }
-            if (source_materialization::TypeRendering::host_crt_declaration(callee->name, callee->namespace_name) ==
-                source_materialization::TypeRendering::HostCrtDeclaration::msize_base) {
-                // The SDK's size_t(void*) declaration is authoritative for this boundary, even when
-                // the recovered native signature uses a pointer-width integer for the first slot.
-                binding.parameter_type_spellings = {"void*"};
-                binding.pointer_parameters = {true};
-                binding.typed_object_pointer_parameters = {false};
-                binding.void_pointer_parameters = {true};
-                binding.pointer_pointee_type_spellings = {"void"};
-                binding.pointer_width_scalar_parameters = {false};
-            }
             // Retain non-void result identities even if the bounded type lookup cannot classify the
             // return as a pointer. A raw-pointer assignment can resolve that boundary against the
             // actual generated C++ declaration rather than an incomplete native prototype.
@@ -2359,8 +2348,6 @@ public:
             function_source_start =
                 marker_line_end == std::string::npos ? artifact.source.size() : marker_line_end + 1U;
         }
-        if (function.namespace_name.empty() && function.name == "_msize_base")
-            static_cast<void>(context.materialization_service->rewrite_host_msize_base_exception_spec(artifact.source));
         const auto function_body_open = artifact.source.find('{', function_source_start);
         const auto function_body_search_start = function_body_open == std::string::npos
                                                     ? function_declaration_search_start

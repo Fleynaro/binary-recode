@@ -28,8 +28,9 @@ public:
     using SourceNamespaceNameRenderer = std::function<std::string(std::string_view)>;
     using SourceTypeNameRenderer = std::function<std::string(const core::DataTypeDescriptor&)>;
 
-    /// Some CRT symbols are declared by the target SDK rather than by ReCode. Header generation
-    /// and call adaptation must consult the same contract, not the archived decompiler signature.
+    /// Host SDK declarations with a competing ABI or DLL-import contract must not capture
+    /// references to recovered definitions from the original image. Keep the recovered names in
+    /// an independent C++ namespace; both MASM and C++ consume the same emitted-name policy.
     enum class HostCrtDeclaration { none, doserrno, msize_base };
     [[nodiscard]] static HostCrtDeclaration host_crt_declaration(std::string_view name,
                                                                std::string_view name_space) noexcept {
@@ -685,8 +686,13 @@ public:
                 effective_namespace.starts_with(std::string{embedded_namespace} + "::"))
                 effective_namespace = embedded_namespace;
         }
-        const auto rendered_namespace =
+        auto rendered_namespace =
             render_namespace ? render_namespace(effective_namespace) : source_namespace_name(effective_namespace);
+        // These recovered CRT implementations are ordinary project functions, not imported host CRT symbols.
+        // A global host declaration marked dllimport would otherwise make callers emit an unavailable __imp_
+        // reference even when the original function body is present in the same reconstructed program.
+        if (host_crt_declaration(leaf, effective_namespace) != HostCrtDeclaration::none)
+            rendered_namespace = "recode_recovered_crt";
         const auto rendered_leaf = source_identifier(leaf);
         return rendered_namespace.empty() ? rendered_leaf : rendered_namespace + "::" + rendered_leaf;
     }

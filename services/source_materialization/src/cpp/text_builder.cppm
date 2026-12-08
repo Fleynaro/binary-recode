@@ -3697,10 +3697,8 @@ public:
         if (!type_includes.empty())
             header.push_back('\n');
 
-        // These imported CRT entry points already have platform declarations in the target's C runtime headers.
-        // Re-emitting an archive prototype with a different return type or exception specification is ill-formed.
-        const bool platform_declares_function = TypeRendering::host_crt_declaration(function.name,
-            function.namespace_name) != TypeRendering::HostCrtDeclaration::none;
+        // Recovered CRT definitions use the reserved source namespace rather than inheriting
+        // host SDK declarations. Their own recovered signature is authoritative for this call boundary.
         const bool member_function = signature && signature->this_call;
         const auto qualified_function_name = TypeRendering::source_qualified_function_name(
             function.name, function.namespace_name, context.source_namespace_name);
@@ -3721,12 +3719,10 @@ public:
                                           : TypeRendering::source_function_declaration_name(
                                                 function.name, function.namespace_name, false,
                                                 context.source_namespace_name);
-        auto body = platform_declares_function
-                        ? std::string{}
-                        : (signature ? function_comment_text(*signature) : std::string{}) +
-                              (header_declaration.empty() ? "void " + declaration_name + "();\n"
-                                                          : header_declaration + ";\n");
-        if (function.external && !platform_declares_function) {
+        auto body = (signature ? function_comment_text(*signature) : std::string{}) +
+                    (header_declaration.empty() ? "void " + declaration_name + "();\n"
+                                                : header_declaration + ";\n");
+        if (function.external) {
             if (header_declaration.empty())
                 header_declaration = "void " + declaration_name + "(...)";
             std::string declaration_attributes;

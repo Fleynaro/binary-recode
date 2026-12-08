@@ -67,7 +67,7 @@ public:
             return result;
         }
 
-        const auto return_code = function_return_type_code(signature->return_type.value(), types, context);
+        const auto return_code = function_return_type_code(signature->return_type.value(), types, context, true);
         if (!return_code)
             return unsupported("The function return type has no supported MSVC x64 type encoding");
         result += *return_code;
@@ -525,8 +525,10 @@ private:
     /// @param context Shared name-fragment substitutions; return types do not enter the parameter table.
     /// @return The function return encoding, or no value when the type is unsupported.
     [[nodiscard]] static std::optional<std::string> function_return_type_code(
-        std::string_view type_id, std::span<const core::DataTypeDescriptor> types, TypeEncodingContext& context) {
-        auto code = wrapped_byte_array_pointer_code(type_id, types, context);
+        std::string_view type_id, std::span<const core::DataTypeDescriptor> types, TypeEncodingContext& context,
+        bool wrap_native_byte_array = false) {
+        auto code = wrap_native_byte_array ? wrapped_byte_array_pointer_code(type_id, types, context)
+                                          : std::optional<std::string>{};
         if (!code)
             code = type_code(type_id, types, false, context);
         if (!code)

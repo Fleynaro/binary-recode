@@ -359,7 +359,8 @@ struct GeneratedFunctionArtifact final {
     // Version 36 resolves unqualified global stores against their emitted function namespace.
     // Version 37 preserves global identities and resolves address stores against emitted declarations.
     // Version 38 adapts bare address stores even when the global declaration is absent from function metadata.
-    static constexpr std::int64_t presentation_schema_version{38};
+    // Version 39 isolates recovered CRT definitions from host SDK import declarations.
+    static constexpr std::int64_t presentation_schema_version{39};
 
     /// Reports whether a durable source presentation was produced by the current source-generation rules.
     /// Older schemas remain parseable as cached data, but their generated source must be rebuilt from native input.
