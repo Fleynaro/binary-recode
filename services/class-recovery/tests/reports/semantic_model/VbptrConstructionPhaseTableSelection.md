@@ -35,9 +35,9 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-a95ed450206da009...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-f53492e7d219f2e0...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-05cfeef4b36b7158...` |
-| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-d9364aa0028912af...` |
+| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-16ad5997b5cfddbd...` |
 | Derived complete image-set identity | `unavailable` |
 | Known mapped bytes / regions / relocations | 112 B / 5 / 2 |
 | All provider-mapped modules fully covered | no / unknown coverage |
@@ -46,9 +46,9 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Start | Size | Exact byte digest | Relocation-normalized digest | Permissions | Byte order | Coordinate stability |
 |---|---:|---|---|---|---|---|
-| `ram:0x8e0000 (absolute fallback)` | 80 B | `gdf-machine-data-region-sha256-v1-5b6fb58e61fa4759...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-21800a5beaffcab3...` | writable, non-executable | little-endian | absolute fallback |
-| `ram:0x8f0000 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-94039884329d3732...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-9a455449548ed064...` | read-only, non-executable | little-endian | absolute fallback |
-| `ram:0x8f0100 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-94039884329d3732...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-9a455449548ed064...` | read-only, non-executable | little-endian | absolute fallback |
+| `ram:0x8e0000 (absolute fallback)` | 80 B | `gdf-machine-data-region-sha256-v1-5b6fb58e61fa4759...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-5b6fb58e61fa4759...` | writable, non-executable | little-endian | absolute fallback |
+| `ram:0x8f0000 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-94039884329d3732...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-94039884329d3732...` | read-only, non-executable | little-endian | absolute fallback |
+| `ram:0x8f0100 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-94039884329d3732...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-94039884329d3732...` | read-only, non-executable | little-endian | absolute fallback |
 | `ram:0x8f0200 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-af5570f5a1810b7a...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-ac43473c7e7faea1...` | read-only, non-executable | little-endian | absolute fallback |
 | `ram:0x8f0300 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-af5570f5a1810b7a...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-ac43473c7e7faea1...` | read-only, non-executable | little-endian | absolute fallback |
 
@@ -77,8 +77,8 @@ This section records bounded local reaching-store and image evidence used to eva
 
 | CALLIND | Candidate function bodies | Candidate entries | Local flow edges | Residual unknown | Expression complete |
 |---|---|---|---:|---|---|
-| F1/O15 | vbase_base_constructor_query | `ram:0xd6b000` | 14 | yes | yes |
-| F1/O27 | vbase_derived_constructor_query | `ram:0xd6c000` | 15 | yes | no |
+| F1/O15 | vbase_base_constructor_query | `ram:0xd6b000` | 13 | yes | yes |
+| F1/O27 | vbase_derived_constructor_query | `ram:0xd6c000` | 13 | yes | no |
 
 | Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |
 |---|---|---|---:|---:|---|---|---|---|
@@ -124,9 +124,6 @@ flowchart LR
   STATIC_FLOW_0_19["vbptr_construction_phase_dispatch/O11 / LOAD"]
   STATIC_FLOW_0_20["vbptr_construction_phase_dispatch/O12 / INT_ADD"]
   STATIC_FLOW_0_19 -->|SSA dependency / must| STATIC_FLOW_0_20
-  STATIC_FLOW_0_18["vbptr_construction_phase_dispatch/O10 / STORE"]
-  STATIC_FLOW_0_21["vbptr_construction_phase_dispatch/O13 / LOAD"]
-  STATIC_FLOW_0_18 -.->|reaching STORE to LOAD / may| STATIC_FLOW_0_21
   STATIC_FLOW_0_20["vbptr_construction_phase_dispatch/O12 / INT_ADD"]
   STATIC_FLOW_0_21["vbptr_construction_phase_dispatch/O13 / LOAD"]
   STATIC_FLOW_0_20 -->|SSA dependency / must| STATIC_FLOW_0_21
@@ -175,12 +172,6 @@ flowchart LR
   STATIC_FLOW_1_31["vbptr_construction_phase_dispatch/O23 / LOAD"]
   STATIC_FLOW_1_32["vbptr_construction_phase_dispatch/O24 / INT_ADD"]
   STATIC_FLOW_1_31 -->|SSA dependency / must| STATIC_FLOW_1_32
-  STATIC_FLOW_1_18["vbptr_construction_phase_dispatch/O10 / STORE"]
-  STATIC_FLOW_1_33["vbptr_construction_phase_dispatch/O25 / LOAD"]
-  STATIC_FLOW_1_18 -.->|reaching STORE to LOAD / may| STATIC_FLOW_1_33
-  STATIC_FLOW_1_30["vbptr_construction_phase_dispatch/O22 / STORE"]
-  STATIC_FLOW_1_33["vbptr_construction_phase_dispatch/O25 / LOAD"]
-  STATIC_FLOW_1_30 -.->|reaching STORE to LOAD / may| STATIC_FLOW_1_33
   STATIC_FLOW_1_32["vbptr_construction_phase_dispatch/O24 / INT_ADD"]
   STATIC_FLOW_1_33["vbptr_construction_phase_dispatch/O25 / LOAD"]
   STATIC_FLOW_1_32 -->|SSA dependency / must| STATIC_FLOW_1_33

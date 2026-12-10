@@ -181,7 +181,7 @@ fact, relation, context, field, memory-state, occurrence, digest-only image-read
 abstract-region, CFG-edge identity, semantic-tag, observed-layout shape, source-body-range, and function-manifest
 rows/text can spill; image manifests and object projections, nested proof payloads, and
 a hard mapped-page working-set policy remain open P10 work, alongside runtime integration and the 200,000-function
-memory gate. A separate schema-v57 compact codec now writes a versioned CBOR table container with a fixed header,
+memory gate. A separate schema-v58 compact codec now writes a versioned CBOR table container with a fixed header,
 root-array directory, offsets, lengths, and CRC-32 checks for the directory and each table section. The decoder
 validates this directory before its bounded two-pass SAX reconstruction; the content-addressed store verifies the
 complete artifact with SHA-256 before returning it. The compact encoder is explicitly available through
@@ -228,6 +228,8 @@ nonzero value in the v2 build-policy digest. Older policy manifests without the 
 with a zero no-cap value. The default handoff cap is 4 GiB of estimated fixed graph rows, nested vector elements, and
 copied string contents; setting it to zero disables this individual cap. A budget cut fails strict builds or leaves a
 complete-function prefix and `graph_projection_budget` frontier in partial mode.
+That frontier identifies the omitted function by entity, address space, and entry coordinate, and records the candidate
+projection estimate, already retained estimate, and configured total limit so the missing coverage is actionable.
 The estimate excludes allocator slack and shared typed-guard payloads, so it is a staging payload guardrail rather than
 a total heap or process-RSS limit. Schema v53 adds exact-storage rows for demand-created symbolic function-entry ports
 when `resolve_call_input` returns an unchanged sparse caller entry with no local Global DFG value ID. These ports are
@@ -785,7 +787,7 @@ relations. Opaque effects remain incomplete, and no synchronous callback frame i
 `ClassRecoveryBuildPolicy::external_memory_no_write_contracts` accepts provider-owned, versioned facts for exact
 external code addresses. During a build these facts close only memory-write uncertainty for matching absent direct
 calls; installed bodies take precedence, and indirect or residual targets remain open. The contracts are included in
-the durable model identity and schema-v57 snapshots, and `create_memory_region_overlay` exports them for later Global
+the durable model identity and schema-v58 snapshots, and `create_memory_region_overlay` exports them for later Global
 DFG queries. They do not claim register preservation, return values, exceptions, object lifetime, or any other effect.
 
 Exact signed pointer arithmetic remains in the model as `address_expression`. When both endpoints have a proven

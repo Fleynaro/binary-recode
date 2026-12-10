@@ -1326,33 +1326,42 @@ TEST(SourceMaterializationSourceMap, MapsConditionalBranchFromPcodeWithoutDecode
     constexpr std::string_view source_text =
         "void update() {\n"
         "    if (target) {\n"
-        "        first_work();\n"
+        "        return 1;\n"
         "    }\n"
+        "    first_work();\n"
         "}\n";
     const core::AddressSpaceId ram{"ram"};
     core::FunctionSnapshot function;
     function.key = core::FunctionKey{core::EntityId{"function.pcode_branch"}, core::Address{ram, 0x1010U}};
-    function.body.add(core::AddressRange{core::Address{ram, 0x1010U}, core::Address{ram, 0x1012U}});
-    constexpr std::array<std::uint64_t, 3> addresses{0x1010U, 0x1011U, 0x1012U};
-    constexpr std::array<std::uint64_t, 1> body_addresses{addresses[2]};
-    const std::array nodes{core::SourceMaterializationFunctionMarkupText{.node_id = 1U,
-                                                                        .element = "statement",
-                                                                        .emitted_text = "first_work();",
-                                                                        .statement_id = 10U,
-                                                                        .originating_addresses = body_addresses,
-                                                                        .primary_operation_ref = 30U}};
+    function.body.add(core::AddressRange{core::Address{ram, 0x1010U}, core::Address{ram, 0x1013U}});
+    constexpr std::array<std::uint64_t, 4> addresses{0x1010U, 0x1011U, 0x1012U, 0x1013U};
+    constexpr std::array<std::uint64_t, 1> body_addresses{addresses[3]};
+    const std::array nodes{core::SourceMaterializationFunctionMarkupText{.node_id = 2U,
+                                                                         .element = "statement",
+                                                                         .emitted_text = "return 1;",
+                                                                         .statement_id = 11U},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 1U,
+                                                      .element = "statement",
+                                                      .emitted_text = "first_work();",
+                                                      .statement_id = 10U,
+                                                      .originating_addresses = body_addresses,
+                                                      .primary_operation_ref = 30U}};
     const std::array instruction_provenance{
+        // CFG traversal order is not necessarily increasing by native address.
+        core::DecompilationInstructionProvenance{.address_space = "ram", .address = addresses[3],
+                                                 .pcode_operations = {30U}},
         core::DecompilationInstructionProvenance{.address_space = "ram", .address = addresses[0],
                                                  .pcode_operations = {20U}},
         core::DecompilationInstructionProvenance{.address_space = "ram", .address = addresses[1],
-                                                 .pcode_operations = {21U}},
+                                                 .pcode_operations = {21U, 22U}},
         core::DecompilationInstructionProvenance{.address_space = "ram", .address = addresses[2],
-                                                 .pcode_operations = {30U}},
+                                                 .pcode_operations = {25U}},
     };
     const std::array debug_mappings{
         core::DecompilationDebugInstructionMapping{.address = addresses[0], .source_anchor_id = 10U},
         core::DecompilationDebugInstructionMapping{.address = addresses[1], .source_anchor_id = 10U},
-        core::DecompilationDebugInstructionMapping{.address = addresses[2], .source_anchor_id = 10U},
+        core::DecompilationDebugInstructionMapping{.address = addresses[2], .source_anchor_id = 11U},
+        core::DecompilationDebugInstructionMapping{.address = addresses[3], .source_anchor_id = 10U},
     };
     const std::array pcode_provenance{
         core::DecompilationPcodeOperationProvenance{.sequence = 20U,
@@ -1368,11 +1377,23 @@ TEST(SourceMaterializationSourceMap, MapsConditionalBranchFromPcodeWithoutDecode
                                                     .address_space = "ram",
                                                     .address = addresses[1],
                                                     .input_varnodes = {4U, 1U}},
+        core::DecompilationPcodeOperationProvenance{.sequence = 22U,
+                                                    .opcode = "COPY",
+                                                    .opcode_value = static_cast<std::uint32_t>(core::PcodeOpcode::copy),
+                                                    .address_space = "ram",
+                                                    .address = addresses[1],
+                                                    .output_varnode = 5U,
+                                                    .input_varnodes = {1U}},
+        core::DecompilationPcodeOperationProvenance{.sequence = 25U,
+                                                    .opcode = "RETURN",
+                                                    .opcode_value = static_cast<std::uint32_t>(core::PcodeOpcode::return_op),
+                                                    .address_space = "ram",
+                                                    .address = addresses[2]},
         core::DecompilationPcodeOperationProvenance{.sequence = 30U,
                                                     .opcode = "STORE",
                                                     .opcode_value = static_cast<std::uint32_t>(core::PcodeOpcode::store),
                                                     .address_space = "ram",
-                                                    .address = addresses[2],
+                                                    .address = addresses[3],
                                                     .clang_node_ids = {1U}},
     };
     const core::SourceMaterializationFunctionMarkupRequest request{
@@ -1391,7 +1412,7 @@ TEST(SourceMaterializationSourceMap, MapsConditionalBranchFromPcodeWithoutDecode
     const auto mapped = materializer.map_function_markup(request);
 
     ASSERT_TRUE(mapped.has_value());
-    ASSERT_EQ(mapped->instruction_mappings.size(), 3U);
+    ASSERT_EQ(mapped->instruction_mappings.size(), 4U);
     for (const auto address : {addresses[0], addresses[1]}) {
         const auto mapping = std::ranges::find_if(mapped->instruction_mappings, [&](const auto& candidate) {
             return std::ranges::find(candidate.addresses, address) != candidate.addresses.end();
@@ -1400,8 +1421,14 @@ TEST(SourceMaterializationSourceMap, MapsConditionalBranchFromPcodeWithoutDecode
         const auto mapped_text = source_text.substr(mapping->range.first, mapping->range.second - mapping->range.first);
         EXPECT_EQ(mapped_text, "if (target)");
     }
+    const auto condition_mapping = std::ranges::find_if(mapped->instruction_mappings, [&](const auto& candidate) {
+        return std::ranges::find(candidate.addresses, addresses[0]) != candidate.addresses.end() &&
+               std::ranges::find(candidate.addresses, addresses[1]) != candidate.addresses.end();
+    });
+    EXPECT_NE(condition_mapping, mapped->instruction_mappings.end())
+        << "The unordered provenance index must keep the comparison and native conditional branch together";
     const auto body_mapping = std::ranges::find_if(mapped->instruction_mappings, [&](const auto& candidate) {
-        return std::ranges::find(candidate.addresses, addresses[2]) != candidate.addresses.end();
+        return std::ranges::find(candidate.addresses, addresses[3]) != candidate.addresses.end();
     });
     ASSERT_NE(body_mapping, mapped->instruction_mappings.end());
     EXPECT_EQ(source_text.substr(body_mapping->range.first, body_mapping->range.second - body_mapping->range.first),

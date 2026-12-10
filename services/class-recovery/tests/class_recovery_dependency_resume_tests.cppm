@@ -17,6 +17,7 @@ import recode.core.pcode_opcode;
 import recode.core.storage_location;
 import recode.observability.telemetry;
 import recode.service.class_recovery;
+import recode.service.class_recovery.tests;
 import recode.service.global_dfg;
 import global_dfg.test_support;
 
@@ -33,6 +34,7 @@ using recode::services::global_dfg::tests::memory_space;
 using recode::services::global_dfg::tests::microsoft_x64_test_profile;
 using recode::services::global_dfg::tests::operation;
 using recode::services::global_dfg::tests::return_flow;
+using recode::services::class_recovery::tests::schema_v57_snapshot_from_v58;
 using recode::services::global_dfg::tests::storage;
 namespace telemetry = recode::observability::telemetry;
 
@@ -261,7 +263,7 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
 
     const auto encoded = semantic_service->encode_snapshot(partial);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
     EXPECT_NE(encoded->find("\"pending_use_observation_relation_index\":null"), std::string::npos);
     EXPECT_NE(encoded->find("\"memory_state_epoch_identity\""), std::string::npos);
     const auto decoded = semantic_service->decode_snapshot(*encoded);
@@ -288,7 +290,9 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
               partial.pending_dependency_drain_restores_completeness);
 
     // Schema v42 persisted pointer cursors but had neither the explicit memory epoch nor relation-use cursor.
-    auto schema_v42_snapshot = *encoded;
+    const auto schema_v57 = schema_v57_snapshot_from_v58(*encoded);
+    ASSERT_TRUE(schema_v57);
+    auto schema_v42_snapshot = *schema_v57;
     const auto current_schema_marker = std::string{"\"schema\":57"};
     const auto current_schema_position = schema_v42_snapshot.find(current_schema_marker);
     ASSERT_NE(current_schema_position, std::string::npos);
@@ -307,7 +311,7 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
               semantic_memory_state_epoch_identity((*migrated_schema_v42)->model_id));
     // Schema v43 had no relation-use cursor or grouped relation provenance. Its migration must derive a new identity
     // from the older information set and bind memory state to that migrated generation.
-    auto schema_v43_snapshot = *encoded;
+    auto schema_v43_snapshot = *schema_v57;
     const auto current_schema_marker_for_v43 = std::string{"\"schema\":57"};
     const auto current_schema_position_for_v43 = schema_v43_snapshot.find(current_schema_marker_for_v43);
     ASSERT_NE(current_schema_position_for_v43, std::string::npos);
@@ -838,7 +842,7 @@ TEST(ProgramSemanticModelDependencyResume, RelationUseCursorSurvivesSnapshotAndD
 
     const auto encoded = semantic_service->encode_snapshot(partial);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
     const auto decoded = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->pending_use_observation_relation_index,

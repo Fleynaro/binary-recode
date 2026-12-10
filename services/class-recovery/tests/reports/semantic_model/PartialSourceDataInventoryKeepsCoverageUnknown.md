@@ -53,9 +53,9 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-1e28d8827c9dd32b...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-b9c9c4e0e9cf45f8...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-cb09d01f55b5bb44...` |
-| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-0531811d39d43497...` |
+| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-e1932f4494d19e0b...` |
 | Derived complete image-set identity | `unavailable` |
 | Known mapped bytes / regions / relocations | 8 B / 2 / 0 |
 | All provider-mapped modules fully covered | no / unknown coverage |
@@ -72,8 +72,8 @@ Coverage counts only exact mapped regions. Partial rows retain their known-byte 
 
 | Start | Size | Exact byte digest | Relocation-normalized digest | Permissions | Byte order | Coordinate stability |
 |---|---:|---|---|---|---|---|
-| `derived-data-image+0x8` | 4 B | `gdf-machine-data-region-sha256-v1-9f64a747e1b97f13...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-41afe8fde4843084...` | read-only, non-executable | little-endian | module-relative |
-| `ram:0xac000 (absolute fallback)` | 4 B | `gdf-machine-data-region-sha256-v1-55e5509f80529982...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-f17226765e94ea57...` | read-only, non-executable | little-endian | absolute fallback |
+| `derived-data-image+0x8` | 4 B | `gdf-machine-data-region-sha256-v1-9f64a747e1b97f13...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-9f64a747e1b97f13...` | read-only, non-executable | little-endian | module-relative |
+| `ram:0xac000 (absolute fallback)` | 4 B | `gdf-machine-data-region-sha256-v1-55e5509f80529982...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-55e5509f80529982...` | read-only, non-executable | little-endian | absolute fallback |
 
 The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
 

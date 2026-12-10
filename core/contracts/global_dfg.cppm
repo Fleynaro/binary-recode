@@ -15,6 +15,11 @@ import recode.core.storage_location;
 
 export namespace recode::core::contracts {
 
+/// Canonical schema epoch for the immutable local graph body persisted by runtime analysis.
+/// Bump this with any incompatible change to graph-body meaning or representation so durable DFG fingerprints cannot
+/// reuse a body decoded under a different contract.
+inline constexpr std::uint32_t global_dfg_local_graph_schema_version{7U};
+
 /// Uses a compact graph-local integer identity; the owning FunctionKey and graph version scope every value.
 using GlobalDfgId = std::uint64_t;
 
@@ -290,6 +295,32 @@ public:
                                                                   std::string_view encoded_record,
                                                                   bool aggregate_telemetry = false) = 0;
 
+    /// Persists a canonical input while supplying its already validated function identity and revision separately.
+    /// Implementations with an indexed catalog should use this overload to avoid reparsing a potentially large body
+    /// just to populate lookup keys. The compatibility default preserves existing body-store implementations.
+    [[nodiscard]] virtual Result<void> write_function_body_record(std::string_view locator,
+                                                                  std::string_view encoded_record,
+                                                                  std::string_view stable_function_key,
+                                                                  std::uint64_t body_revision,
+                                                                  bool aggregate_telemetry = false) {
+        static_cast<void>(stable_function_key);
+        static_cast<void>(body_revision);
+        return write_function_body_record(locator, encoded_record, aggregate_telemetry);
+    }
+
+    /// Persists both the graph publication revision and its original function-local source revision.
+    /// Existing body stores may ignore the extra source key until they implement source-revision indexed restore.
+    [[nodiscard]] virtual Result<void> write_function_body_record(std::string_view locator,
+                                                                  std::string_view encoded_record,
+                                                                  std::string_view stable_function_key,
+                                                                  std::uint64_t graph_revision,
+                                                                  std::uint64_t source_body_revision,
+                                                                  bool aggregate_telemetry = false) {
+        static_cast<void>(source_body_revision);
+        return write_function_body_record(locator, encoded_record, stable_function_key, graph_revision,
+                                          aggregate_telemetry);
+    }
+
     /// Reads one canonical function-input record for revision-checked graph reconstruction.
     /// @param locator Stable locator previously accepted by write_function_body_record.
     /// @param aggregate_telemetry Suppresses per-record spans when a bulk reader reports one aggregate stage.
@@ -306,6 +337,9 @@ public:
     [[nodiscard]] virtual Result<void> erase_function_body_record(std::string_view locator) = 0;
 };
 
+/// Provides one revision-pinned, bounded read view over persisted machine-image bytes.
+class IGlobalDfgMachineDataProvider;
+
 /// Configures optional service-wide defaults while allowing an individual function input to override them.
 struct GlobalDfgServiceOptions final {
     /// Default resolved ABI profile applied only to functions without a per-function profile.
@@ -314,6 +348,9 @@ struct GlobalDfgServiceOptions final {
     /// When supplied, publication persists the input before exposing the graph and keeps only its opaque locator in
     /// the body-record directory. The graph-body directory can rebuild an evicted body from this record.
     std::shared_ptr<IGlobalDfgFunctionBodyStore> function_body_store;
+    /// Optional immutable range reader for project-backed machine data. It keeps image bytes outside graph-service
+    /// RAM and materializes only the bounded range requested by a semantic query.
+    std::shared_ptr<IGlobalDfgMachineDataProvider> machine_data_provider;
     /// Maximum concurrent holders of explicit lease_local_graph handles; compatibility shared pointers use a separate
     /// service-wide external-pin budget. Zero disables explicit leases without affecting get_local_graph.
     std::size_t maximum_active_graph_leases{128U};
@@ -337,6 +374,10 @@ struct GlobalDfgServiceOptions final {
     std::size_t maximum_slice_cursor_sessions{16U};
     /// Approximate aggregate bytes retained by resumable slice worklists; zero disables worklist cursors.
     std::size_t maximum_slice_cursor_bytes{32U * 1024U * 1024U};
+    /// Maximum idle time for either kind of process-local traversal cursor before it is discarded.
+    /// Cursors are also bounded by session count and retained bytes; this timeout releases abandoned state even when
+    /// the service receives no new query that would otherwise trigger LRU eviction.
+    std::chrono::milliseconds cursor_idle_timeout{std::chrono::milliseconds{std::chrono::minutes{5}}};
     /// Approximate byte budget for graph bodies retained by the Global DFG directory.
     /// Bodies larger than this budget, or bodies that cannot fit after unpinned LRU eviction, remain transient and
     /// are reconstructed from the immutable body store (or compatibility source-input catalog) on next access.
@@ -807,7 +848,7 @@ struct GlobalDfgLocalGraph final {
     /// Body revision used to invalidate nodes after a machine-body change.
     std::uint64_t graph_version{};
     /// Stable graph-format version for portable consumers.
-    std::uint32_t schema_version{7U};
+    std::uint32_t schema_version{global_dfg_local_graph_schema_version};
     /// Compact digest and range directory for the source instruction bytes used by this graph.
     GlobalDfgSourceBodyManifest source_body_manifest;
     /// Address-ordered immutable local blocks.
@@ -871,13 +912,16 @@ struct GlobalDfgLocalGraph final {
 /// shared graph pointer remain available separately and are not counted by the lease budget.
 class GlobalDfgLocalGraphLease final {
 public:
-    /// Creates a lease from a graph body and an opaque service-owned accounting token.
+    /// Creates a lease from a graph body, an opaque service-owned accounting token, and cache-release outcome.
     /// @param graph Immutable graph body captured at the requested revision.
     /// @param lease_token Nonempty lifetime token whose destructor returns one slot to the service lease budget.
+    /// @param cached_body_reference_released True when this lease request removed the directory's LRU owner.
     /// @pre The service supplies both values; callers must not construct a lease with an empty graph or token.
     GlobalDfgLocalGraphLease(std::shared_ptr<const GlobalDfgLocalGraph> graph,
-                             std::shared_ptr<const void> lease_token)
-        : graph_(std::move(graph)), lease_token_(std::move(lease_token)) {}
+                             std::shared_ptr<const void> lease_token,
+                             bool cached_body_reference_released = false)
+        : graph_(std::move(graph)), lease_token_(std::move(lease_token)),
+          cached_body_reference_released_{cached_body_reference_released} {}
 
     /// Transfers graph and accounting ownership without changing the active lease count.
     /// @param other Lease whose graph and permit are moved into this value.
@@ -913,11 +957,19 @@ public:
     /// @return True while a live graph lease is held; false after moving from the value.
     [[nodiscard]] explicit operator bool() const noexcept { return graph_ && lease_token_; }
 
+    /// Reports whether the lease request released the directory's cache reference for this exact body revision.
+    /// This is diagnostic metadata only; it does not change graph lifetime or external owners.
+    [[nodiscard]] bool cached_body_reference_released() const noexcept {
+        return static_cast<bool>(*this) && cached_body_reference_released_;
+    }
+
 private:
     /// Immutable graph body whose lifetime is coupled to this lease.
     std::shared_ptr<const GlobalDfgLocalGraph> graph_;
     /// Service-owned token that decrements active-lease accounting after the final owner is released.
     std::shared_ptr<const void> lease_token_;
+    /// Whether acquisition dropped one matching directory-owned LRU reference.
+    bool cached_body_reference_released_{};
 };
 
 /// Selects a program point immediately before or after one local operation.
@@ -1058,6 +1110,10 @@ struct GlobalDfgGraphLeasePolicy final {
     /// Suppresses lease and nested cold graph-body reload/store spans when a bulk consumer records aggregate stage
     /// spans and counts. Keep disabled for standalone graph leases so ordinary graph access retains detailed telemetry.
     bool aggregate_telemetry{};
+    /// Drops the service-owned cache reference after acquiring the body, while the returned lease keeps the exact
+    /// revision alive. Bulk consumers that immediately create a compact projection can avoid retaining both copies.
+    /// Other clients and external handles remain valid; this only releases the directory's LRU ownership.
+    bool release_cached_body_after_acquire{};
 };
 
 /// Describes a local or global symbolic value without requiring graph pointer identity.
@@ -1493,6 +1549,9 @@ struct GlobalDfgValueFlowPageRequest final {
     std::optional<GlobalDfgValueFlowOrigin> origin;
     /// Cursor returned by the preceding page; mutually exclusive with origin.
     std::optional<GlobalDfgValueFlowCursor> cursor;
+    /// Optional upstream coverage limit discovered before traversal begins; the service retains it as an explicit
+    /// frontier through every page so clients cannot mistake a partially restored call graph for a complete search.
+    std::optional<std::string> query_preparation_incomplete_reason;
     /// Shared call, alias, state, and revision limits used only when origin starts a new traversal.
     GlobalDfgValueFlowPolicy policy;
     /// Number of nodes and transitions returned independently, constrained by the global page-size maximum.
@@ -2048,6 +2107,9 @@ struct GlobalDfgMachineDataManifest final {
     std::string content_id;
     /// Sum of all published region bytes; regions are validated non-overlapping before publication.
     std::uint64_t mapped_byte_count{};
+    /// True only when the provider supplied an exhaustive relocation inventory for these mapped bytes.
+    /// Region normalized digests are authoritative for ASLR identity only while this flag is true.
+    bool relocation_inventory_complete{true};
     /// Canonically address-sorted region identities; no source bytes are retained in this return value.
     std::vector<GlobalDfgMachineDataRegionIdentity> regions;
     /// Canonically address-sorted loader relocation expressions stored with the regions.
@@ -2081,6 +2143,9 @@ struct GlobalDfgMachineDataReadResult final {
     std::uint32_t requested_size{};
     /// Machine-data snapshot revision under which all chunks and relocations were read.
     std::uint64_t snapshot_version{};
+    /// Whether the returned relocation list exhaustively describes every relocation overlapping this read.
+    /// An empty list cannot prove an ordinary absolute pointer when this flag is false.
+    bool relocation_inventory_complete{true};
     /// Exact mapped chunks ordered by request offset; missing spans are deliberately absent.
     std::vector<GlobalDfgMachineDataChunk> chunks;
     /// Relocations whose storage overlaps the requested byte interval.
@@ -2097,6 +2162,25 @@ struct GlobalDfgMachineDataReadPolicy final {
     std::uint32_t maximum_bytes{4096U};
     /// Optional version captured with the program inventory; a mismatch returns a stale-revision error.
     std::optional<std::uint64_t> expected_snapshot_version;
+};
+
+/// Supplies a stable digest-only machine-data manifest and bounded reads without loading whole image regions.
+/// Implementations must keep the returned snapshot immutable for their lifetime and reject stale read pins.
+class IGlobalDfgMachineDataProvider {
+public:
+    virtual ~IGlobalDfgMachineDataProvider() = default;
+
+    /// Returns the provider's immutable snapshot identity used by Global DFG cursor and query pins.
+    [[nodiscard]] virtual std::uint64_t snapshot_version() const noexcept = 0;
+
+    /// Returns the complete metadata inventory without returning mapped bytes.
+    [[nodiscard]] virtual Result<GlobalDfgMachineDataManifest> get_machine_data_manifest(
+        std::optional<std::uint64_t> expected_snapshot_version = {}) const = 0;
+
+    /// Reads one bounded address range and preserves gaps, permissions, byte order, and relocation facts.
+    [[nodiscard]] virtual Result<GlobalDfgMachineDataReadResult> read_machine_data(
+        const Address& start, std::uint32_t size, GlobalDfgMachineDataReadPolicy policy = {}) const = 0;
+
 };
 
 /// Portable rebuild input for an isolated service instance; contains no native pointers or derived graph handles.
@@ -2128,6 +2212,18 @@ public:
     ///         resource_unavailable if the service cannot reserve an external pin for the returned body.
     [[nodiscard]] virtual Result<std::shared_ptr<const GlobalDfgLocalGraph>> build_function(
         const GlobalDfgFunctionInput& input) = 0;
+
+    /// Restores one immutable graph at the exact revision recorded by a durable DFG generation.
+    /// @param input Canonical Low P-code snapshot whose body revision is the persisted graph revision.
+    /// @param expected_graph_revision Exact local revision selected by the generation-pinned repository.
+    /// @param source_body_revision Original caller-assigned revision retained separately from the graph revision.
+    /// @return A graph handle retaining the supplied revision and stable value/operation identities.
+    /// @errors Returns invalid_argument for a zero or mismatched revision, conflict if a different revision of this
+    ///         function is already installed, or the ordinary build/storage diagnostic. This operation is reserved
+    ///         for durable graph restoration; new source publications must use `build_function`.
+    [[nodiscard]] virtual Result<std::shared_ptr<const GlobalDfgLocalGraph>> restore_function_at_revision(
+        const GlobalDfgFunctionInput& input, std::uint64_t expected_graph_revision,
+        std::uint64_t source_body_revision) = 0;
 
     /// Builds and publishes a coherent batch of isolated function graphs with one cross-function index refresh.
     /// @param inputs Function metadata, decoded instruction flow, and Low P-code machine facts to stage together.
@@ -2213,6 +2309,16 @@ public:
     /// @errors Returns invalid_argument for invalid bounds or stale image revisions that must be refreshed.
     [[nodiscard]] virtual Result<GlobalDfgMachineDataReadResult> read_machine_data(
         const Address& start, std::uint32_t size, GlobalDfgMachineDataReadPolicy policy = {}) const = 0;
+
+    /// Atomically replaces the project-backed machine-data snapshot used by subsequent manifest and range queries.
+    /// Active readers already in progress retain their shared provider instance and finish against the version they
+    /// pinned before replacement.
+    /// @param provider Immutable metadata snapshot with bounded on-demand byte access and a newer source revision.
+    /// @return New service-local machine-data snapshot version.
+    /// @errors Returns invalid_argument for a missing provider, conflict for a stale source revision, or the
+    ///         provider's manifest validation error.
+    [[nodiscard]] virtual Result<std::uint64_t> replace_machine_data_provider(
+        std::shared_ptr<IGlobalDfgMachineDataProvider> provider) = 0;
 
     /// Publishes a candidate set for one call without rebuilding its owning local graph.
     /// @param call_site Stable call-boundary identity returned by the local graph.

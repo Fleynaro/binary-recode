@@ -1424,6 +1424,319 @@ public:
         return page;
     }
 
+    /// Returns a bounded keyset page of direct instructions from one exact function-body range set.
+    /// @param request Normalized body ranges, exclusive continuation cursor, and row limit.
+    /// @return Typed Low P-code instruction snapshots, durable event sequences, and a continuation key.
+    [[nodiscard]] core::Result<core::contracts::ProjectModelInstructionRangeCursorPage>
+    instructions_in_cursor_page(
+        const core::contracts::ProjectModelInstructionRangeCursorPageRequest& request) const override {
+        using Request = core::contracts::ProjectModelInstructionRangeCursorPageRequest;
+        using Page = core::contracts::ProjectModelInstructionRangeCursorPage;
+        if (request.ranges.empty() ||
+            request.ranges.ranges().size() > core::contracts::maximum_project_model_partition_rows ||
+            request.limit == 0U || request.limit > core::contracts::maximum_project_model_enumeration_page_size ||
+            (request.cursor && (request.cursor->address.space.empty() || request.cursor->entity_id.empty() ||
+                                request.cursor->entity_id.size() > 4096U ||
+                                !request.ranges.contains(request.cursor->address))))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Project-model function-body instruction cursor request is outside its supported bounds"));
+
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            using AddressCursor = core::contracts::ProjectModelAddressCursor;
+            using ListingCursor = core::contracts::ListingQueryCursor;
+            using ListingPage = core::contracts::ListingQueryCursorPage;
+            struct InstructionCandidate final {
+                core::Instruction instruction;
+                std::uint64_t sequence{};
+                core::ProcessorContext processor_context;
+            };
+            telemetry::Span span{"projection.instructions_in_cursor_page", telemetry::current_operation_id(),
+                                 telemetry::SpanKind::internal, "analysis"};
+            span.attribute("recode.project.instruction_page.limit", static_cast<std::int64_t>(request.limit));
+            span.attribute("recode.project.instruction_page.range_count",
+                           static_cast<std::int64_t>(request.ranges.ranges().size()));
+
+            // Direct instruction events and immutable Listing chunks are two projections of the same logical
+            // instruction stream. Merge them by address and publication sequence so callers never lose chunk-only
+            // instructions or observe a stale chunk when a newer direct event exists.
+            auto listing_query = listing_query_handle();
+            if (!listing_query) {
+                span.fail(listing_query.error(), "acquire_listing_query");
+                return std::unexpected(listing_query.error());
+            }
+            std::map<core::Address, InstructionCandidate> selected_by_address;
+            std::size_t direct_pages{};
+            std::size_t listing_pages{};
+            std::size_t merged_rows{};
+            bool found_more{};
+            const auto& requested_ranges = request.ranges.ranges();
+            for (const auto& range : requested_ranges) {
+                if (request.cursor && range.end < request.cursor->address)
+                    continue;
+
+                core::AddressRangeSet one_range;
+                one_range.add(range);
+                std::optional<AddressCursor> direct_cursor;
+                std::optional<ListingCursor> listing_cursor;
+                if (request.cursor && range.contains(request.cursor->address)) {
+                    direct_cursor = request.cursor;
+                    listing_cursor = ListingCursor{request.cursor->address};
+                }
+                bool direct_exhausted{};
+                bool listing_exhausted{};
+                const auto batch_limit = std::min<std::size_t>(
+                    core::contracts::maximum_project_model_enumeration_page_size, request.limit + 1U);
+                while (true) {
+                    std::vector<InstructionCandidate> direct_candidates;
+                    std::optional<AddressCursor> direct_next_cursor;
+                    bool direct_has_more{};
+                    if (!direct_exhausted) {
+                        const Request direct_request{one_range, direct_cursor, batch_limit};
+                        auto direct_page = (*entity_query)->instruction_ranges_cursor_page(direct_request);
+                        if (!direct_page) {
+                            span.fail(direct_page.error(), "read_direct_instruction_page");
+                            return std::unexpected(direct_page.error());
+                        }
+                        if (direct_page->kind != core::contracts::ProjectModelAddressPageKind::instruction_events) {
+                            auto error = core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "Function-body instruction cursor returned a different row family");
+                            span.fail(error, "validate_direct_instruction_row_family");
+                            return std::unexpected(std::move(error));
+                        }
+                        ++direct_pages;
+                        direct_candidates.reserve(direct_page->events.size());
+                        for (const auto& event : direct_page->events) {
+                            auto decoded = decode_entity_row<core::Instruction>(
+                                event, [](const auto& model) { return model.instructions(); });
+                            if (!decoded) {
+                                span.fail(decoded.error(), "decode_direct_instruction_page");
+                                return std::unexpected(decoded.error());
+                            }
+                            direct_candidates.push_back(
+                                InstructionCandidate{std::move(*decoded), event.global_sequence, {}});
+                        }
+                        direct_has_more = direct_page->has_more;
+                        direct_next_cursor = std::move(direct_page->next_cursor);
+                    }
+
+                    ListingPage listing_page;
+                    if (!listing_exhausted) {
+                        if (listing_cursor) {
+                            auto page = (*listing_query)->cursor_page(
+                                std::nullopt, listing_cursor, batch_limit,
+                                core::contracts::ListingQueryDirection::forward, {},
+                                core::contracts::QueryAccessPattern::sequential_scan);
+                            if (!page) {
+                                span.fail(page.error(), "read_listing_instruction_page");
+                                return std::unexpected(page.error());
+                            }
+                            listing_page = std::move(*page);
+                        } else {
+                            auto page = (*listing_query)->cursor_page(
+                                range.start, std::nullopt, batch_limit,
+                                core::contracts::ListingQueryDirection::forward, {},
+                                core::contracts::QueryAccessPattern::sequential_scan);
+                            if (!page) {
+                                span.fail(page.error(), "read_listing_instruction_page");
+                                return std::unexpected(page.error());
+                            }
+                            listing_page = std::move(*page);
+                        }
+                        ++listing_pages;
+                    }
+
+                    std::size_t direct_index{};
+                    std::size_t listing_index{};
+                    bool listing_range_exhausted{};
+                    while (direct_index < direct_candidates.size() || listing_index < listing_page.records.size()) {
+                        const auto direct_address = direct_index < direct_candidates.size()
+                                                        ? std::optional<core::Address>{
+                                                              direct_candidates[direct_index].instruction.key.address}
+                                                        : std::nullopt;
+                        const auto listing_address = listing_index < listing_page.records.size()
+                                                         ? std::optional<core::Address>{
+                                                               listing_page.records[listing_index].instruction.key.address}
+                                                         : std::nullopt;
+                        if (listing_address && !range.contains(*listing_address)) {
+                            listing_range_exhausted = true;
+                            break;
+                        }
+
+                        if (direct_address && listing_address && *direct_address == *listing_address) {
+                            auto direct_candidate = std::move(direct_candidates[direct_index++]);
+                            auto listing_candidate = std::move(listing_page.records[listing_index++]);
+                            InstructionCandidate candidate{
+                                direct_candidate.sequence >= listing_candidate.publication_sequence
+                                    ? std::move(direct_candidate.instruction)
+                                    : std::move(listing_candidate.instruction),
+                                std::max(direct_candidate.sequence, listing_candidate.publication_sequence),
+                                std::move(listing_candidate.processor_context)};
+                            const auto existing = selected_by_address.find(candidate.instruction.key.address);
+                            if (existing == selected_by_address.end() || candidate.sequence > existing->second.sequence)
+                                selected_by_address.insert_or_assign(candidate.instruction.key.address,
+                                                                     std::move(candidate));
+                            ++merged_rows;
+                        } else if (!listing_address || (direct_address && *direct_address < *listing_address)) {
+                            auto candidate = std::move(direct_candidates[direct_index++]);
+                            if (range.contains(candidate.instruction.key.address)) {
+                                const auto existing = selected_by_address.find(candidate.instruction.key.address);
+                                if (existing == selected_by_address.end() || candidate.sequence > existing->second.sequence)
+                                    selected_by_address.insert_or_assign(candidate.instruction.key.address,
+                                                                         std::move(candidate));
+                                ++merged_rows;
+                            }
+                        } else {
+                            auto candidate = std::move(listing_page.records[listing_index++]);
+                            const auto address = candidate.instruction.key.address;
+                            const auto existing = selected_by_address.find(address);
+                            if (existing == selected_by_address.end() ||
+                                candidate.publication_sequence > existing->second.sequence)
+                                selected_by_address.insert_or_assign(
+                                    address, InstructionCandidate{std::move(candidate.instruction),
+                                                                  candidate.publication_sequence,
+                                                                  std::move(candidate.processor_context)});
+                            ++merged_rows;
+                        }
+                    }
+
+                    const bool listing_has_more = listing_page.has_more && !listing_range_exhausted;
+                    if (selected_by_address.size() > request.limit) {
+                        found_more = true;
+                        break;
+                    }
+                    if (!direct_has_more && !listing_has_more)
+                        break;
+                    if (direct_has_more) {
+                        if (!direct_next_cursor || direct_candidates.empty()) {
+                            auto error = core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "Direct function-body instruction page has no advancing continuation");
+                            span.fail(error, "validate_direct_cursor_progress");
+                            return std::unexpected(std::move(error));
+                        }
+                        direct_cursor = std::move(direct_next_cursor);
+                    } else {
+                        direct_exhausted = true;
+                        direct_cursor.reset();
+                    }
+                    if (listing_has_more) {
+                        if (!listing_page.next_cursor || listing_page.records.empty()) {
+                            auto error = core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "Listing function-body instruction page has no advancing continuation");
+                            span.fail(error, "validate_listing_cursor_progress");
+                            return std::unexpected(std::move(error));
+                        }
+                        listing_cursor = std::move(listing_page.next_cursor);
+                    } else {
+                        listing_exhausted = true;
+                        listing_cursor.reset();
+                    }
+                    if (direct_exhausted && listing_exhausted)
+                        break;
+                }
+                if (found_more)
+                    break;
+            }
+
+            Page page;
+            page.instructions.reserve(std::min(request.limit, selected_by_address.size()));
+            page.row_sequences.reserve(page.instructions.capacity());
+            page.processor_contexts.reserve(page.instructions.capacity());
+            for (auto& [address, candidate] : selected_by_address) {
+                static_cast<void>(address);
+                if (page.instructions.size() == request.limit)
+                    break;
+                page.instructions.push_back(std::move(candidate.instruction));
+                page.row_sequences.push_back(candidate.sequence);
+                page.processor_contexts.push_back(std::move(candidate.processor_context));
+            }
+            page.has_more = found_more;
+            if (!page.instructions.empty()) {
+                const auto& last = page.instructions.back();
+                page.next_cursor = AddressCursor{last.key.address, last.key.entity.value()};
+            }
+            span.attribute("recode.project.instruction_page.direct_page_count", static_cast<std::int64_t>(direct_pages));
+            span.attribute("recode.project.instruction_page.listing_page_count",
+                           static_cast<std::int64_t>(listing_pages));
+            span.attribute("recode.project.instruction_page.merged_candidate_count",
+                           static_cast<std::int64_t>(merged_rows));
+            span.attribute("recode.project.instruction_page.result_count",
+                           static_cast<std::int64_t>(page.instructions.size()));
+            span.attribute("recode.project.instruction_page.has_more", page.has_more);
+            if (const auto valid = core::contracts::validate_project_model_instruction_range_cursor_page(page, request);
+                !valid) {
+                span.fail(valid.error(), "validate_merged_instruction_page");
+                return std::unexpected(valid.error());
+            }
+            span.result(page.instructions.empty() ? "empty" : page.has_more ? "page_more" : "page_end");
+            return page;
+        }
+        if (pinned_entity_query_ || uses_durable_read_head())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Pinned SQLite function-body instruction cursor query is unavailable"));
+
+        std::shared_lock lock(mutex_);
+        using InstructionIterator = decltype(instructions_)::const_iterator;
+        struct RangeCursor final {
+            std::size_t range_index{};
+            InstructionIterator current;
+        };
+        std::vector<RangeCursor> ranges;
+        ranges.reserve(request.ranges.ranges().size());
+        const auto& requested_ranges = request.ranges.ranges();
+        for (std::size_t index{}; index < requested_ranges.size(); ++index) {
+            const auto& range = requested_ranges[index];
+            auto current = instructions_.lower_bound(range.start);
+            if (request.cursor && !(request.cursor->address < range.start))
+                current = instructions_.upper_bound(request.cursor->address);
+            if (current != instructions_.end() && current->first.space == range.start.space &&
+                current->first.offset <= range.end.offset)
+                ranges.push_back({index, current});
+        }
+
+        Page page;
+        page.instructions.reserve(request.limit);
+        page.row_sequences.reserve(request.limit);
+        page.processor_contexts.reserve(request.limit);
+        while (!ranges.empty() && page.instructions.size() <= request.limit) {
+            const auto next = std::ranges::min_element(ranges, {}, [](const RangeCursor& cursor) {
+                return cursor.current->first;
+            });
+            auto& selected = *next;
+            const auto address = selected.current->first;
+            const auto& range = requested_ranges[selected.range_index];
+            if (address.space != range.start.space || address.offset > range.end.offset) {
+                ranges.erase(next);
+                continue;
+            }
+            const auto sequence = instruction_sequences_.find(address);
+            page.instructions.push_back(selected.current->second);
+            page.row_sequences.push_back(sequence == instruction_sequences_.end() ? 0U : sequence->second);
+            page.processor_contexts.emplace_back();
+            ++selected.current;
+            if (selected.current == instructions_.end() || selected.current->first.space != range.start.space ||
+                selected.current->first.offset > range.end.offset)
+                ranges.erase(next);
+        }
+        page.has_more = page.instructions.size() > request.limit;
+        if (page.has_more) {
+            page.instructions.pop_back();
+            page.row_sequences.pop_back();
+        }
+        if (!page.instructions.empty()) {
+            const auto& last = page.instructions.back();
+            page.next_cursor = core::contracts::ProjectModelAddressCursor{last.key.address, last.key.entity.value()};
+        }
+        if (const auto valid = core::contracts::validate_project_model_instruction_range_cursor_page(page, request);
+            !valid)
+            return std::unexpected(valid.error());
+        return page;
+    }
+
     /// Returns a bounded globally ordered function page from the current SQLite entry index.
     /// @param request Exclusive function cursor and maximum row count.
     /// @return Function snapshots, durable sequences, and a continuation key.
@@ -4754,7 +5067,46 @@ public:
         if (!reference_store_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Project query has no SQLite entity projection"));
-        const auto snapshot = reference_store_->query_snapshot(current_revision());
+        const auto model_revision = current_revision();
+        auto snapshot = reference_store_->query_snapshot(model_revision);
+        if (!snapshot && snapshot.error().message.find("different revisions") != std::string::npos) {
+            // A writer can commit the SQLite projection just before the event reducer publishes its matching model
+            // revision. Match the main pinned-snapshot path by pinning the current durable checkpoint instead of
+            // surfacing a transient stale-revision error to a bounded indexed entity query.
+            telemetry::Span span{"projection.entity_query_checkpoint_retry", telemetry::current_operation_id(),
+                                 telemetry::SpanKind::internal, "analysis", nullptr,
+                                 telemetry::detailed_span_enabled("projection.entity_query_checkpoint_retry",
+                                                                  "analysis")};
+            span.attribute("recode.projection.entity_query.model_revision",
+                           static_cast<std::int64_t>(model_revision.value));
+            constexpr std::size_t maximum_checkpoint_attempts{3U};
+            for (std::size_t attempt{}; attempt < maximum_checkpoint_attempts; ++attempt) {
+                const auto checkpoint = reference_store_->checkpoint(project_);
+                if (!checkpoint) {
+                    span.fail(checkpoint.error(), "read_durable_checkpoint");
+                    return std::unexpected(checkpoint.error());
+                }
+                snapshot = reference_store_->query_snapshot(*checkpoint);
+                if (snapshot) {
+                    span.attribute("recode.projection.entity_query.checkpoint_attempts",
+                                   static_cast<std::int64_t>(attempt + 1U));
+                    span.attribute("recode.projection.entity_query.durable_checkpoint",
+                                   static_cast<std::int64_t>(checkpoint->value));
+                    span.result("pinned_durable_checkpoint");
+                    break;
+                }
+                if (snapshot.error().message.find("different revisions") == std::string::npos) {
+                    span.fail(snapshot.error(), "open_durable_checkpoint_snapshot");
+                    return std::unexpected(snapshot.error());
+                }
+            }
+            if (!snapshot) {
+                span.attribute("recode.projection.entity_query.checkpoint_attempts",
+                               static_cast<std::int64_t>(maximum_checkpoint_attempts));
+                span.fail(snapshot.error(), "durable_checkpoint_kept_changing");
+                return std::unexpected(snapshot.error());
+            }
+        }
         if (!snapshot)
             return std::unexpected(snapshot.error());
         if (!snapshot->entities)

@@ -394,4 +394,42 @@ TEST(ClassRecoverySnapshotPublication, BuildsAndPublishesCompactGenerationEndToE
     }));
 }
 
+/// Verifies a failed prepublication observer cannot leave a visible PSM snapshot generation.
+/// Runtime uses this observer for its staged SQLite query index, which must not make the semantic snapshot visible
+/// when task cancellation or resource admission interrupts index materialization.
+TEST(ClassRecoverySnapshotPublication, CancelledPrepublicationObserverDoesNotPublishSnapshot) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph = global_dfg->build_function(large_snapshot_codec_fixture(24U));
+    ASSERT_TRUE(graph) << graph.error().message;
+
+    ScopedCompactSnapshotDirectory repository{"cancelled-prepublication-observer"};
+    recode::services::class_recovery::FileSemanticSnapshotStore publisher{repository.path()};
+    std::size_t observer_calls{};
+    const auto stopped = semantic_service->build_and_publish_snapshot(
+        *global_dfg, "snapshot-publication-cancelled-observer-v1", publisher, {}, {},
+        [&](const ProgramSemanticModel&) -> recode::core::Result<void> {
+            ++observer_calls;
+            return std::unexpected(recode::core::Error::make(
+                DiagnosticCode::cancelled, "The staged PSM query-index observer reached its resource limit"));
+        });
+
+    ASSERT_FALSE(stopped);
+    EXPECT_EQ(stopped.error().code, DiagnosticCode::cancelled);
+    EXPECT_EQ(observer_calls, 1U);
+    const auto visible = publisher.snapshot_generation_page({}, 1U);
+    ASSERT_TRUE(visible) << visible.error().message;
+    EXPECT_TRUE(visible->entries.empty())
+        << "An interrupted prepublication query-index stage must not expose a PSM snapshot generation.";
+
+    const auto captured = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(captured, [](const auto& span) {
+        return span.name == "class_recovery.publication.before_snapshot_observer" && span.outcome != "completed";
+    }));
+    EXPECT_FALSE(std::ranges::any_of(captured, [](const auto& span) {
+        return span.name == "class_recovery.snapshot_store.publish_stream" && span.outcome == "ok";
+    })) << "The snapshot writer must not run after a prepublication observer cancels.";
+}
+
 } // namespace recode::services::class_recovery::snapshot_codec_tests

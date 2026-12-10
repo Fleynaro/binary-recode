@@ -138,9 +138,19 @@ private:
 /// @return Stable digest for all non-relocation bytes and zero-filled relocation spans.
 [[nodiscard]] std::string relocation_normalized_region_digest(
     const GlobalDfgMachineDataRegion& region, std::span<const GlobalDfgMachineDataRelocation> relocations) {
-    MachineDataDigestChain digest;
     const auto region_begin = region.start.offset;
     const auto region_end = region_begin + region.bytes.size();
+    const bool has_region_relocation = std::ranges::any_of(relocations, [&](const auto& relocation) {
+        return relocation.place.offset >= region_begin && relocation.place.offset < region_end;
+    });
+    // With no relocation slots there is nothing to normalize, so the exact content-addressed digest is already the
+    // canonical normalized identity. This also lets disk-backed providers produce a complete manifest from ObjectStore
+    // metadata without rereading every byte in every mapped image region.
+    if (!has_region_relocation)
+        return std::string{"gdf-machine-data-region-relocation-normalized-sha256-v1-"} +
+               sha256_digest_hex(std::span<const std::uint8_t>{region.bytes});
+
+    MachineDataDigestChain digest;
     auto cursor = region_begin;
     for (const auto& relocation : relocations) {
         // The caller supplies one address-space group; relocations outside this region belong to another digest row.
@@ -604,6 +614,8 @@ struct SliceCursorSession final {
     std::size_t estimated_bytes{};
     /// LRU sequence updated only when a page is consumed.
     std::uint64_t last_access_sequence{};
+    /// Monotonic time of the latest accepted page, used to expire abandoned worklists.
+    std::chrono::steady_clock::time_point last_access_time{};
 };
 
 /// One selected canonical value range and context in the transparent value-flow worklist.
@@ -686,6 +698,8 @@ struct ValueFlowCursorSession final {
     std::size_t estimated_bytes{};
     /// LRU sequence updated only when a page is consumed.
     std::uint64_t last_access_sequence{};
+    /// Monotonic time of the latest accepted page, used to expire abandoned worklists.
+    std::chrono::steady_clock::time_point last_access_time{};
 };
 
 /// Caps externally supplied identity text before it becomes an indexed telemetry attribute.
@@ -2307,6 +2321,23 @@ public:
         return 1U;
     }
 
+    /// Drops only the directory's strong reference to one exact cached revision; active leases remain valid.
+    /// @param key Canonical function identity string.
+    /// @param expected_graph_version Revision the caller acquired and still owns.
+    /// @return True when a resident directory reference was released, false when this revision was not cached.
+    bool release_cached_body(std::string_view key, std::uint64_t expected_graph_version) const {
+        const std::string owned_key{key};
+        std::shared_lock catalog_lock{catalog_mutex_};
+        const auto found = entries_.find(owned_key);
+        if (found == entries_.end() || found->second.metadata.graph_version != expected_graph_version)
+            return false;
+        std::lock_guard cache_lock{cache_mutex_};
+        if (!found->second.resident)
+            return false;
+        remove_resident_locked(owned_key, found->second);
+        return true;
+    }
+
     /// Replaces one service's staged catalog while retaining each directory's own loader and configured budget.
     /// @param other Staged directory whose entries and resident cache are exchanged with this directory.
     void swap(GlobalDfgFunctionGraphDirectory& other) {
@@ -2893,9 +2924,20 @@ public:
           maximum_value_flow_cursor_bytes_(options_.maximum_value_flow_cursor_bytes),
           maximum_slice_cursor_sessions_(options_.maximum_slice_cursor_sessions),
           maximum_slice_cursor_bytes_(options_.maximum_slice_cursor_bytes),
+          cursor_idle_timeout_(options_.cursor_idle_timeout),
           cursor_service_identity_(next_service_cursor_identity()),
           external_graph_pin_accounting_(options_.maximum_external_graph_pin_handles,
                                          options_.maximum_external_graph_pin_bytes) {
+        if (options_.machine_data_provider) {
+            machine_data_provider_ = options_.machine_data_provider;
+            machine_data_snapshot_version_ = machine_data_provider_->snapshot_version();
+            const auto initial_manifest =
+                machine_data_provider_->get_machine_data_manifest(machine_data_snapshot_version_);
+            if (initial_manifest && initial_manifest->snapshot_version == machine_data_snapshot_version_)
+                machine_data_manifest_ = *initial_manifest;
+            // Image bytes affect global query answers even when the function and target catalogs start empty.
+            ++target_snapshot_version_;
+        }
         // The directory callback is bound only after all constructor-owned catalogs are initialized. Reload facts
         // live in body-free metadata or the separately synchronized no-store input map, so body I/O can run unlocked.
         functions_.configure(
@@ -2913,8 +2955,40 @@ public:
     ///         caller-visible result handle.
     [[nodiscard]] Result<std::shared_ptr<const GlobalDfgLocalGraph>>
     build_function(const GlobalDfgFunctionInput& input) override {
+        return build_function_at_revision(input, std::nullopt, input.body_revision);
+    }
+
+    /// Reinstalls one durable function graph without changing its generation-owned identities.
+    /// @param input Canonical stored input carrying the persisted graph revision in `body_revision`.
+    /// @param expected_graph_revision Exact generation member revision selected by Runtime.
+    /// @param source_body_revision Original caller-assigned source revision persisted separately from graph identity.
+    /// @return The graph handle published at the exact expected revision.
+    /// @errors Returns conflict when a different graph revision is already installed for the function.
+    [[nodiscard]] Result<std::shared_ptr<const GlobalDfgLocalGraph>> restore_function_at_revision(
+        const GlobalDfgFunctionInput& input, std::uint64_t expected_graph_revision,
+        std::uint64_t source_body_revision) override {
+        if (expected_graph_revision == 0U || expected_graph_revision == std::numeric_limits<std::uint64_t>::max() ||
+            source_body_revision == 0U || input.body_revision != expected_graph_revision) {
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Durable Global DFG restoration requires a matching nonzero graph revision",
+                "Pass the exact revision recorded by the selected immutable DFG generation."));
+        }
+        return build_function_at_revision(input, expected_graph_revision, source_body_revision);
+    }
+
+private:
+    /// Shares the atomic publication path between new builds and exact durable graph restoration.
+    /// @param input Low P-code snapshot selected for publication.
+    /// @param pinned_graph_revision Optional exact revision for a previously published immutable graph.
+    /// @return Caller-owned graph handle after body-store persistence and index publication.
+    /// @errors Returns the same checked input, persistence, and external-pin diagnostics as ordinary publication.
+    [[nodiscard]] Result<std::shared_ptr<const GlobalDfgLocalGraph>> build_function_at_revision(
+        const GlobalDfgFunctionInput& input, std::optional<std::uint64_t> pinned_graph_revision,
+        std::uint64_t source_body_revision) {
         telemetry::Span span{"global_dfg.service.build_function", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
+        span.attribute("recode.global_dfg.build.exact_restore", pinned_graph_revision.has_value());
         const auto publication_wait_started = std::chrono::steady_clock::now();
         std::unique_lock publication_lock{publication_mutex_};
         span.attribute("recode.global_dfg.publication_lock_wait_ms",
@@ -2922,6 +2996,17 @@ public:
                                                      std::chrono::steady_clock::now() - publication_wait_started)
                                                      .count()));
         const auto owner_key = function_key(input.function.key);
+        if (pinned_graph_revision) {
+            const auto installed = functions_.metadata_for(owner_key);
+            if (installed && installed->graph_version != *pinned_graph_revision) {
+                auto error = Error::make(
+                    DiagnosticCode::conflict,
+                    "A different Global DFG graph revision is already installed for durable restoration",
+                    "Use one immutable generation per service view or create a fresh service for the selected generation.");
+                span.fail(error, "exact_restore_revision_conflict");
+                return std::unexpected(std::move(error));
+            }
+        }
         const FunctionReturnabilityFact replacement_fact{input.function.key.entry, input.function.no_return};
         std::optional<FunctionReturnabilityFact> previous_fact;
         NoReturnEligibilityDelta no_return_delta;
@@ -2939,7 +3024,8 @@ public:
                                                      std::chrono::steady_clock::now() - preflight_wait_started)
                                                      .count()));
 
-        const auto graph_version = reserve_graph_version(input.body_revision);
+        const auto graph_version = pinned_graph_revision ? observe_graph_version(*pinned_graph_revision)
+                                                         : reserve_graph_version(input.body_revision);
         auto revision_input = input;
         revision_input.body_revision = graph_version;
         // Resolve the service default once per immutable function revision so later target queries never depend on
@@ -3024,29 +3110,39 @@ public:
                 std::make_shared<const GlobalDfgLocalGraph>(std::move(*dependent_graph)));
         }
         std::map<std::string, std::string, std::less<>> body_records_to_publish;
+        std::map<std::string, std::uint64_t, std::less<>> body_source_revisions_to_publish;
         const auto persist_staged_body = [&](const GlobalDfgFunctionInput& staged_input,
-                                             const GlobalDfgLocalGraph& staged_graph) -> Result<void> {
+                                             const GlobalDfgLocalGraph& staged_graph,
+                                             std::uint64_t persisted_source_revision) -> Result<void> {
             const auto persist_started = std::chrono::steady_clock::now();
-            auto locator = persist_function_body_record(staged_input, staged_graph);
+            auto locator = persist_function_body_record(staged_input, staged_graph, persisted_source_revision);
             span.attribute("recode.global_dfg.build.body_record_persist_ms",
                            static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                          std::chrono::steady_clock::now() - persist_started)
                                                          .count()));
             if (!locator)
                 return std::unexpected(locator.error());
-            if (*locator)
-                body_records_to_publish.insert_or_assign(function_key(staged_graph.function), **locator);
+            if (*locator) {
+                const auto identity = function_key(staged_graph.function);
+                body_records_to_publish.insert_or_assign(identity, **locator);
+                body_source_revisions_to_publish.insert_or_assign(identity, persisted_source_revision);
+            }
             return {};
         };
-        if (const auto persisted = persist_staged_body(revision_input, *graph); !persisted) {
+        if (const auto persisted = persist_staged_body(revision_input, *graph, source_body_revision); !persisted) {
             span.fail(persisted.error(), "body_record_persist");
             telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "body_record_persist",
                                       persisted.error());
             return std::unexpected(persisted.error());
         }
         for (std::size_t index = 0U; index < revised_dependent_graphs.size(); ++index) {
+            const auto source_revision = source_body_revision_for_existing_input(dependent_inputs[index]);
+            if (!source_revision) {
+                span.fail(source_revision.error(), "dependent_source_revision_lookup");
+                return std::unexpected(source_revision.error());
+            }
             if (const auto persisted = persist_staged_body(revised_dependent_inputs[index],
-                                                           *revised_dependent_graphs[index]);
+                                                           *revised_dependent_graphs[index], *source_revision);
                 !persisted) {
                 span.fail(persisted.error(), "dependent_body_record_persist");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
@@ -3082,7 +3178,8 @@ public:
             invalidated_target_set_count = invalidate_replaced_target_sets_locked(function_key(graph->function));
             invalidate_replaced_analysis_targets_locked(function_key(graph->function));
             replace_returnability_summary_locked(function_key(graph->function), previous_fact, replacement_fact);
-            publish_body_record_locator_locked(function_key(graph->function), body_records_to_publish);
+            publish_body_record_locator_locked(function_key(graph->function), body_records_to_publish,
+                                               body_source_revisions_to_publish);
             const auto graph_key = function_key(graph->function);
             const auto body_locator = body_records_to_publish.find(graph_key);
             const auto directory_publication_started = std::chrono::steady_clock::now();
@@ -3105,7 +3202,8 @@ public:
                 const auto dependent_key = function_key(revised_dependent_graphs[index]->function);
                 invalidated_target_set_count += invalidate_replaced_target_sets_locked(dependent_key);
                 invalidate_replaced_analysis_targets_locked(dependent_key);
-                publish_body_record_locator_locked(dependent_key, body_records_to_publish);
+                publish_body_record_locator_locked(dependent_key, body_records_to_publish,
+                                                   body_source_revisions_to_publish);
                 const auto body_locator = body_records_to_publish.find(dependent_key);
                 body_cache_stats = functions_.insert_or_assign(
                     dependent_key, revised_dependent_graphs[index],
@@ -3196,6 +3294,8 @@ public:
                                                      .count()));
         return exposed_graph;
     }
+
+public:
 
     /// Stages many immutable local graphs and rebuilds cross-function indexes once after atomic publication.
     /// @param inputs Function snapshots in any order; direct calls resolve against the complete published set.
@@ -3399,17 +3499,23 @@ public:
         }
 
         std::map<std::string, std::string, std::less<>> body_records_to_publish;
+        std::map<std::string, std::uint64_t, std::less<>> body_source_revisions_to_publish;
         const auto persist_staged_body = [&](const GlobalDfgFunctionInput& staged_input,
-                                             const GlobalDfgLocalGraph& staged_graph) -> Result<void> {
-            auto locator = persist_function_body_record(staged_input, staged_graph, true);
+                                             const GlobalDfgLocalGraph& staged_graph,
+                                             std::uint64_t persisted_source_revision) -> Result<void> {
+            auto locator = persist_function_body_record(staged_input, staged_graph, persisted_source_revision, true);
             if (!locator)
                 return std::unexpected(locator.error());
-            if (*locator)
-                body_records_to_publish.insert_or_assign(function_key(staged_graph.function), **locator);
+            if (*locator) {
+                const auto identity = function_key(staged_graph.function);
+                body_records_to_publish.insert_or_assign(identity, **locator);
+                body_source_revisions_to_publish.insert_or_assign(identity, persisted_source_revision);
+            }
             return {};
         };
         for (std::size_t index = 0U; index < staged_graphs.size(); ++index) {
-            if (const auto persisted = persist_staged_body(staged_inputs[index], *staged_graphs[index]);
+            if (const auto persisted = persist_staged_body(staged_inputs[index], *staged_graphs[index],
+                                                           inputs[index].body_revision);
                 !persisted) {
                 span.fail(persisted.error(), "body_record_persist");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "body_record_persist",
@@ -3418,8 +3524,13 @@ public:
             }
         }
         for (std::size_t index = 0U; index < revised_dependent_graphs.size(); ++index) {
+            const auto source_revision = source_body_revision_for_existing_input(dependent_inputs[index]);
+            if (!source_revision) {
+                span.fail(source_revision.error(), "dependent_source_revision_lookup");
+                return std::unexpected(source_revision.error());
+            }
             if (const auto persisted = persist_staged_body(revised_dependent_inputs[index],
-                                                           *revised_dependent_graphs[index]);
+                                                           *revised_dependent_graphs[index], *source_revision);
                 !persisted) {
                 span.fail(persisted.error(), "dependent_body_record_persist");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
@@ -3455,7 +3566,7 @@ public:
                 const auto key = function_key(staged_graphs[index]->function);
                 invalidated_target_set_count += invalidate_replaced_target_sets_locked(key);
                 invalidate_replaced_analysis_targets_locked(key);
-                publish_body_record_locator_locked(key, body_records_to_publish);
+                publish_body_record_locator_locked(key, body_records_to_publish, body_source_revisions_to_publish);
                 const auto body_locator = body_records_to_publish.find(key);
                 functions_.insert_or_assign(
                     key, staged_graphs[index],
@@ -3473,7 +3584,7 @@ public:
                 const auto key = function_key(revised_dependent_graphs[index]->function);
                 invalidated_target_set_count += invalidate_replaced_target_sets_locked(key);
                 invalidate_replaced_analysis_targets_locked(key);
-                publish_body_record_locator_locked(key, body_records_to_publish);
+                publish_body_record_locator_locked(key, body_records_to_publish, body_source_revisions_to_publish);
                 const auto body_locator = body_records_to_publish.find(key);
                 functions_.insert_or_assign(
                     key, revised_dependent_graphs[index],
@@ -3623,18 +3734,27 @@ public:
         }
 
         std::map<std::string, std::string, std::less<>> body_records_to_publish;
+        std::map<std::string, std::uint64_t, std::less<>> body_source_revisions_to_publish;
         for (std::size_t index = 0U; index < revised_dependent_graphs.size(); ++index) {
+            const auto source_revision = source_body_revision_for_existing_input(dependent_inputs[index]);
+            if (!source_revision) {
+                span.fail(source_revision.error(), "dependent_source_revision_lookup");
+                return std::unexpected(source_revision.error());
+            }
             auto locator = persist_function_body_record(revised_dependent_inputs[index],
-                                                        *revised_dependent_graphs[index], true);
+                                                        *revised_dependent_graphs[index], *source_revision, true);
             if (!locator) {
                 span.fail(locator.error(), "dependent_body_record_persist");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
                                           "dependent_body_record_persist", locator.error());
                 return std::unexpected(locator.error());
             }
-            if (*locator)
+            if (*locator) {
+                const auto dependent_key = function_key(revised_dependent_graphs[index]->function);
                 body_records_to_publish.insert_or_assign(
-                    function_key(revised_dependent_graphs[index]->function), **locator);
+                    dependent_key, **locator);
+                body_source_revisions_to_publish.insert_or_assign(dependent_key, *source_revision);
+            }
         }
 
         std::size_t invalidated_target_set_count{};
@@ -3644,6 +3764,7 @@ public:
             invalidate_replaced_analysis_targets_locked(owner_key);
             replace_returnability_summary_locked(owner_key, previous_fact, std::nullopt);
             function_body_record_locators_.erase(owner_key);
+            function_body_record_source_revisions_.erase(owner_key);
             functions_.erase(owner_key);
             {
                 std::unique_lock source_inputs_lock{source_inputs_mutex_};
@@ -3653,7 +3774,8 @@ public:
                 const auto dependent_key = function_key(revised_dependent_graphs[index]->function);
                 invalidated_target_set_count += invalidate_replaced_target_sets_locked(dependent_key);
                 invalidate_replaced_analysis_targets_locked(dependent_key);
-                publish_body_record_locator_locked(dependent_key, body_records_to_publish);
+                publish_body_record_locator_locked(dependent_key, body_records_to_publish,
+                                                   body_source_revisions_to_publish);
                 const auto body_locator = body_records_to_publish.find(dependent_key);
                 functions_.insert_or_assign(
                     dependent_key, revised_dependent_graphs[index],
@@ -3734,10 +3856,11 @@ public:
                              telemetry::SpanKind::internal, "global_dfg", nullptr,
                              !policy.aggregate_telemetry};
         annotate_query_identity(span, function);
+        const auto canonical_function_key = function_key(function);
 
         // The catalog returns a revision-pinned owning handle before loading starts, so slow store I/O and graph
         // reconstruction never hold the service graph-state lock or consume a lease permit while they wait.
-        auto acquired = functions_.acquire_by_key(function_key(function), expected_graph_version,
+        auto acquired = functions_.acquire_by_key(canonical_function_key, expected_graph_version,
                                                   policy.aggregate_telemetry);
         if (!acquired) {
             span.fail(acquired.error(), "graph_acquire");
@@ -3775,6 +3898,15 @@ public:
         }
         auto graph = std::move(*graph_result);
 
+        bool cached_body_reference_released{};
+        if (policy.release_cached_body_after_acquire)
+            cached_body_reference_released =
+                functions_.release_cached_body(canonical_function_key, graph->graph_version);
+        span.attribute("recode.global_dfg.graph_body.release_cached_reference_requested",
+                       policy.release_cached_body_after_acquire);
+        span.attribute("recode.global_dfg.graph_body.cached_reference_released",
+                       cached_body_reference_released);
+
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(graph->graph_version));
         const auto body_cache = functions_.cache_stats();
         span.attribute("recode.global_dfg.graph_body.resident_count",
@@ -3793,7 +3925,7 @@ public:
                        bounded_telemetry_count(graph_lease_budget_->maximum_active_leases));
         annotate_external_graph_pin_stats(span);
         span.result("ok");
-        return GlobalDfgLocalGraphLease{std::move(graph), std::move(permit)};
+        return GlobalDfgLocalGraphLease{std::move(graph), std::move(permit), cached_body_reference_released};
     }
 
     /// Copies a bounded immutable graph inventory with its shared mutation revision for compatibility scans.
@@ -4185,6 +4317,8 @@ public:
             machine_data_regions_by_space_.swap(regions_by_space);
             machine_data_relocations_by_space_.swap(relocations_by_space);
             machine_data_manifest_ = std::move(machine_data_manifest);
+            machine_data_provider_.reset();
+            options_.machine_data_provider.reset();
             ++machine_data_snapshot_version_;
             machine_data_manifest_.snapshot_version = machine_data_snapshot_version_;
             // A semantic build pins this shared revision so it cannot mix old graphs with new image facts.
@@ -4211,6 +4345,77 @@ public:
         return machine_data_snapshot_version_;
     }
 
+    /// Replaces project-backed image metadata without materializing the mapped bytes in service memory.
+    /// @param provider Immutable source snapshot with a strictly newer project revision.
+    /// @return Machine-data snapshot version used by subsequent query pins.
+    /// @errors Returns invalid_argument for an empty provider and conflict for stale or inconsistent snapshots.
+    [[nodiscard]] Result<std::uint64_t> replace_machine_data_provider(
+        std::shared_ptr<IGlobalDfgMachineDataProvider> provider) override {
+        telemetry::Span span{"global_dfg.service.replace_machine_data_provider", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        if (!provider) {
+            auto error = Error::make(DiagnosticCode::invalid_argument,
+                                     "Machine-data provider replacement cannot be empty");
+            span.fail(error, "validate_provider");
+            return std::unexpected(error);
+        }
+        const auto source_version = provider->snapshot_version();
+        const auto manifest = provider->get_machine_data_manifest(source_version);
+        if (!manifest) {
+            span.fail(manifest.error(), "validate_provider_manifest");
+            return std::unexpected(manifest.error());
+        }
+        if (manifest->snapshot_version != source_version) {
+            auto error = Error::make(DiagnosticCode::resource_mismatch,
+                                     "Machine-data provider manifest does not match its source snapshot");
+            span.fail(error, "validate_provider_snapshot");
+            return std::unexpected(error);
+        }
+
+        std::unique_lock publication_lock{publication_mutex_};
+        std::unique_lock lock{mutex_};
+        if (source_version < machine_data_snapshot_version_) {
+            auto error = stale_revision_error("machine-data provider", machine_data_snapshot_version_, source_version);
+            span.fail(error, "reject_stale_provider");
+            return std::unexpected(error);
+        }
+        if (source_version == machine_data_snapshot_version_) {
+            if (manifest->content_id != machine_data_manifest_.content_id) {
+                auto error = Error::make(
+                    DiagnosticCode::conflict,
+                    "Machine-data content changed without advancing its source snapshot version");
+                span.fail(error, "reject_reused_provider_revision");
+                return std::unexpected(error);
+            }
+            machine_data_provider_ = std::move(provider);
+            options_.machine_data_provider = machine_data_provider_;
+            span.result("unchanged");
+            return machine_data_snapshot_version_;
+        }
+
+        machine_data_provider_ = std::move(provider);
+        options_.machine_data_provider = machine_data_provider_;
+        machine_data_manifest_ = *manifest;
+        machine_data_snapshot_version_ = source_version;
+        machine_data_manifest_.snapshot_version = source_version;
+        // Replacing image facts can expose new indirect-call targets; existing query cursors must become stale.
+        ++target_snapshot_version_;
+        span.attribute("recode.global_dfg.machine_data_snapshot_version",
+                       static_cast<std::int64_t>(machine_data_snapshot_version_));
+        span.attribute("recode.global_dfg.machine_data_region_count",
+                       static_cast<std::int64_t>(manifest->regions.size()));
+        span.attribute("recode.global_dfg.machine_data.mapped_byte_count",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(manifest->mapped_byte_count,
+                           static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.result("replaced");
+        telemetry::log(telemetry::Severity::info, "global_dfg", "Project machine-data snapshot replaced",
+                       std::array{telemetry::Field{"recode.global_dfg.machine_data.snapshot_version",
+                                                   static_cast<std::int64_t>(machine_data_snapshot_version_)},
+                                  telemetry::Field{"recode.global_dfg.machine_data.region_count",
+                                                   static_cast<std::int64_t>(manifest->regions.size())}});
+        return machine_data_snapshot_version_;
+    }
+
     /// Returns the complete published image-data inventory without returning or duplicating its raw bytes.
     /// @param expected_snapshot_version Optional service revision captured before semantic analysis began.
     /// @return Digest-only ranges, exact relocations, aggregate content identity, and coherent snapshot revision.
@@ -4225,6 +4430,34 @@ public:
                                                      machine_data_snapshot_version_);
             span.fail(error, "stale_image_revision");
             return std::unexpected(error);
+        }
+        if (machine_data_provider_) {
+            auto provider = machine_data_provider_;
+            const auto snapshot_version = machine_data_snapshot_version_;
+            lock.unlock();
+            auto manifest = provider->get_machine_data_manifest(snapshot_version);
+            if (!manifest) {
+                span.fail(manifest.error(), "read_external_machine_data_manifest");
+                return std::unexpected(manifest.error());
+            }
+            if (manifest->snapshot_version != snapshot_version) {
+                auto error = Error::make(DiagnosticCode::conflict,
+                                         "External machine-data manifest does not match its service snapshot pin");
+                span.fail(error, "validate_external_machine_data_manifest_revision");
+                return std::unexpected(error);
+            }
+            span.attribute("recode.global_dfg.machine_data.snapshot_provider", "project_object_store");
+            span.attribute("recode.global_dfg.machine_data_snapshot_version",
+                           static_cast<std::int64_t>(manifest->snapshot_version));
+            span.attribute("recode.global_dfg.machine_data_region_count",
+                           static_cast<std::int64_t>(manifest->regions.size()));
+            span.attribute("recode.global_dfg.machine_data_relocation_count",
+                           static_cast<std::int64_t>(manifest->relocations.size()));
+            span.attribute("recode.global_dfg.machine_data.mapped_byte_count",
+                           static_cast<std::int64_t>(std::min<std::uint64_t>(manifest->mapped_byte_count,
+                               static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+            span.result("ok");
+            return manifest;
         }
         auto manifest = machine_data_manifest_;
         manifest.snapshot_version = machine_data_snapshot_version_;
@@ -4267,6 +4500,58 @@ public:
                                               machine_data_snapshot_version_);
             span.fail(error, "stale_image_revision");
             return std::unexpected(error);
+        }
+        if (machine_data_provider_) {
+            auto provider = machine_data_provider_;
+            const auto snapshot_version = machine_data_snapshot_version_;
+            lock.unlock();
+            policy.expected_snapshot_version = snapshot_version;
+            auto result = provider->read_machine_data(start, size, policy);
+            if (!result) {
+                span.fail(result.error(), "read_external_machine_data_range");
+                return std::unexpected(result.error());
+            }
+            if (result->start != start || result->requested_size != size ||
+                result->snapshot_version != snapshot_version || result->mapped_byte_count > size) {
+                auto error = Error::make(DiagnosticCode::resource_mismatch,
+                                         "External machine-data provider returned a mismatched range or snapshot");
+                span.fail(error, "validate_external_machine_data_range");
+                return std::unexpected(error);
+            }
+            std::uint64_t mapped_bytes{};
+            std::uint64_t prior_end{};
+            bool first_chunk = true;
+            bool all_readable = true;
+            for (const auto& chunk : result->chunks) {
+                const auto end = static_cast<std::uint64_t>(chunk.request_offset) + chunk.bytes.size();
+                if (chunk.bytes.empty() || end > size || (!first_chunk && chunk.request_offset < prior_end)) {
+                    auto error = Error::make(DiagnosticCode::resource_mismatch,
+                                             "External machine-data provider returned overlapping or out-of-range chunks");
+                    span.fail(error, "validate_external_machine_data_chunk");
+                    return std::unexpected(error);
+                }
+                first_chunk = false;
+                prior_end = end;
+                mapped_bytes += chunk.bytes.size();
+                all_readable = all_readable && chunk.readable;
+            }
+            const bool complete = mapped_bytes == size && all_readable;
+            if (mapped_bytes != result->mapped_byte_count || result->complete != complete) {
+                auto error = Error::make(DiagnosticCode::resource_mismatch,
+                                         "External machine-data provider coverage totals are inconsistent");
+                span.fail(error, "validate_external_machine_data_coverage");
+                return std::unexpected(error);
+            }
+            span.attribute("recode.global_dfg.machine_data.snapshot_provider", "project_object_store");
+            span.attribute("recode.global_dfg.machine_data_snapshot_version",
+                           static_cast<std::int64_t>(result->snapshot_version));
+            span.attribute("recode.global_dfg.machine_data.requested_bytes", static_cast<std::int64_t>(size));
+            span.attribute("recode.global_dfg.machine_data.mapped_bytes",
+                           static_cast<std::int64_t>(result->mapped_byte_count));
+            span.attribute("recode.global_dfg.machine_data.relocation_count",
+                           static_cast<std::int64_t>(result->relocations.size()));
+            span.result(result->complete ? "complete" : (result->mapped_byte_count == 0U ? "unmapped" : "partial"));
+            return result;
         }
         GlobalDfgMachineDataReadResult result;
         result.start = start;
@@ -5070,6 +5355,7 @@ public:
         }
         function_returnability_facts_.swap(staged.function_returnability_facts_);
         function_body_record_locators_.swap(staged.function_body_record_locators_);
+        function_body_record_source_revisions_.swap(staged.function_body_record_source_revisions_);
         no_return_entry_summaries_.swap(staged.no_return_entry_summaries_);
         known_no_return_entry_keys_.swap(staged.known_no_return_entry_keys_);
         target_sets_.swap(staged.target_sets_);
@@ -6263,6 +6549,20 @@ public:
             span.fail(error, "invalid_page_request");
             return std::unexpected(std::move(error));
         }
+        if (request.query_preparation_incomplete_reason) {
+            const auto& reason = *request.query_preparation_incomplete_reason;
+            const bool valid_reason = !reason.empty() && reason.size() <= 128U &&
+                std::ranges::all_of(reason, [](unsigned char value) {
+                    return (value >= 'a' && value <= 'z') || (value >= '0' && value <= '9') || value == '_';
+                });
+            if (!request.origin || !valid_reason) {
+                auto error = Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Query-preparation coverage reason must be a bounded lowercase token on an origin request");
+                span.fail(error, "invalid_query_preparation_frontier");
+                return std::unexpected(std::move(error));
+            }
+        }
 
         if (request.cursor) {
             const auto& cursor = *request.cursor;
@@ -6325,6 +6625,17 @@ public:
                 checkpoint.pending.clear();
                 checkpoint.work_complete = true;
             }
+        }
+        if (request.query_preparation_incomplete_reason) {
+            const auto& reason = *request.query_preparation_incomplete_reason;
+            checkpoint.result.incomplete = true;
+            if (checkpoint.result.incomplete_reason.empty())
+                checkpoint.result.incomplete_reason = reason;
+            append_frontier(checkpoint.result.frontiers, checkpoint.result.frontiers_truncated,
+                            GlobalDfgTraversalFrontier{checkpoint.root_ref, checkpoint.initial_ranges, reason,
+                                                      "unknown", {}, GlobalDfgProofState::unknown});
+            span.attribute("recode.global_dfg.value_flow.page.query_preparation_incomplete", true);
+            span.attribute("recode.global_dfg.value_flow.page.query_preparation_reason", reason);
         }
         auto page = begin_value_flow_page(std::move(checkpoint), request.limit);
         annotate_value_flow_page(span, page);
@@ -7619,6 +7930,31 @@ private:
         std::ranges::stable_sort(page_result.frontiers, traversal_frontier_less);
     }
 
+    /// Removes cursor worklists whose idle timeout elapsed while the corresponding cache lock is held.
+    /// @param now Monotonic timestamp sampled by the caller once for this cache operation.
+    /// @return No value; expired byte charges are released before admitting or looking up a session.
+    void expire_idle_slice_cursors_locked(std::chrono::steady_clock::time_point now) const {
+        std::size_t expired_sessions{};
+        std::size_t released_bytes{};
+        for (auto current = slice_cursor_sessions_.begin(); current != slice_cursor_sessions_.end();) {
+            if (now - current->second.last_access_time < cursor_idle_timeout_) {
+                ++current;
+                continue;
+            }
+            released_bytes += current->second.estimated_bytes;
+            slice_cursor_bytes_ -= current->second.estimated_bytes;
+            current = slice_cursor_sessions_.erase(current);
+            ++expired_sessions;
+        }
+        if (expired_sessions != 0U)
+            telemetry::log(telemetry::Severity::debug, "global_dfg",
+                           "Idle slice cursor sessions expired and released their retained worklists",
+                           std::array{telemetry::Field{"recode.global_dfg.slice.cursor.expired_sessions",
+                                                       static_cast<std::int64_t>(expired_sessions)},
+                                      telemetry::Field{"recode.global_dfg.slice.cursor.released_bytes",
+                                                       static_cast<std::int64_t>(released_bytes)}});
+    }
+
     /// Stores a first-page checkpoint after evicting older sessions within both configured budgets.
     /// @param checkpoint Initialized checkpoint after the first bounded traversal batch.
     /// @param page Mutable first-page response receiving its opaque continuation when retained.
@@ -7626,6 +7962,7 @@ private:
     void retain_new_slice_cursor(SliceTraversalCheckpoint checkpoint, GlobalDfgSlicePage& page) const {
         const auto estimated_bytes = estimate_slice_checkpoint_bytes(checkpoint);
         std::lock_guard lock{slice_cursor_mutex_};
+        expire_idle_slice_cursors_locked(std::chrono::steady_clock::now());
         if (maximum_slice_cursor_sessions_ == 0U || maximum_slice_cursor_bytes_ == 0U) {
             mark_slice_cursor_unavailable(checkpoint, page.result, "slice_cursor_cache_disabled");
             page.continuation_unavailable_reason = "slice_cursor_cache_disabled";
@@ -7671,6 +8008,7 @@ private:
         session.checkpoint = std::move(checkpoint);
         session.estimated_bytes = estimated_bytes;
         session.last_access_sequence = ++slice_cursor_lru_sequence_;
+        session.last_access_time = std::chrono::steady_clock::now();
         const auto snapshot = session.checkpoint.result.target_snapshot_version;
         const auto forward = session.checkpoint.forward;
         const auto sequence = session.next_page_sequence;
@@ -7744,6 +8082,7 @@ private:
 
         std::shared_lock graph_lock{mutex_};
         std::lock_guard cursor_lock{slice_cursor_mutex_};
+        expire_idle_slice_cursors_locked(std::chrono::steady_clock::now());
         const auto found = slice_cursor_sessions_.find(cursor.session_identity);
         if (found == slice_cursor_sessions_.end())
             return std::unexpected(Error::make(
@@ -7839,6 +8178,7 @@ private:
         slice_cursor_bytes_ = retained_without_current + updated_bytes;
         session.estimated_bytes = updated_bytes;
         session.last_access_sequence = ++slice_cursor_lru_sequence_;
+        session.last_access_time = std::chrono::steady_clock::now();
         ++session.next_page_sequence;
         page.next_cursor = GlobalDfgSliceCursor{cursor_service_identity_, cursor.session_identity, snapshot,
                                                 forward, session.next_page_sequence};
@@ -7996,6 +8336,31 @@ private:
         checkpoint.paused_for_page = false;
     }
 
+    /// Removes idle transparent-value worklists while the value-flow cursor cache lock is held.
+    /// @param now Monotonic timestamp sampled once for this cursor-cache operation.
+    /// @return No value; timeout eviction adjusts the same byte accounting used by capacity admission.
+    void expire_idle_value_flow_cursors_locked(std::chrono::steady_clock::time_point now) const {
+        std::size_t expired_sessions{};
+        std::size_t released_bytes{};
+        for (auto current = value_flow_cursor_sessions_.begin(); current != value_flow_cursor_sessions_.end();) {
+            if (now - current->second.last_access_time < cursor_idle_timeout_) {
+                ++current;
+                continue;
+            }
+            released_bytes += current->second.estimated_bytes;
+            value_flow_cursor_bytes_ -= current->second.estimated_bytes;
+            current = value_flow_cursor_sessions_.erase(current);
+            ++expired_sessions;
+        }
+        if (expired_sessions != 0U)
+            telemetry::log(telemetry::Severity::debug, "global_dfg",
+                           "Idle value-flow cursor sessions expired and released their retained results",
+                           std::array{telemetry::Field{"recode.global_dfg.value_flow.cursor.expired_sessions",
+                                                       static_cast<std::int64_t>(expired_sessions)},
+                                      telemetry::Field{"recode.global_dfg.value_flow.cursor.released_bytes",
+                                                       static_cast<std::int64_t>(released_bytes)}});
+    }
+
     /// Installs a first semantic-work page within bounded session and byte budgets.
     /// @param checkpoint Initialized checkpoint after the requested amount of semantic work.
     /// @param limit Maximum records returned independently for nodes, transitions, and frontiers.
@@ -8015,6 +8380,7 @@ private:
         auto estimated_bytes = estimate_value_flow_checkpoint_bytes(session.checkpoint);
         const auto first_unavailable_frontier = session.checkpoint.result.frontiers.size();
         std::lock_guard lock{value_flow_cursor_mutex_};
+        expire_idle_value_flow_cursors_locked(std::chrono::steady_clock::now());
         if (maximum_value_flow_cursor_sessions_ == 0U || maximum_value_flow_cursor_bytes_ == 0U) {
             mark_value_flow_cursor_unavailable(session.checkpoint, "cursor_cache_disabled");
             page.continuation_unavailable_reason = "cursor_cache_disabled";
@@ -8080,6 +8446,7 @@ private:
         const auto identity = next_value_flow_cursor_session_++;
         session.estimated_bytes = estimated_bytes;
         session.last_access_sequence = ++value_flow_cursor_lru_sequence_;
+        session.last_access_time = std::chrono::steady_clock::now();
         const auto snapshot = session.checkpoint.result.target_snapshot_version;
         const auto forward = session.checkpoint.forward;
         value_flow_cursor_bytes_ += estimated_bytes;
@@ -8101,6 +8468,7 @@ private:
         // Keep lock ordering identical to the first-page path: graph snapshot first, cursor cache second.
         std::shared_lock graph_lock{mutex_};
         std::lock_guard cursor_lock{value_flow_cursor_mutex_};
+        expire_idle_value_flow_cursors_locked(std::chrono::steady_clock::now());
         const auto found = value_flow_cursor_sessions_.find(cursor.session_identity);
         if (found == value_flow_cursor_sessions_.end())
             return std::unexpected(Error::make(
@@ -8194,6 +8562,7 @@ private:
             value_flow_cursor_bytes_ = retained_without_current + updated_bytes;
             session.estimated_bytes = updated_bytes;
             session.last_access_sequence = ++value_flow_cursor_lru_sequence_;
+            session.last_access_time = std::chrono::steady_clock::now();
             ++session.next_page_sequence;
             page.next_cursor = GlobalDfgValueFlowCursor{
                 cursor_service_identity_, cursor.session_identity, checkpoint.result.target_snapshot_version,
@@ -8431,16 +8800,43 @@ private:
         }
     }
 
+    /// Finds the source-side revision associated with one already-persisted function input.
+    /// @param input Canonical restored input whose body_revision is the prior graph revision.
+    /// @return The original caller-assigned source revision recorded beside that graph body.
+    /// @errors Returns a conflict when the body store no longer indexes the exact input revision.
+    [[nodiscard]] Result<std::uint64_t> source_body_revision_for_existing_input(
+        const GlobalDfgFunctionInput& input) const {
+        if (!body_store_)
+            return input.body_revision;
+        const auto identity = function_key(input.function.key);
+        std::shared_lock lock{mutex_};
+        const auto metadata = functions_.metadata_for(identity);
+        const auto source_revision = function_body_record_source_revisions_.find(identity);
+        if (!metadata || metadata->graph_version != input.body_revision ||
+            source_revision == function_body_record_source_revisions_.end() || source_revision->second == 0U) {
+            return std::unexpected(Error::make(
+                DiagnosticCode::conflict,
+                "Persisted source revision does not match the function input selected for dependent rebuild",
+                "Re-read the function body through the active graph directory before publishing dependent effects."));
+        }
+        return source_revision->second;
+    }
+
     /// Persists the exact canonical input needed to reconstruct one staged graph revision.
     /// @param input Resolved function snapshot that produced the graph, including its effective ABI profile.
     /// @param graph Immutable staged graph whose service revision and byte manifest must match the record.
+    /// @param source_body_revision Original caller-assigned revision, kept distinct from the graph revision.
     /// @return The opaque record locator, or an empty optional when no body store is configured.
     /// @errors Returns the codec or store diagnostic; callers must not publish the graph after a persistence failure.
     [[nodiscard]] Result<std::optional<std::string>> persist_function_body_record(
         const GlobalDfgFunctionInput& input, const GlobalDfgLocalGraph& graph,
+        std::uint64_t source_body_revision,
         bool aggregate_telemetry = false) const {
         if (!body_store_)
             return std::optional<std::string>{};
+        if (source_body_revision == 0U)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Persisted Global DFG source revision must be nonzero"));
 
         auto record_input = input;
         record_input.body_revision = graph.graph_version;
@@ -8450,7 +8846,10 @@ private:
             return std::unexpected(encoded_record.error());
 
         const auto locator = function_body_record_locator(graph.function, graph.graph_version);
-        const auto stored = body_store_->write_function_body_record(locator, *encoded_record, aggregate_telemetry);
+        const auto stored = body_store_->write_function_body_record(locator, *encoded_record,
+                                                                     function_key(graph.function),
+                                                                     graph.graph_version, source_body_revision,
+                                                                     aggregate_telemetry);
         if (!stored)
             return std::unexpected(stored.error());
         return std::optional<std::string>{locator};
@@ -8644,13 +9043,20 @@ private:
     /// Replaces one function's latest body locator while the graph-state mutex is held.
     /// @param function_identity Canonical service key owning the newly published graph.
     /// @param staged_locators Opaque locators prepared before the graph publication lock was acquired.
+    /// @param staged_source_revisions Original source-body revisions paired with those locators.
     /// @return No value; leaves the locator directory unchanged when persistence is disabled.
     void publish_body_record_locator_locked(
-        std::string_view function_identity, const std::map<std::string, std::string, std::less<>>& staged_locators) {
+        std::string_view function_identity, const std::map<std::string, std::string, std::less<>>& staged_locators,
+        const std::map<std::string, std::uint64_t, std::less<>>& staged_source_revisions) {
         const auto staged = staged_locators.find(function_identity);
         if (staged == staged_locators.end())
             return;
+        const auto source_revision = staged_source_revisions.find(function_identity);
+        if (source_revision == staged_source_revisions.end() || source_revision->second == 0U)
+            return;
         function_body_record_locators_.insert_or_assign(std::string{function_identity}, staged->second);
+        function_body_record_source_revisions_.insert_or_assign(std::string{function_identity},
+                                                                 source_revision->second);
     }
 
     /// Reserves a globally unique graph revision no lower than the caller's source body revision.
@@ -8663,6 +9069,20 @@ private:
             if (next_graph_version_.compare_exchange_weak(current, selected + 1U, std::memory_order_relaxed))
                 return selected;
         }
+    }
+
+    /// Advances the allocator past a durable revision while retaining that revision for exact graph restoration.
+    /// Function-qualified node identities allow restored functions to retain revisions older than the service's
+    /// current allocator without colliding with a different function's identities.
+    /// @param exact_revision Immutable graph revision selected by a sealed generation.
+    /// @return The exact revision to pass to the pure local graph builder.
+    std::uint64_t observe_graph_version(std::uint64_t exact_revision) {
+        auto current = next_graph_version_.load(std::memory_order_relaxed);
+        while (current <= exact_revision &&
+               !next_graph_version_.compare_exchange_weak(current, exact_revision + 1U,
+                                                          std::memory_order_relaxed)) {
+        }
+        return exact_revision;
     }
 
     /// Returns a bounded typed diagnostic for a missing function graph.
@@ -11614,9 +12034,6 @@ private:
                     }
                     result.visited_states = additional_states;
                 }
-                const bool exact_absolute_address = absolute_query && address.space.name() == "const" &&
-                                                    address.offset == location.storage.offset &&
-                                                    write_size == location.storage.size;
                 const auto stack_query_offset = [&]() -> std::optional<std::int64_t> {
                     if (stack_frame_query)
                         return location.memory_offset;
@@ -11637,6 +12054,21 @@ private:
                             access_index->second < graph.memory_accesses.size()
                         ? &graph.memory_accesses[access_index->second]
                         : nullptr;
+                bool exact_absolute_address = absolute_query && address.space.name() == "const" &&
+                                              address.offset == location.storage.offset &&
+                                              write_size == location.storage.size;
+                if (!exact_absolute_address && absolute_query && current_access &&
+                    current_access->address_value && write_size == location.storage.size) {
+                    // A common Low P-code form computes an absolute object address into unique space before the
+                    // STORE (for example, `tmp = INT_ADD(const object, const field_offset)`). Resolve only the
+                    // finite constant-only address cone here so exact stores are not degraded into arbitrary
+                    // may-alias writes when the query already names that concrete address.
+                    std::set<GlobalDfgId> active_address_values;
+                    const auto resolved_address = evaluate_constant_value_locked(
+                        graph, *current_access->address_value, active_address_values);
+                    exact_absolute_address = resolved_address &&
+                                             *resolved_address == location.storage.offset;
+                }
                 bool entry_base_matches_address = true;
                 if (symbolic_base_query && location.memory_base_is_entry_value && current_access &&
                     current_access->normalized_base == location.memory_base &&
@@ -22332,6 +22764,8 @@ private:
     GlobalDfgServiceOptions options_;
     /// Immutable body-store capability keeps reload I/O independent from portable-snapshot option publication.
     std::shared_ptr<IGlobalDfgFunctionBodyStore> body_store_;
+    /// Immutable project-backed range reader; source bytes stay in ObjectStore and are loaded only on demand.
+    std::shared_ptr<IGlobalDfgMachineDataProvider> machine_data_provider_;
     /// Shared permit state allows live graph leases to release safely after service teardown.
     std::shared_ptr<GraphLeaseBudget> graph_lease_budget_;
     /// Immutable capacity for completed contextual value-flow sessions retained for page continuation.
@@ -22342,6 +22776,8 @@ private:
     std::size_t maximum_slice_cursor_sessions_{};
     /// Immutable approximate byte budget for all resumable slice checkpoints.
     std::size_t maximum_slice_cursor_bytes_{};
+    /// Maximum time an abandoned process-local worklist can retain its bounded memory charge.
+    std::chrono::milliseconds cursor_idle_timeout_{};
     /// Process-local nonce that prevents cursor IDs from crossing service-instance boundaries.
     std::uint64_t cursor_service_identity_{};
     /// Serializes cursor-page session lookup, bounded eviction, and continuation offsets.
@@ -22378,6 +22814,8 @@ private:
     std::map<std::string, FunctionReturnabilityFact, std::less<>> function_returnability_facts_;
     /// Opaque locators for persisted canonical inputs, independent from the currently resident graph ownership map.
     std::map<std::string, std::string, std::less<>> function_body_record_locators_;
+    /// Original source revisions paired with persisted locators; graph revisions alone cannot identify source epochs.
+    std::map<std::string, std::uint64_t, std::less<>> function_body_record_source_revisions_;
     /// Alias-safe no-return counts keyed by address, so one graph update does not rescan the program catalog.
     std::unordered_map<std::string, FunctionEntryReturnabilitySummary> no_return_entry_summaries_;
     /// Exact entry keys whose installed aliases all promise no normal return.

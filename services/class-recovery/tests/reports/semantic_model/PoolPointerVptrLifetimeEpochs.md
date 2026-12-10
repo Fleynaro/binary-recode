@@ -15,7 +15,7 @@ A runtime pool index selects one 0x20-byte slot. The machine code installs a Veh
 | Memory accesses / transparent queries | 10 / 8 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 82 / 12 / 89 / 14 |
+| Relations / fields / type uses / frontiers | 82 / 12 / 89 / 13 |
 | Source instructions / exact encodings / observed bytes | 29 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -88,7 +88,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 | CALLIND | Candidate function bodies | Candidate entries | Local flow edges | Residual unknown | Expression complete |
 |---|---|---|---:|---|---|
-| F1/O7 | vehicle_pool_slot_reader | `ram:0xd67100` | 6 | yes | no |
+| F1/O7 | vehicle_pool_slot_reader | `ram:0xd67100` | 6 | yes | yes |
 | F1/O16 | ped_pool_slot_reader | `ram:0xd67200` | 6 | yes | no |
 
 | Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |
@@ -117,7 +117,7 @@ flowchart LR
   STATIC_FLOW_0_14 -->|SSA dependency / must| STATIC_FLOW_0_15
   STATIC_FLOW_0_15["pool_slot_lifetime_dispatcher/O5 / LOAD"]
   STATIC_FLOW_0_17["pool_slot_lifetime_dispatcher/O7 / CALLIND"]
-  STATIC_FLOW_0_15 -.->|indirect target / may| STATIC_FLOW_0_17
+  STATIC_FLOW_0_15 -->|indirect target / must| STATIC_FLOW_0_17
   STATIC_READ_0_0["ram:0x8e0008 / 8 byte(s) / absolute relocation"]
   STATIC_READ_0_0 -->|image bytes consumed by LOAD| STATIC_FLOW_0_15
   STATIC_TARGET_0_0(["ram:0xd67100"])
@@ -751,8 +751,7 @@ flowchart LR
 - **object_lifetime_may_have_changed** at `pool_slot_lifetime_dispatcher/O9` / G3 / context C1: A call with unresolved or transitive unknown effects separates repeated accesses to the same root. The later address may refer to a new lifetime, so prior object identity and vptr state are not carried forward.
 - **object_lifetime_may_have_changed** at `pool_slot_lifetime_dispatcher/O11` / G4 / context C1: A call with unresolved or transitive unknown effects separates repeated accesses to the same root. The later address may refer to a new lifetime, so prior object identity and vptr state are not carried forward.
 - **object_lifetime_may_have_changed** at `pool_slot_lifetime_dispatcher/O18` / G6 / context C1: A call with unresolved or transitive unknown effects separates repeated accesses to the same root. The later address may refer to a new lifetime, so prior object identity and vptr state are not carried forward.
-- **static_dispatch_symbolic_input** at `pool_slot_lifetime_dispatcher/O7` / context C3: Static image traversal retained its known candidates but could not resolve every target-expression path.
-- **static_dispatch_symbolic_input** at `pool_slot_lifetime_dispatcher/O16` / context C4: Static image traversal retained its known candidates but could not resolve every target-expression path.
+- **static_dispatch_runtime_memory_incomplete** at `pool_slot_lifetime_dispatcher/O16` / context C4: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `pool_slot_lifetime_dispatcher/O7` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_unresolved** at `pool_slot_lifetime_dispatcher/O10`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `pool_slot_lifetime_dispatcher/O16` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.

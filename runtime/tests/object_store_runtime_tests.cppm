@@ -189,6 +189,70 @@ TEST(RuntimeInfrastructureTest, ImmutableObjectStoreDistinguishesMissingAndEmpty
     EXPECT_TRUE(*present);
 }
 
+/// Confirms the catalog collector has a safe low-level operation for one exact DFG pack and that stale
+/// parsed/verified cache entries are not allowed to make a physically deleted object appear readable afterward.
+TEST(RuntimeInfrastructureTest, ImmutableObjectStoreReclaimsOnlyAnalysisOwnedPacksAndInvalidatesCaches) {
+    const auto root = temporary_project_path("object-analysis-gc");
+    auto opened = objects::ObjectStore::open(root);
+    ASSERT_TRUE(opened);
+    const std::string payload{"durable low-pcode graph body"};
+    std::istringstream input{payload, std::ios::binary};
+    const auto written = (*opened)->write_stream("global-dfg-function-body", 1U, input);
+    ASSERT_TRUE(written);
+
+    const auto cached = (*opened)->read_range(written->reference, 0U, payload.size());
+    ASSERT_TRUE(cached);
+    EXPECT_EQ(*cached, payload);
+    ASSERT_TRUE(std::filesystem::exists(test_object_path(root, written->reference)));
+
+    std::vector<telemetry::CapturedSpanRecord> spans;
+    core::Result<bool> erased = false;
+    {
+        telemetry::SpanCaptureScope capture;
+        erased = (*opened)->erase_reclaimed_analysis_object(written->reference);
+        spans = capture.spans();
+    }
+    ASSERT_TRUE(erased) << (erased ? "" : erased.error().message);
+    EXPECT_TRUE(*erased);
+    EXPECT_FALSE(std::filesystem::exists(test_object_path(root, written->reference)));
+    const auto absent = (*opened)->exists(written->reference);
+    ASSERT_TRUE(absent);
+    EXPECT_FALSE(*absent);
+    const auto unreadable = (*opened)->read_range(written->reference, 0U, payload.size());
+    ASSERT_FALSE(unreadable);
+    EXPECT_FALSE(unreadable.error().message.empty());
+
+    const auto removal_span = std::ranges::find_if(spans, [](const auto& span) {
+        return span.name == "storage.object_store.erase_reclaimed_analysis_object";
+    });
+    ASSERT_NE(removal_span, spans.end());
+    EXPECT_TRUE(std::ranges::any_of(removal_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.storage.object.pack_removed" &&
+               std::holds_alternative<bool>(attribute.value) && std::get<bool>(attribute.value);
+    }));
+
+    const auto repeated = (*opened)->erase_reclaimed_analysis_object(written->reference);
+    ASSERT_TRUE(repeated);
+    EXPECT_FALSE(*repeated);
+    const objects::ObjectReference project_input{written->reference.object_id, "project-memory", 1U,
+                                                 written->reference.byte_length};
+    const auto protected_namespace = (*opened)->erase_reclaimed_analysis_object(project_input);
+    ASSERT_FALSE(protected_namespace);
+    EXPECT_EQ(protected_namespace.error().code, core::DiagnosticCode::invalid_argument);
+
+    std::istringstream page_input{"bounded viewer page", std::ios::binary};
+    const auto page = (*opened)->write_stream("global-dfg-graph-page", 1U, page_input);
+    ASSERT_TRUE(page);
+    const auto page_removed = (*opened)->erase_reclaimed_analysis_object(page->reference);
+    ASSERT_TRUE(page_removed);
+    EXPECT_TRUE(*page_removed);
+    EXPECT_FALSE(std::filesystem::exists(test_object_path(root, page->reference)));
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
+}
+
 /// Forces a partial multi-segment write to fail and ensures the address is never published from the staging prefix.
 TEST(RuntimeInfrastructureTest, ImmutableObjectStoreRemovesPartiallyWrittenObjectBeforePublication) {
     const auto root = temporary_project_path("object-partial-write");

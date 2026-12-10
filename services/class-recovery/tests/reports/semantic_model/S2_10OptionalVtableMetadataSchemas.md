@@ -65,9 +65,9 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-6dc050d686e13749...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-91a696175fe0151b...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-afa6625908bb3acb...` |
-| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-a39b80f47820a5fb...` |
+| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-f23244ab1d2d0a9c...` |
 | Derived complete image-set identity | `unavailable` |
 | Known mapped bytes / regions / relocations | 252 B / 15 / 14 |
 | All provider-mapped modules fully covered | no / unknown coverage |
@@ -89,15 +89,15 @@ Coverage counts only exact mapped regions. Partial rows retain their known-byte 
 | `optional-rtti-fixture-module+0x1200` | 8 B | `gdf-machine-data-region-sha256-v1-af5570f5a1810b7a...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-ac43473c7e7faea1...` | read-only, non-executable | little-endian | module-relative |
 | `optional-rtti-fixture-module+0x3000` | 32 B | `gdf-machine-data-region-sha256-v1-66687aadf862bd77...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-7bd9f104be2c9146...` | read-only, non-executable | little-endian | module-relative |
 | `optional-rtti-fixture-module+0x3400` | 16 B | `gdf-machine-data-region-sha256-v1-374708fff7719dd5...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-4ad93ba01709e333...` | read-only, non-executable | little-endian | module-relative |
-| `optional-rtti-fixture-module+0x3500` | 8 B | `gdf-machine-data-region-sha256-v1-af5570f5a1810b7a...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-ac43473c7e7faea1...` | read-only, non-executable | little-endian | module-relative |
-| `optional-rtti-fixture-module+0x3600` | 10 B | `gdf-machine-data-region-sha256-v1-09926c6ecbf76236...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-a13cda2fced45baf...` | read-only, non-executable | little-endian | module-relative |
+| `optional-rtti-fixture-module+0x3500` | 8 B | `gdf-machine-data-region-sha256-v1-af5570f5a1810b7a...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-af5570f5a1810b7a...` | read-only, non-executable | little-endian | module-relative |
+| `optional-rtti-fixture-module+0x3600` | 10 B | `gdf-machine-data-region-sha256-v1-09926c6ecbf76236...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-09926c6ecbf76236...` | read-only, non-executable | little-endian | module-relative |
 | `optional-rtti-fixture-module+0x4000` | 24 B | `gdf-machine-data-region-sha256-v1-9d908ecfb6b256de...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-1a0c8572f1e47d43...` | read-only, non-executable | little-endian | module-relative |
-| `optional-rtti-fixture-module+0x5000` | 24 B | `gdf-machine-data-region-sha256-v1-6978c1b84f044574...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-a0aabc401b05f456...` | read-only, non-executable | little-endian | module-relative |
-| `optional-rtti-fixture-module+0x5100` | 16 B | `gdf-machine-data-region-sha256-v1-78192776eb891cc9...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-d95b8a28dde214d6...` | read-only, non-executable | little-endian | module-relative |
-| `optional-rtti-fixture-module+0x5200` | 4 B | `gdf-machine-data-region-sha256-v1-77035b91195aea8c...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-90cf8400db1ac973...` | read-only, non-executable | little-endian | module-relative |
-| `optional-rtti-fixture-module+0x5300` | 28 B | `gdf-machine-data-region-sha256-v1-103e192a3d473e87...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-91bfdd01dec0871c...` | read-only, non-executable | little-endian | module-relative |
+| `optional-rtti-fixture-module+0x5000` | 24 B | `gdf-machine-data-region-sha256-v1-6978c1b84f044574...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-6978c1b84f044574...` | read-only, non-executable | little-endian | module-relative |
+| `optional-rtti-fixture-module+0x5100` | 16 B | `gdf-machine-data-region-sha256-v1-78192776eb891cc9...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-78192776eb891cc9...` | read-only, non-executable | little-endian | module-relative |
+| `optional-rtti-fixture-module+0x5200` | 4 B | `gdf-machine-data-region-sha256-v1-77035b91195aea8c...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-77035b91195aea8c...` | read-only, non-executable | little-endian | module-relative |
+| `optional-rtti-fixture-module+0x5300` | 28 B | `gdf-machine-data-region-sha256-v1-103e192a3d473e87...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-103e192a3d473e87...` | read-only, non-executable | little-endian | module-relative |
 | `optional-rtti-fixture-module+0x5400` | 34 B | `gdf-machine-data-region-sha256-v1-40e69604ab5da509...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-c38bc8556c118fef...` | read-only, non-executable | little-endian | module-relative |
-| `optional-rtti-fixture-module+0x5500` | 8 B | `gdf-machine-data-region-sha256-v1-af5570f5a1810b7a...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-ac43473c7e7faea1...` | read-only, non-executable | little-endian | module-relative |
+| `optional-rtti-fixture-module+0x5500` | 8 B | `gdf-machine-data-region-sha256-v1-af5570f5a1810b7a...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-af5570f5a1810b7a...` | read-only, non-executable | little-endian | module-relative |
 | `optional-rtti-fixture-module+0x6000` | 24 B | `gdf-machine-data-region-sha256-v1-9eed260a5e442e39...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-43e01d1d208aa764...` | read-only, non-executable | little-endian | module-relative |
 
 ### Loader relocation facts

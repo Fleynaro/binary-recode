@@ -17,6 +17,7 @@ namespace recode::services::class_recovery::query_index_spill_indirect_tests {
 using namespace recode::core::contracts;
 using recode::core::Address;
 using recode::core::AddressSpaceId;
+using recode::services::class_recovery::SemanticMappedScratchArena;
 using recode::services::class_recovery::SemanticQueryIndexSpillOptions;
 using recode::services::class_recovery::spill_semantic_model_tables;
 using recode::services::class_recovery::spill_semantic_node_identity_table;
@@ -846,6 +847,82 @@ TEST(ClassRecoveryQueryIndexSpillTest, ReclaimsPageFramesAcrossLiveProviders) {
     std::error_code filesystem_error;
     EXPECT_TRUE(std::filesystem::is_empty(temporary_directory, filesystem_error))
         << "Destroying every table must close all registered providers and remove their spill files.";
+    EXPECT_FALSE(filesystem_error);
+    std::filesystem::remove(temporary_directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error);
+}
+
+/// Verifies mapped scratch allocations remain aligned, bounded, and tied to one build-scoped owner.
+TEST(ClassRecoveryQueryIndexSpillTest, MappedScratchArenaUsesBoundedFileBackedExtents) {
+    const auto temporary_directory = std::filesystem::temp_directory_path() /
+        ("recode-class-recovery-mapped-scratch-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code filesystem_error;
+    std::filesystem::create_directories(temporary_directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error);
+
+    {
+        auto created = SemanticMappedScratchArena::create(temporary_directory, 512U, 128U);
+        ASSERT_TRUE(created) << created.error().message;
+        auto arena = std::move(*created);
+        EXPECT_EQ(arena->maximum_bytes(), 512U);
+        EXPECT_EQ(arena->mapped_bytes(), 0U) << "Creating an arena must not allocate a scratch file eagerly.";
+
+        void* first = nullptr;
+        void* second = nullptr;
+        try {
+            first = arena->allocate(96U, 64U);
+            second = arena->allocate(96U, 128U);
+        } catch (const std::bad_alloc&) {
+            FAIL() << "Two allocations that fit the configured aggregate mapping budget must succeed.";
+        }
+        ASSERT_NE(first, nullptr);
+        ASSERT_NE(second, nullptr);
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(first) % 64U, 0U);
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(second) % 128U, 0U);
+        EXPECT_EQ(arena->extent_count(), 2U)
+            << "An allocation must never straddle two mappings; the next stable extent serves it whole.";
+        EXPECT_EQ(arena->mapped_bytes(), 382U);
+        EXPECT_EQ(arena->allocated_bytes(), 192U);
+
+        EXPECT_THROW((void)arena->allocate(200U, 1U), std::bad_alloc)
+            << "The mapped extent cap must be enforced before a third extent is created.";
+        EXPECT_EQ(arena->mapped_bytes(), 382U);
+    }
+
+    EXPECT_TRUE(std::filesystem::is_empty(temporary_directory, filesystem_error))
+        << "Destroying the build-scoped arena must close and remove its scratch mappings.";
+    EXPECT_FALSE(filesystem_error);
+    std::filesystem::remove(temporary_directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error);
+}
+
+/// Verifies PMR containers can use the arena while keeping their backing extent alive.
+TEST(ClassRecoveryQueryIndexSpillTest, MappedScratchArenaSupportsStandardPolymorphicContainers) {
+    const auto temporary_directory = std::filesystem::temp_directory_path() /
+        ("recode-class-recovery-mapped-scratch-pmr-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code filesystem_error;
+    std::filesystem::create_directories(temporary_directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error);
+
+    {
+        auto created = SemanticMappedScratchArena::create(temporary_directory, 64U * 1024U, 4096U);
+        ASSERT_TRUE(created) << created.error().message;
+        auto arena = std::move(*created);
+        {
+            std::pmr::vector<std::uint64_t> values{arena.get()};
+            for (std::uint64_t value{}; value < 256U; ++value)
+                values.push_back(value * 7U);
+            ASSERT_EQ(values.size(), 256U);
+            EXPECT_EQ(values.front(), 0U);
+            EXPECT_EQ(values.back(), 1785U);
+            EXPECT_GT(arena->allocated_bytes(), 0U);
+            EXPECT_LE(arena->mapped_bytes(), arena->maximum_bytes());
+        }
+    }
+
+    EXPECT_TRUE(std::filesystem::is_empty(temporary_directory, filesystem_error));
     EXPECT_FALSE(filesystem_error);
     std::filesystem::remove(temporary_directory, filesystem_error);
     EXPECT_FALSE(filesystem_error);

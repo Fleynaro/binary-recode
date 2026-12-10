@@ -256,6 +256,19 @@ public:
                                                                   : sqlite_file_location(path_)),
            object_store_(std::move(object_store)), event_store_(std::move(event_store)) {}
 
+    /// Opens a secondary bounded SQLite connection to this projection for an independently owned derived catalog.
+    /// The caller must create only namespaced derived tables and must not retain a long read transaction. The same
+    /// named database location and memory access gate are reused when RAM mode is active.
+    /// @return A read/write connection to the already-open projection, or a lifecycle diagnostic.
+    [[nodiscard]] core::Result<std::shared_ptr<SqliteConnection>> open_auxiliary_connection() const {
+        std::scoped_lock writer_lock{writer_mutex_};
+        if (!connection_ || !project_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "An auxiliary derived catalog requires an open project projection"));
+        return SqliteConnection::open(database_location_, connection_options_);
+    }
+
     /// Attaches the authoritative log after SQLite is open so the log can use this projection's bounded lookup index.
     /// @param event_store Event-log reader used for selected details and sequence-bounded historical facts.
     /// @return Success when a non-null event store is attached, or an argument diagnostic.
@@ -8362,6 +8375,51 @@ private:
             return written;
 
         if (event.event_type == "TypeStateChanged") {
+            // Large type batches rebuild their normalized references in persist_type_projection_batch. A
+            // single interactive type edit follows this row-local path instead, so replace that owner's edges
+            // here to keep reverse impact queries consistent with the newly committed descriptor.
+            if (const auto removed = execute(
+                    "DELETE FROM current_type_references WHERE project_id=? AND owner_kind='type' AND owner_id=?;",
+                    {project_->value(), entity_id});
+                !removed)
+                return removed;
+            std::set<std::string, std::less<>> referenced_type_ids;
+            if (const auto element_type = field("element_type"); !element_type.empty())
+                referenced_type_ids.emplace(element_type);
+            const auto type_reference_field_count = parse_offset(field("field_count"));
+            if (!type_reference_field_count || *type_reference_field_count > fields.size())
+                return std::unexpected(!type_reference_field_count ? type_reference_field_count.error()
+                    : core::Error::make(core::DiagnosticCode::event_corrupt,
+                                        "Type reference field count exceeds its event fields"));
+            for (std::uint64_t ordinal{}; ordinal < *type_reference_field_count; ++ordinal)
+                if (const auto type_id = field("field." + std::to_string(ordinal) + ".type_id");
+                    !type_id.empty())
+                    referenced_type_ids.emplace(type_id);
+            if (field("has_signature") == "1") {
+                if (const auto return_type = field("signature.return_type"); !return_type.empty())
+                    referenced_type_ids.emplace(return_type);
+                const auto parameter_count = parse_offset(field("signature.parameter_count"));
+                if (!parameter_count || *parameter_count > fields.size())
+                    return std::unexpected(!parameter_count ? parameter_count.error()
+                                                            : core::Error::make(
+                                                                  core::DiagnosticCode::event_corrupt,
+                                                                  "Type reference parameter count exceeds its event fields"));
+                for (std::uint64_t ordinal{}; ordinal < *parameter_count; ++ordinal)
+                    if (const auto type_id = field("signature.parameter." + std::to_string(ordinal) + ".type_id");
+                        !type_id.empty())
+                        referenced_type_ids.emplace(type_id);
+            } else if (field("has_signature") != "0") {
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Type reference signature flag is invalid"));
+            }
+            for (const auto& type_id : referenced_type_ids)
+                if (const auto inserted = execute(
+                        "INSERT OR IGNORE INTO current_type_references(project_id,owner_kind,owner_id,type_id) "
+                        "VALUES(?, 'type', ?, ?);",
+                        {project_->value(), entity_id, type_id});
+                    !inserted)
+                    return inserted;
+
             // Replace only this type's search rows inside the same event transaction, keeping indexed matches aligned
             // with the authoritative current-entity pointer.
             if (const auto removed_page_rows = execute(

@@ -18,6 +18,7 @@ import recode.core.diagnostics;
 import recode.core.address;
 import recode.core.address_space;
 import recode.core.contracts.global_dfg;
+import recode.core.digest;
 import recode.core.flow;
 import recode.core.instruction;
 import recode.core.pcode_opcode;
@@ -3901,8 +3902,30 @@ export [[nodiscard]] ClassRecoveryBuildPolicy schema_migration_uncapped_build_po
     return policy;
 }
 
+/// Downgrades a current schema-v58 snapshot to the preceding v57 contract for historical migration fixtures.
+/// @param snapshot Deterministic schema-v58 JSON emitted by the current encoder.
+/// @return Schema-v57 JSON when the data manifest has only exhaustive relocation facts, or no value otherwise.
+export [[nodiscard]] std::optional<std::string> schema_v57_snapshot_from_v58(std::string snapshot) {
+    using Json = nlohmann::json;
+    auto document = Json::parse(snapshot, nullptr, false);
+    if (document.is_discarded() || !document.is_object() || document.value("schema", 0U) != 58U ||
+        !document.contains("data_manifest") || !document.at("data_manifest").is_object())
+        return std::nullopt;
+    auto& data = document["data_manifest"];
+    const auto version = data.value("manifest_version", 0U);
+    const bool relocation_inventory_complete =
+        data.value("relocation_inventory_complete", true);
+    if (!relocation_inventory_complete)
+        return std::nullopt;
+    if (version == 4U)
+        data["manifest_version"] = 3U;
+    data.erase("relocation_inventory_complete");
+    document["schema"] = 57U;
+    return document.dump();
+}
+
 /// Removes schema-v56+ logical-view metadata and nullable schema-v55 type-evidence ranges to recreate schema v54.
-/// @param snapshot Deterministic schema-v55, schema-v56, or current schema-v57 JSON emitted by the encoder.
+/// @param snapshot Deterministic schema-v55, schema-v56, schema-v57, or current schema-v58 JSON emitted by the encoder.
 /// @return A schema-v54 snapshot when all type evidence is whole-value, or no value if a range would be lost.
 /// @sideeffects Removes only v56 logical-view and v55 range fields, then rewrites the schema marker.
 [[nodiscard]] std::optional<std::string> schema_v54_snapshot_from_v55(std::string snapshot,
@@ -3911,6 +3934,14 @@ export [[nodiscard]] ClassRecoveryBuildPolicy schema_migration_uncapped_build_po
     auto document = Json::parse(snapshot, nullptr, false);
     if (document.is_discarded() || !document.is_object())
         return std::nullopt;
+    if (document.value("schema", 0U) == 58U) {
+        const auto prior = schema_v57_snapshot_from_v58(std::move(snapshot));
+        if (!prior)
+            return std::nullopt;
+        document = Json::parse(*prior, nullptr, false);
+        if (document.is_discarded() || !document.is_object())
+            return std::nullopt;
+    }
     if (document.value("schema", 0U) == 57U || document.value("schema", 0U) == 56U) {
         if (!document.contains("type_evidence") || !document.at("type_evidence").is_array())
             return std::nullopt;
@@ -3953,7 +3984,7 @@ export [[nodiscard]] ClassRecoveryBuildPolicy schema_migration_uncapped_build_po
 }
 
 /// Removes schema-v54+ context compositions and symbolic input-port facts to recreate a schema-v52 snapshot.
-/// @param snapshot Deterministic schema-v57 JSON emitted by the current encoder or a schema-v54 snapshot.
+/// @param snapshot Deterministic schema-v58 JSON emitted by the current encoder or a schema-v54 snapshot.
 /// @return Schema-v52 JSON only when no implicit-entry port or explicit type-evidence bit range is represented.
 /// @sideeffects Removes the v53-v56-only fields and rewrites the schema marker.
 [[nodiscard]] std::optional<std::string> schema_v52_snapshot_from_v54(std::string snapshot) {
@@ -3962,7 +3993,7 @@ export [[nodiscard]] ClassRecoveryBuildPolicy schema_migration_uncapped_build_po
     if (document.is_discarded() || !document.is_object())
         return std::nullopt;
     const auto schema = document.value("schema", 0U);
-    if (schema == 57U || schema == 56U || schema == 55U) {
+    if (schema == 58U || schema == 57U || schema == 56U || schema == 55U) {
         const auto prior_schema = schema_v54_snapshot_from_v55(std::move(snapshot));
         if (!prior_schema)
             return std::nullopt;
@@ -4175,12 +4206,13 @@ export [[nodiscard]] ClassRecoveryBuildPolicy schema_migration_uncapped_build_po
 }
 
 /// Removes schema-v32 value-to-memory mappings to recreate the schema-v31 compatibility boundary.
-/// @param snapshot Deterministic schema-v57 JSON emitted by the current encoder, or an older snapshot passed through
+/// @param snapshot Deterministic schema-v58 JSON emitted by the current encoder, or an older snapshot passed through
 ///        by a chained migration helper. This fixture only downgrades models with no symbolic entry ports, memory-state
 ///        facts, or queued work.
 /// @return Schema-v31 bytes without fabricated bit-coordinate mappings or address offsets, or no value for malformed metadata.
 export [[nodiscard]] std::optional<std::string> schema_v31_snapshot_from_v32(std::string snapshot) {
-    if (snapshot.find("\"schema\":57") != std::string::npos ||
+    if (snapshot.find("\"schema\":58") != std::string::npos ||
+        snapshot.find("\"schema\":57") != std::string::npos ||
         snapshot.find("\"schema\":56") != std::string::npos ||
         snapshot.find("\"schema\":55") != std::string::npos) {
         // Schema v31 predates range-qualified type evidence. Discard those rows instead of allowing the legacy decoder
@@ -4910,7 +4942,8 @@ export [[nodiscard]] std::optional<std::string> schema_v17_snapshot_from_v18(std
 export [[nodiscard]] std::optional<std::string> schema_v16_snapshot_from_v17(std::string snapshot) {
     // The current schema advanced after v17. Follow the established compatibility chain through schema v30 before
     // resuming the older v26-to-v16 conversion; otherwise a current payload is handed directly to a v27 adapter.
-    if (snapshot.find("\"schema\":57") != std::string::npos ||
+    if (snapshot.find("\"schema\":58") != std::string::npos ||
+        snapshot.find("\"schema\":57") != std::string::npos ||
         snapshot.find("\"schema\":56") != std::string::npos ||
         snapshot.find("\"schema\":55") != std::string::npos ||
         snapshot.find("\"schema\":54") != std::string::npos) {
@@ -5693,8 +5726,8 @@ TEST(ClassRecoverySnapshotTest, RejectsSnapshotsWithoutRuleSetIdentity) {
 }
 
 /// Verifies schema-v54 rows without an explicit bit range still decode as whole-value type evidence.
-/// @test A current schema-v57 model downgrades losslessly when every evidence row uses the full-value sentinel.
-/// @invariants Legacy rows never acquire a narrow interpretation, and re-encoding publishes schema v57 metadata.
+/// @test A current schema-v58 model downgrades losslessly when every evidence row uses the full-value sentinel.
+/// @invariants Legacy rows never acquire a narrow interpretation, and re-encoding publishes schema v58 metadata.
 TEST(ClassRecoverySnapshotTest, DefaultsSchema54TypeEvidenceToWholeValue) {
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
@@ -5722,7 +5755,7 @@ TEST(ClassRecoverySnapshotTest, DefaultsSchema54TypeEvidenceToWholeValue) {
 
     const auto reencoded = service->encode_snapshot(**legacy_model);
     ASSERT_TRUE(reencoded) << reencoded.error().message;
-    EXPECT_NE(reencoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(reencoded->find("\"schema\":58"), std::string::npos);
     EXPECT_NE(reencoded->find("\"subject_bits\":null"), std::string::npos)
         << "The current writer makes the old whole-value interpretation explicit and stable.";
 }
@@ -6504,7 +6537,7 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->source_manifest, (*first_model)->source_manifest);
@@ -6757,7 +6790,7 @@ TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
 
     const auto encoded = service->encode_snapshot(*first);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
     const auto schema_v21 = schema_v21_snapshot_from_v22(*encoded);
     ASSERT_TRUE(schema_v21) << "Schema-v21 compatibility must retain source-body facts while dropping only data provenance.";
     const auto decoded_v21 = service->decode_snapshot(*schema_v21);
@@ -6933,7 +6966,7 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
     ASSERT_TRUE(second_model) << second_model.error().message;
     const auto& first_data = (*first_model)->data_manifest;
     const auto& second_data = (*second_model)->data_manifest;
-    ASSERT_EQ(first_data.manifest_version, 3U);
+    ASSERT_EQ(first_data.manifest_version, 4U);
     ASSERT_EQ(first_data.snapshot_version, *first_image_revision);
     ASSERT_EQ(second_data.snapshot_version, *second_image_revision);
     ASSERT_EQ(first_data.regions.size(), 1U);
@@ -6970,7 +7003,7 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data)
@@ -7070,6 +7103,86 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
 /// Verifies a whole image-set digest remains stable across rebasing for every known relocation equation.
 /// Two complete modules include absolute cross-module pointers, place-relative values, and image-relative values;
 /// the expected digest is available only when architecture and all relocation endpoints are known in RVA space.
+/// Verifies that complete byte coverage cannot produce portable module identities when relocations are unknown.
+TEST(ClassRecoveryIdentityTest, IncompleteRelocationInventorySuppressesModuleAndImageIdentities) {
+    class IncompleteRelocationProvider final : public IGlobalDfgMachineDataProvider {
+    public:
+        IncompleteRelocationProvider() {
+            manifest_.snapshot_version = 77U;
+            manifest_.content_id = "gdf-machine-data-inventory-sha256-v3-" +
+                                   recode::core::sha256_digest_hex("incomplete-relocations");
+            manifest_.mapped_byte_count = 64U;
+            manifest_.relocation_inventory_complete = false;
+            manifest_.regions.push_back(GlobalDfgMachineDataRegionIdentity{
+                Address{AddressSpaceId{"ram"}, 0x910000U}, 64U,
+                "gdf-machine-data-region-sha256-v1-" + recode::core::sha256_digest_hex("exact"),
+                "gdf-machine-data-region-relocation-normalized-sha256-v1-" +
+                    recode::core::sha256_digest_hex("partial-normalized"),
+                true, false, false, true});
+        }
+
+        [[nodiscard]] std::uint64_t snapshot_version() const noexcept override {
+            return manifest_.snapshot_version;
+        }
+
+        [[nodiscard]] recode::core::Result<GlobalDfgMachineDataManifest> get_machine_data_manifest(
+            std::optional<std::uint64_t> expected_snapshot_version = {}) const override {
+            if (expected_snapshot_version && *expected_snapshot_version != manifest_.snapshot_version)
+                return std::unexpected(recode::core::Error::make(
+                    recode::core::DiagnosticCode::conflict, "stale test machine-data manifest pin"));
+            return manifest_;
+        }
+
+        [[nodiscard]] recode::core::Result<GlobalDfgMachineDataReadResult> read_machine_data(
+            const Address& start, std::uint32_t size, GlobalDfgMachineDataReadPolicy) const override {
+            GlobalDfgMachineDataReadResult result;
+            result.start = start;
+            result.requested_size = size;
+            result.snapshot_version = manifest_.snapshot_version;
+            result.relocation_inventory_complete = false;
+            return result;
+        }
+
+    private:
+        GlobalDfgMachineDataManifest manifest_;
+    };
+
+    GlobalDfgServiceOptions options;
+    options.machine_data_provider = std::make_shared<IncompleteRelocationProvider>();
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service(std::move(options));
+    constexpr std::uint64_t image_base = 0x910000U;
+    auto input = arithmetic_fixture(image_base + 4U);
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    SemanticProgramSourceManifest source;
+    source.target_architecture_identity = "x86_64-windows-msvc-v1";
+    source.module_mapping_is_complete = true;
+    source.modules.push_back(SemanticModuleImageMapping{
+        "incomplete-relocation-image", "sha256:source-module", Address{AddressSpaceId{"ram"}, image_base}, 64U});
+    const auto model = service->build(*global_dfg, "incomplete-relocations-v1", {}, source);
+    ASSERT_TRUE(model) << model.error().message;
+
+    const auto& data = (*model)->data_manifest;
+    ASSERT_EQ(data.manifest_version, 4U);
+    EXPECT_FALSE(data.relocation_inventory_complete);
+    ASSERT_EQ(data.modules.size(), 1U);
+    EXPECT_TRUE(data.modules.front().complete_image_coverage);
+    EXPECT_FALSE(data.modules.front().identity_is_module_relative);
+    EXPECT_FALSE(data.modules.front().relocation_normalized_content_id);
+    EXPECT_FALSE(data.derived_image_set_content_id);
+    EXPECT_TRUE(recode::core::contracts::semantic_program_data_manifest_is_valid(data, source));
+    const auto encoded = service->encode_snapshot(**model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
+    EXPECT_NE(encoded->find("\"relocation_inventory_complete\":false"), std::string::npos);
+    const auto decoded = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    EXPECT_FALSE((*decoded)->data_manifest.relocation_inventory_complete);
+    EXPECT_FALSE((*decoded)->data_manifest.derived_image_set_content_id);
+}
+
 TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKinds) {
     telemetry::SpanCaptureScope spans;
     auto first_global_dfg = recode::services::global_dfg::make_global_dfg_service();
@@ -7152,7 +7265,7 @@ TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKi
     ASSERT_TRUE(second_model) << second_model.error().message;
     const auto& first_data = (*first_model)->data_manifest;
     const auto& second_data = (*second_model)->data_manifest;
-    ASSERT_EQ(first_data.manifest_version, 3U);
+    ASSERT_EQ(first_data.manifest_version, 4U);
     ASSERT_TRUE(first_data.derived_image_set_content_id);
     ASSERT_TRUE(second_data.derived_image_set_content_id);
     EXPECT_TRUE(first_data.derived_image_set_content_id->starts_with("psm-derived-image-set-sha256-v2-"));
@@ -7240,7 +7353,7 @@ TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKi
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data);
@@ -12455,22 +12568,41 @@ TEST(ClassRecoveryResidencyTest, ProjectionPayloadBudgetStopsBeforeDetachedGraph
                 if (input == copied_value_storage)
                     input.space = recode::core::AddressSpaceId{long_space_name};
         }
-    const auto graph = global_dfg->build_function(fixture);
-    ASSERT_TRUE(graph) << graph.error().message;
-    ASSERT_FALSE((*graph)->operations.empty() && (*graph)->values.empty());
+    {
+        const auto graph = global_dfg->build_function(fixture);
+        ASSERT_TRUE(graph) << graph.error().message;
+        ASSERT_FALSE((*graph)->operations.empty() && (*graph)->values.empty());
+    }
 
     ClassRecoveryBuildPolicy partial_policy;
     partial_policy.maximum_estimated_graph_projection_bytes = 1U;
+    std::vector<std::string> observed_build_stages;
+    partial_policy.on_stage = [&](std::string_view stage) { observed_build_stages.emplace_back(stage); };
     const auto partial_model = service->build(*global_dfg, "projection-payload-budget-v1", partial_policy);
     ASSERT_TRUE(partial_model) << partial_model.error().message;
     EXPECT_FALSE((*partial_model)->complete);
     ASSERT_TRUE((*partial_model)->build_policy_manifest);
     EXPECT_EQ((*partial_model)->build_policy_manifest->maximum_estimated_graph_projection_bytes, 1U);
-    EXPECT_TRUE(std::ranges::any_of((*partial_model)->frontiers, [](const SemanticFrontier& frontier) {
-        return frontier.reason == "graph_projection_budget";
-    })) << "A byte-budget cut must remain explicit in the published partial model.";
+    const auto projection_frontier =
+        std::ranges::find_if((*partial_model)->frontiers, [](const SemanticFrontier& frontier) {
+            return frontier.reason == "graph_projection_budget";
+        });
+    ASSERT_NE(projection_frontier, (*partial_model)->frontiers.end())
+        << "A byte-budget cut must remain explicit in the published partial model.";
+    EXPECT_NE(projection_frontier->explanation.find("counter_update@ram:entry=" + std::to_string(entry)),
+              std::string::npos)
+        << "The frontier must identify the exact function whose detached projection was rejected.";
+    EXPECT_NE(projection_frontier->explanation.find("estimated projection bytes="), std::string::npos);
+    EXPECT_NE(projection_frontier->explanation.find("already retained bytes=0"), std::string::npos);
+    EXPECT_NE(projection_frontier->explanation.find("configured total limit bytes=1"), std::string::npos);
     EXPECT_TRUE((*partial_model)->functions.empty())
         << "The rejected source graph must not enter detached semantic staging.";
+    for (const auto expected_stage :
+         {"function_inventory", "graph_handoff", "global_memory_transfers", "memory_state_type_transfers",
+          "interprocedural_memory_type_transfers", "derive_use_observations", "graph_projection_release"}) {
+        EXPECT_TRUE(std::ranges::find(observed_build_stages, expected_stage) != observed_build_stages.end())
+            << "The runtime memory observer must receive the stable PSM stage " << expected_stage;
+    }
 
     const auto partial_spans = spans.spans();
     const auto handoff_span =
@@ -12517,6 +12649,112 @@ TEST(ClassRecoveryResidencyTest, ProjectionPayloadBudgetStopsBeforeDetachedGraph
                    *std::get_if<std::string>(&field.value) == "graph_projection_budget";
         });
     })) << "Strict mode must identify the projection-byte boundary in telemetry.";
+}
+
+/// Keeps shared typed guard routes inside the graph-handoff admission estimate after the source body is evicted.
+TEST(ClassRecoveryResidencyTest, ProjectionPayloadBudgetIncludesPinnedTypedGuardRoutes) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t entry = 0x80fc80U;
+    auto graph = global_dfg->build_function(typed_guard_field_fixture("guard_budget", entry));
+    ASSERT_TRUE(graph) << graph.error().message;
+    graph->reset();
+
+    std::int64_t estimated_bytes{};
+    std::int64_t typed_guard_payload_bytes{};
+    {
+        const auto model = service->build(*global_dfg, "typed-guard-inclusive-budget-baseline-v1");
+        ASSERT_TRUE(model) << model.error().message;
+        const auto captured = spans.spans();
+        const auto handoff = std::ranges::find(captured, "class_recovery.compact_graph_handoff",
+                                              &telemetry::CapturedSpanRecord::name);
+        ASSERT_NE(handoff, captured.end());
+        const auto metric = [&](std::string_view key) {
+            return std::ranges::find_if(handoff->attributes, [&](const telemetry::Field& field) {
+                return field.key == key;
+            });
+        };
+        const auto total = metric("class_recovery.graph_handoff.estimated_projection_payload_bytes");
+        const auto guards = metric("class_recovery.graph_handoff.projection_typed_guard_payload_bytes");
+        ASSERT_NE(total, handoff->attributes.end());
+        ASSERT_NE(guards, handoff->attributes.end());
+        ASSERT_NE(std::get_if<std::int64_t>(&total->value), nullptr);
+        ASSERT_NE(std::get_if<std::int64_t>(&guards->value), nullptr);
+        estimated_bytes = *std::get_if<std::int64_t>(&total->value);
+        typed_guard_payload_bytes = *std::get_if<std::int64_t>(&guards->value);
+    }
+    ASSERT_GT(typed_guard_payload_bytes, 0)
+        << "The conditional fixture must retain a typed route vector that remains shared with the detached graph.";
+    ASSERT_GT(estimated_bytes, typed_guard_payload_bytes);
+
+    telemetry::SpanCaptureScope rejected_spans;
+    ClassRecoveryBuildPolicy policy;
+    policy.allow_partial_results = false;
+    policy.maximum_estimated_graph_projection_bytes =
+        static_cast<std::uint64_t>(estimated_bytes - typed_guard_payload_bytes);
+    const auto rejected = service->build(*global_dfg, "typed-guard-inclusive-budget-rejected-v1", policy);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, recode::core::DiagnosticCode::resource_unavailable);
+    const auto rejected_records = rejected_spans.spans();
+    const auto handoff = std::ranges::find(rejected_records, "class_recovery.compact_graph_handoff",
+                                          &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(handoff, rejected_records.end());
+    const auto rejected_guard_bytes = std::ranges::find_if(
+        handoff->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.graph_handoff.rejected_projection_typed_guard_payload_bytes";
+        });
+    ASSERT_NE(rejected_guard_bytes, handoff->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&rejected_guard_bytes->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&rejected_guard_bytes->value), typed_guard_payload_bytes);
+}
+
+/// Verifies whole-program handoff uses a transient graph lease so compact PSM staging does not also retain the
+/// corresponding service-LRU body. The lease span proves the cache reference was released while the build succeeded.
+TEST(ClassRecoveryResidencyTest, GraphHandoffReleasesDuplicateGlobalDfgCacheOwnership) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t entry = 0x80FC82U;
+    const auto fixture = arithmetic_fixture(entry);
+    {
+        const auto graph = global_dfg->build_function(fixture);
+        ASSERT_TRUE(graph) << graph.error().message;
+    }
+
+    const auto model = service->build(*global_dfg, "transient-graph-handoff-v1");
+    ASSERT_TRUE(model) << model.error().message;
+    ASSERT_FALSE((*model)->functions.empty());
+
+    const auto captured_spans = spans.spans();
+    const auto lease_span = std::ranges::find_if(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.service.lease_local_graph")
+            return false;
+        const auto requested = std::ranges::find(
+            span.attributes, "recode.global_dfg.graph_body.release_cached_reference_requested",
+            &telemetry::Field::key);
+        return requested != span.attributes.end() && std::get_if<bool>(&requested->value) &&
+               *std::get_if<bool>(&requested->value);
+    });
+    ASSERT_NE(lease_span, captured_spans.end())
+        << "Whole-program handoff must opt into the Global DFG transient-lease policy.";
+    const auto released = std::ranges::find(
+        lease_span->attributes, "recode.global_dfg.graph_body.cached_reference_released", &telemetry::Field::key);
+    ASSERT_NE(released, lease_span->attributes.end());
+    ASSERT_NE(std::get_if<bool>(&released->value), nullptr);
+    EXPECT_TRUE(*std::get_if<bool>(&released->value));
+
+    const auto handoff_span = std::ranges::find(
+        captured_spans, "class_recovery.compact_graph_handoff", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(handoff_span, captured_spans.end());
+    const auto release_count = std::ranges::find(
+        handoff_span->attributes, "class_recovery.graph_handoff.cached_body_reference_release_count",
+        &telemetry::Field::key);
+    ASSERT_NE(release_count, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&release_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&release_count->value), 1)
+        << "Bulk handoff telemetry should aggregate successful cache-owner releases even when per-graph lease spans "
+           "are suppressed.";
 }
 
 /// Verifies Class Recovery compacts detached CFG adjacency, instruction coordinates, and operation membership before
@@ -12727,6 +12965,46 @@ TEST(ClassRecoveryResidencyTest, ConsumedCfgBlocksAreReleasedBeforeMemoryProject
     ASSERT_NE(byte_count, nullptr);
     EXPECT_GT(*byte_count, 0)
         << "The release metric accounts for retained block slots and their instruction/operation memberships.";
+    const auto cfg_release_metric = [&](std::string_view key) {
+        return std::ranges::find_if(release_span->attributes, [&](const telemetry::Field& field) {
+            return field.key == key;
+        });
+    };
+    const auto block_row_capacity = cfg_release_metric("class_recovery.cfg_block_release.block_row_capacity_bytes");
+    const auto offset_capacity =
+        cfg_release_metric("class_recovery.cfg_block_release.instruction_offset_capacity_bytes");
+    const auto operation_capacity =
+        cfg_release_metric("class_recovery.cfg_block_release.operation_membership_capacity_bytes");
+    const auto storage_strategy = cfg_release_metric("class_recovery.cfg_block_release.storage_strategy");
+    ASSERT_NE(block_row_capacity, release_span->attributes.end());
+    ASSERT_NE(offset_capacity, release_span->attributes.end());
+    ASSERT_NE(operation_capacity, release_span->attributes.end());
+    ASSERT_NE(storage_strategy, release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&storage_strategy->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&storage_strategy->value),
+              "compact_block_rows_with_flat_pmr_offsets_and_operation_ids");
+    const auto* block_row_bytes = std::get_if<std::int64_t>(&block_row_capacity->value);
+    const auto* offset_bytes = std::get_if<std::int64_t>(&offset_capacity->value);
+    const auto* operation_bytes = std::get_if<std::int64_t>(&operation_capacity->value);
+    ASSERT_NE(block_row_bytes, nullptr);
+    ASSERT_NE(offset_bytes, nullptr);
+    ASSERT_NE(operation_bytes, nullptr);
+    EXPECT_EQ(*byte_count, *block_row_bytes + *offset_bytes + *operation_bytes)
+        << "The CFG release estimate must account for compact rows and both shared PMR coordinate arenas exactly once.";
+    EXPECT_GT(*block_row_bytes, 0);
+    EXPECT_GT(*offset_bytes, 0);
+    EXPECT_GT(*operation_bytes, 0);
+    const auto logical_references_cleared =
+        cfg_release_metric("class_recovery.cfg_block_release.logical_references_cleared");
+    const auto physical_release_completed =
+        cfg_release_metric("class_recovery.cfg_block_release.physical_release_completed");
+    ASSERT_NE(logical_references_cleared, release_span->attributes.end());
+    ASSERT_NE(physical_release_completed, release_span->attributes.end());
+    ASSERT_NE(std::get_if<bool>(&logical_references_cleared->value), nullptr);
+    ASSERT_NE(std::get_if<bool>(&physical_release_completed->value), nullptr);
+    EXPECT_TRUE(*std::get_if<bool>(&logical_references_cleared->value));
+    EXPECT_FALSE(*std::get_if<bool>(&physical_release_completed->value))
+        << "The monotonic arena retains mapped backing until the graph-projection scope ends.";
     const auto released_edge_memberships =
         std::ranges::find_if(release_span->attributes, [](const telemetry::Field& field) {
             return field.key == "class_recovery.cfg_block_release.edge_membership_count";
@@ -12752,10 +13030,11 @@ TEST(ClassRecoveryResidencyTest, ConsumedCfgBlocksAreReleasedBeforeMemoryProject
     const auto* remaining_block_count = std::get_if<std::int64_t>(&remaining_blocks->value);
     ASSERT_NE(remaining_block_count, nullptr);
     EXPECT_EQ(*remaining_block_count, 0)
-        << "The downstream memory phase must begin after the copied CFG block vectors were reclaimed.";
+        << "The downstream memory phase must begin after CFG row references are cleared; arena backing is reclaimed "
+           "at the graph-projection release boundary.";
 }
 
-/// Verifies detached memory-access rows are reclaimed only after every raw-access consumer has completed.
+/// Verifies detached memory-access references are cleared only after every raw-access consumer has completed.
 /// Three explicit Low P-code LOADs keep the projection nonempty, and the release span reports its exact input count,
 /// predecessor count, and empty post-release state independently of span-record collection order.
 TEST(ClassRecoveryResidencyTest, ConsumedMemoryAccessesAreReleasedBeforeFieldProjection) {
@@ -12797,12 +13076,22 @@ TEST(ClassRecoveryResidencyTest, ConsumedMemoryAccessesAreReleasedBeforeFieldPro
     ASSERT_NE(predecessor_count, nullptr);
     EXPECT_EQ(*predecessor_count, static_cast<std::int64_t>(expected_predecessor_count));
 
-    const auto released_bytes = read_count("class_recovery.memory_access_release.estimated_bytes");
+    const auto released_bytes = read_count("class_recovery.memory_access_release.estimated_capacity_bytes");
     ASSERT_NE(released_bytes, release_span->attributes.end());
     const auto* byte_count = std::get_if<std::int64_t>(&released_bytes->value);
     ASSERT_NE(byte_count, nullptr);
     EXPECT_GT(*byte_count, 0)
         << "The capacity estimate must include the nonempty memory-access row allocation.";
+
+    const auto logical_references_cleared = read_count("class_recovery.memory_access_release.logical_references_cleared");
+    const auto physical_release_completed = read_count("class_recovery.memory_access_release.physical_release_completed");
+    ASSERT_NE(logical_references_cleared, release_span->attributes.end());
+    ASSERT_NE(physical_release_completed, release_span->attributes.end());
+    ASSERT_NE(std::get_if<bool>(&logical_references_cleared->value), nullptr);
+    ASSERT_NE(std::get_if<bool>(&physical_release_completed->value), nullptr);
+    EXPECT_TRUE(*std::get_if<bool>(&logical_references_cleared->value));
+    EXPECT_FALSE(*std::get_if<bool>(&physical_release_completed->value))
+        << "The monotonic PMR arena retains backing until graph-projection teardown.";
 
     const auto remaining_accesses = read_count("class_recovery.memory_access_release.remaining_access_count");
     ASSERT_NE(remaining_accesses, release_span->attributes.end());
@@ -12886,7 +13175,7 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
         << "The sorted interprocedural lookup ordinals must be freed after route binding and before late build stages.";
     EXPECT_LT(std::ranges::distance(captured_spans.begin(), local_input_release_span),
               std::ranges::distance(captured_spans.begin(), guard_normalization_span))
-        << "ABI entry-read rows must be reclaimed after formal discovery, not retained through late build stages.";
+        << "ABI entry-read references must be cleared after formal discovery, not retained through late build stages.";
     const auto local_input_metric = [&](std::string_view key) {
         return std::ranges::find_if(local_input_release_span->attributes, [&](const telemetry::Field& field) {
             return field.key == key;
@@ -12898,7 +13187,7 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
     EXPECT_EQ(*std::get_if<std::int64_t>(&released_local_input_count->value),
               static_cast<std::int64_t>(expected_local_input_read_count));
     const auto released_local_input_bytes =
-        local_input_metric("class_recovery.local_input_read_release.estimated_inline_bytes");
+        local_input_metric("class_recovery.local_input_read_release.estimated_capacity_bytes");
     ASSERT_NE(released_local_input_bytes, local_input_release_span->attributes.end());
     ASSERT_NE(std::get_if<std::int64_t>(&released_local_input_bytes->value), nullptr);
     EXPECT_GT(*std::get_if<std::int64_t>(&released_local_input_bytes->value), 0);
@@ -12907,6 +13196,17 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
     ASSERT_NE(remaining_local_input_count, local_input_release_span->attributes.end());
     ASSERT_NE(std::get_if<std::int64_t>(&remaining_local_input_count->value), nullptr);
     EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_local_input_count->value), 0);
+    const auto local_input_references_cleared =
+        local_input_metric("class_recovery.local_input_read_release.logical_references_cleared");
+    const auto local_input_physical_release =
+        local_input_metric("class_recovery.local_input_read_release.physical_release_completed");
+    ASSERT_NE(local_input_references_cleared, local_input_release_span->attributes.end());
+    ASSERT_NE(local_input_physical_release, local_input_release_span->attributes.end());
+    ASSERT_NE(std::get_if<bool>(&local_input_references_cleared->value), nullptr);
+    ASSERT_NE(std::get_if<bool>(&local_input_physical_release->value), nullptr);
+    EXPECT_TRUE(*std::get_if<bool>(&local_input_references_cleared->value));
+    EXPECT_FALSE(*std::get_if<bool>(&local_input_physical_release->value))
+        << "The monotonic PMR arena retains backing until graph-projection teardown.";
     EXPECT_LT(std::ranges::distance(captured_spans.begin(), guard_alpha_compaction_span),
               std::ranges::distance(captured_spans.begin(), guard_normalization_span))
         << "Bulky FunctionWork rows must be reclaimed before guard normalization starts.";
@@ -13018,6 +13318,16 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
     ASSERT_NE(estimated_bytes, nullptr);
     EXPECT_GT(*estimated_bytes, 0)
         << "Graph projection release must account for the nonempty operation/value vector buffers.";
+    const auto graph_owner_ownership = metric("class_recovery.graph_projection_release.graph_owner_ownership");
+    ASSERT_NE(graph_owner_ownership, graph_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&graph_owner_ownership->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&graph_owner_ownership->value), "unique");
+    const auto graph_owner_pointer_bytes =
+        metric("class_recovery.graph_projection_release.graph_owner_pointer_bytes_per_function");
+    ASSERT_NE(graph_owner_pointer_bytes, graph_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&graph_owner_pointer_bytes->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&graph_owner_pointer_bytes->value),
+              static_cast<std::int64_t>(sizeof(void*)));
 
     /// Reads a signed byte-count attribute without depending on span attribute order or value variant assumptions.
     /// @param release_span Lifecycle span that owns one measured release-stage estimate.
@@ -13036,7 +13346,7 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
     const auto cfg_capacity_bytes =
         release_metric_count(*cfg_block_release_span, "class_recovery.cfg_block_release.estimated_bytes");
     const auto memory_capacity_bytes =
-        release_metric_count(*memory_access_release_span, "class_recovery.memory_access_release.estimated_bytes");
+        release_metric_count(*memory_access_release_span, "class_recovery.memory_access_release.estimated_capacity_bytes");
     const auto function_work_capacity_bytes = release_metric_count(
         *graph_release_span, "class_recovery.graph_projection_release.function_work_descriptor_capacity_bytes");
     const auto unique_slot_capacity_bytes = release_metric_count(
@@ -13238,6 +13548,110 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
     ASSERT_NE(std::get_if<std::int64_t>(&remaining_flat_arena_capacity->value), nullptr);
     EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_flat_arena_capacity->value), 0)
         << "The arena's allocation must be released once guard text is normalized.";
+}
+
+/// Verifies file-backed projection scratch preserves the semantic rows produced by the heap-backed compatibility
+/// path, and that all mapped scratch extents are released after graph consumers finish.
+TEST(ClassRecoveryResidencyTest, MappedProjectionScratchPreservesHeapBuildSemantics) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto input = typed_guard_field_fixture("mapped_projection_reader", 0x80fca8U);
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+
+    auto heap_policy = schema_migration_uncapped_build_policy();
+    const auto heap_model = service->build(*global_dfg, "mapped-projection-parity-v1", heap_policy);
+    ASSERT_TRUE(heap_model) << heap_model.error().message;
+    ClassRecoveryBuildPolicy mapped_policy;
+    ASSERT_GT(mapped_policy.maximum_estimated_graph_projection_bytes, 0U);
+    const auto mapped_model = service->build(*global_dfg, "mapped-projection-parity-v1", mapped_policy);
+    ASSERT_TRUE(mapped_model) << mapped_model.error().message;
+
+    EXPECT_EQ((*mapped_model)->statistics.operations_scanned, (*heap_model)->statistics.operations_scanned);
+    EXPECT_EQ((*mapped_model)->statistics.values_scanned, (*heap_model)->statistics.values_scanned);
+    EXPECT_EQ((*mapped_model)->functions.size(), (*heap_model)->functions.size());
+    ASSERT_EQ((*mapped_model)->occurrences.size(), (*heap_model)->occurrences.size());
+    for (std::size_t index = 0U; index < (*heap_model)->occurrences.size(); ++index) {
+        const auto& heap = (*heap_model)->occurrences[index];
+        const auto& mapped = (*mapped_model)->occurrences[index];
+        EXPECT_EQ(mapped.function_index, heap.function_index);
+        EXPECT_EQ(mapped.kind, heap.kind);
+        EXPECT_EQ(mapped.local_id, heap.local_id);
+        EXPECT_EQ(mapped.exact_value_group, heap.exact_value_group);
+        EXPECT_EQ(mapped.semantic_domain, heap.semantic_domain);
+        EXPECT_EQ(mapped.value_width_bits, heap.value_width_bits);
+    }
+    ASSERT_EQ((*mapped_model)->fields.size(), (*heap_model)->fields.size());
+    ASSERT_FALSE((*heap_model)->fields.empty())
+        << "The fixture must exercise memory-backed field projection, not only empty semantic rows.";
+    for (std::size_t index = 0U; index < (*heap_model)->fields.size(); ++index) {
+        const auto heap = (*heap_model)->fields[index];
+        const auto mapped = (*mapped_model)->fields[index];
+        EXPECT_EQ(mapped.owner_group, heap.owner_group);
+        EXPECT_EQ(mapped.byte_offset, heap.byte_offset);
+        EXPECT_EQ(mapped.access_width_bytes, heap.access_width_bytes);
+        EXPECT_EQ(mapped.logical_bits, heap.logical_bits);
+        EXPECT_EQ(mapped.strength, heap.strength);
+        EXPECT_EQ(mapped.context_id, heap.context_id);
+        EXPECT_EQ(mapped.is_write, heap.is_write);
+        EXPECT_EQ(mapped.operation_occurrence, heap.operation_occurrence);
+        EXPECT_EQ(mapped.content_occurrence, heap.content_occurrence);
+    }
+    EXPECT_EQ((*mapped_model)->relations.size(), (*heap_model)->relations.size());
+    EXPECT_EQ((*mapped_model)->type_evidence.size(), (*heap_model)->type_evidence.size());
+    EXPECT_EQ((*mapped_model)->use_observations.size(), (*heap_model)->use_observations.size());
+
+    const auto captured_spans = spans.spans();
+    const auto handoff_span = std::ranges::find_if(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "class_recovery.compact_graph_handoff")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.graph_handoff.projection_scratch.storage_strategy" &&
+                   std::get_if<std::string>(&field.value) != nullptr &&
+                   *std::get_if<std::string>(&field.value) == "file_backed_pmr_graph_projection_arenas";
+        });
+    });
+    ASSERT_NE(handoff_span, captured_spans.end());
+    const auto pcode_elision_strategy = std::ranges::find_if(
+        handoff_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.graph_handoff.pcode_storage_elision_storage_strategy";
+        });
+    ASSERT_NE(pcode_elision_strategy, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&pcode_elision_strategy->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&pcode_elision_strategy->value),
+              "reusable_handoff_scratch_and_inline_operation_descriptor_flag");
+    const auto elided_operation_count = std::ranges::find_if(
+        handoff_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.graph_handoff.pcode_storage_elided_operation_count";
+        });
+    ASSERT_NE(elided_operation_count, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&elided_operation_count->value), nullptr);
+    EXPECT_GT(*std::get_if<std::int64_t>(&elided_operation_count->value), 0)
+        << "The fixture must exercise P-code storage elision so the in-row flag is used by semantic analysis.";
+    const auto scratch_capacity_after_release = std::ranges::find_if(
+        handoff_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.graph_handoff.pcode_elision_scratch.capacity_bytes_after_release";
+        });
+    ASSERT_NE(scratch_capacity_after_release, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&scratch_capacity_after_release->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&scratch_capacity_after_release->value), 0);
+    const auto mapped_bytes = std::ranges::find_if(handoff_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.graph_handoff.projection_scratch.mapped_bytes";
+    });
+    ASSERT_NE(mapped_bytes, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&mapped_bytes->value), nullptr);
+    EXPECT_GT(*std::get_if<std::int64_t>(&mapped_bytes->value), 0);
+    const auto release_span = std::ranges::find_if(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.release_consumed_graph_projections";
+    });
+    ASSERT_NE(release_span, captured_spans.end());
+    const auto released = std::ranges::find_if(release_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.graph_projection_release.projection_scratch.released";
+    });
+    ASSERT_NE(released, release_span->attributes.end());
+    ASSERT_NE(std::get_if<bool>(&released->value), nullptr);
+    EXPECT_TRUE(*std::get_if<bool>(&released->value));
 }
 
 /// Verifies the temporary access-to-field join uses one compact function-sliced array, is released after its final
@@ -13633,7 +14047,7 @@ TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
 
     const auto encoded = service->encode_snapshot(**model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
     EXPECT_NE(encoded->find("\"calling_convention_profile\""), std::string::npos);
     EXPECT_NE(encoded->find("\"machine_effect_profile\""), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
@@ -13731,7 +14145,7 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
     EXPECT_NE(encoded->find("\"maximum_estimated_graph_projection_bytes\":"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
@@ -13887,7 +14301,7 @@ TEST(ClassRecoverySnapshotTest, RoundTripsRelationProofPremisesAndMigratesLegacy
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
     EXPECT_EQ(encoded->find("\"maximum_estimated_graph_projection_bytes\":"), std::string::npos);
     EXPECT_NE(encoded->find("\"support_bundles\":"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
@@ -14925,7 +15339,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_EQ(reloaded.guard_alternatives.front().predicates.front().controlling_edge,
               reloaded.typed_predicates.front().controlling_edge);
 
-    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
     const auto schema_v12 = schema_v12_snapshot_from_v17(*encoded);
     ASSERT_TRUE(schema_v12);
     const auto decoded_v12 = service->decode_snapshot(*schema_v12);
@@ -15234,7 +15648,7 @@ TEST(ClassRecoveryMemoryStateIntegration, RetainsGuardedCalleeStoreInvocationRou
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto decoded_fact = std::ranges::find_if((*decoded)->memory_state_facts,
@@ -15511,7 +15925,7 @@ TEST(ClassRecoveryGuardContextIntegration, RetainsMaskedGuardOperandAndConstantM
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto& restored = (*decoded)->contexts[field->context_id];
@@ -15645,7 +16059,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":58"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_EQ((*before_decoded)->model_id, before_model->model_id)
@@ -16215,7 +16629,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":58"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->fields, [&](const auto& field) {
@@ -17950,6 +18364,25 @@ TEST(ClassRecoveryStaticDispatchIntegration, ResolvesCallindThroughLocallyStored
                           std::get<std::int64_t>(field.value) == 1;
                });
     }));
+
+    ClassRecoveryBuildPolicy partial_policy;
+    partial_policy.maximum_functions = 1U;
+    const auto partial_result = service->build(
+        *global_dfg, "constructor-local-vptr-partial-inventory-v1", partial_policy);
+    ASSERT_TRUE(partial_result) << partial_result.error().message;
+    const auto& partial_model = **partial_result;
+    EXPECT_FALSE(partial_model.complete);
+    ASSERT_EQ(partial_model.functions.size(), 1U);
+    ASSERT_EQ(partial_model.indirect_call_targets.size(), 1U)
+        << "A partial inventory must still retain static CALLIND evidence from its available caller body";
+    const auto& partial_target = partial_model.indirect_call_targets.front();
+    ASSERT_EQ(partial_target.candidate_entries.size(), 1U);
+    EXPECT_EQ(partial_target.candidate_entries.front().offset, method_entry);
+    EXPECT_TRUE(partial_target.residual_unknown)
+        << "The omitted function bodies prevent this may candidate from being treated as exhaustive";
+    EXPECT_TRUE(std::ranges::any_of(partial_model.frontiers, [](const auto& frontier) {
+        return frontier.reason == "static_dispatch_inventory_partial";
+    }));
 }
 
 /// Verifies two vptr views resolve to separate code targets and an adjusting thunk returns to the complete object.
@@ -19661,7 +20094,7 @@ TEST(ClassRecoveryTypeConstraintIntegration, KeepsScalarAlternativesContextualAc
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
     const auto current_model = service->decode_snapshot(*encoded);
     ASSERT_TRUE(current_model) << current_model.error().message;
     EXPECT_TRUE(std::ranges::any_of((*current_model)->type_evidence, [](const SemanticTypeEvidence& evidence) {

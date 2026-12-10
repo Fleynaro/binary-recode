@@ -231,7 +231,7 @@ def generate_rpc(contract: dict[str, Any]) -> str:
             )
             behavior_doc = (
                 method["documentation"].get("behavior", "").replace(chr(34) * 3, chr(39) * 3)
-            )
+            ).rstrip()
             doc = "\n".join(
                 [
                     f"Call {method['method']!r}.",
@@ -297,8 +297,10 @@ def generate_api_reference(contract: dict[str, Any]) -> str:
             "",
             "**Parameters.** " + method["documentation"].get("parameters", "No parameters."),
             "",
-            "**Result and behavior.** "
-            + method["documentation"].get("behavior", "See the linked backend API reference."),
+            (
+                "**Result and behavior.** "
+                + method["documentation"].get("behavior", "See the linked backend API reference.")
+            ).rstrip(),
             "",
             "See [`API.md` method details](../../API.md) for the authoritative runtime contract.",
             "",

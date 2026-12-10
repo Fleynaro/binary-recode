@@ -34,9 +34,9 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-ff32b164af76ea1d...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-c4e78040f41cac6a...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-d6287425deace9f6...` |
-| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-c706df3a6b9b44b3...` |
+| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-9ccc1c13261a1664...` |
 | Derived complete image-set identity | `unavailable` |
 | Known mapped bytes / regions / relocations | 4 B / 1 / 0 |
 | All provider-mapped modules fully covered | no / unknown coverage |
@@ -45,7 +45,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Start | Size | Exact byte digest | Relocation-normalized digest | Permissions | Byte order | Coordinate stability |
 |---|---:|---|---|---|---|---|
-| `ram:0x81a000 (absolute fallback)` | 4 B | `gdf-machine-data-region-sha256-v1-67abdd721024f0ff...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-3f38c8d054a0f292...` | read-only, non-executable | little-endian | absolute fallback |
+| `ram:0x81a000 (absolute fallback)` | 4 B | `gdf-machine-data-region-sha256-v1-67abdd721024f0ff...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-67abdd721024f0ff...` | read-only, non-executable | little-endian | absolute fallback |
 
 The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
 

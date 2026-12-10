@@ -1,5 +1,10 @@
 find_package(GTest CONFIG REQUIRED)
 
+option(RECODE_RPC_TEST_BUILD_BACKEND
+    "Build the backend executable as a prerequisite of the RPC integration test target"
+    ON
+)
+
 add_executable(recode_runtime_rpc_tests)
 # Large RPC integration modules can exceed MSVC's default COFF section count in optimized configurations.
 if(MSVC)
@@ -32,6 +37,7 @@ target_sources(recode_runtime_rpc_tests PRIVATE
         integration/backend_service_integration_tests.cppm
         integration/backend_service_pcode_snapshot_tests.cppm
         integration/backend_service_project_tests.cppm
+        integration/backend_service_program_analysis_tests.cppm
         integration/backend_service_query_tests.cppm
         integration/backend_service_report_tests.cppm
         integration/backend_service_runtime_patch_tests.cppm
@@ -83,7 +89,9 @@ set_property(TARGET recode_runtime_rpc_tests APPEND PROPERTY LINK_DEPENDS
     "${CMAKE_SOURCE_DIR}/services/analyzers/tests/data/test_analyzers_integration_core.exe"
     "${CMAKE_SOURCE_DIR}/services/analyzers/tests/data/test_analyzers_integration_core.pdb"
 )
-add_dependencies(recode_runtime_rpc_tests recode-backend)
+if(RECODE_RPC_TEST_BUILD_BACKEND)
+    add_dependencies(recode_runtime_rpc_tests recode-backend)
+endif()
 add_dependencies(recode_runtime_rpc_tests recode-debugger-worker)
 add_custom_command(TARGET recode_runtime_rpc_tests POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -94,6 +102,16 @@ add_custom_command(TARGET recode_runtime_rpc_tests POST_BUILD
 if(WIN32)
     # Resolve the imported target locally so the test can stage the active configuration's DLL beside its fixture.
     find_package(minhook CONFIG REQUIRED)
+    add_executable(recode_runtime_program_analysis_fixture fixtures/program_analysis_call_flow_fixture.cpp)
+    target_compile_features(recode_runtime_program_analysis_fixture PRIVATE cxx_std_23)
+    # Keep a small, complete caller/callee PE and PDB for cold interprocedural DFG RPC coverage.
+    target_compile_options(recode_runtime_program_analysis_fixture PRIVATE /Od /Ob0 /Oy- /Zi)
+    target_link_options(recode_runtime_program_analysis_fixture PRIVATE /DEBUG:FULL /INCREMENTAL:NO /OPT:NOREF /OPT:NOICF)
+    set_target_properties(recode_runtime_program_analysis_fixture PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures"
+        PDB_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures"
+    )
+
     add_executable(recode_runtime_patch_debuggee fixtures/runtime_patch_debuggee.cpp)
     target_compile_features(recode_runtime_patch_debuggee PRIVATE cxx_std_23)
     target_compile_definitions(recode_runtime_patch_debuggee PRIVATE UNICODE _UNICODE)
@@ -127,6 +145,7 @@ if(WIN32)
     add_executable(recode_rpc_attach_debuggee fixtures/debugger_attach_debuggee.cpp)
     target_compile_features(recode_rpc_attach_debuggee PRIVATE cxx_std_23)
     target_compile_definitions(recode_runtime_rpc_tests PRIVATE
+        RECODE_RUNTIME_RPC_PROGRAM_ANALYSIS_FIXTURE_PATH="$<TARGET_FILE:recode_runtime_program_analysis_fixture>"
         RECODE_RUNTIME_RPC_DEBUGGER_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/fixtures/debugger_debuggee.exe"
         RECODE_RUNTIME_RPC_ATTACH_FIXTURE_PATH="$<TARGET_FILE:recode_rpc_attach_debuggee>"
         RECODE_RUNTIME_PATCH_DEBUGGEE_PATH="$<TARGET_FILE:recode_runtime_patch_debuggee>"
@@ -137,6 +156,7 @@ if(WIN32)
         RECODE_RUNTIME_PATCH_MINHOOK_RUNTIME_PATH="$<TARGET_FILE:minhook::minhook>"
     )
     add_dependencies(recode_runtime_rpc_tests
+        recode_runtime_program_analysis_fixture
         recode_rpc_attach_debuggee
         recode_runtime_patch_debuggee
         recode_runtime_patch_test_dll
@@ -176,6 +196,14 @@ endif()
 # serial 400+ second CTest entry while preserving one execution of every registered test.
 set(RECODE_RUNTIME_RPC_TEST_SHARD_COUNT 4)
 set(RECODE_RUNTIME_RPC_TEST_SHARD_EXCLUDED_FILTER "BackendServiceIntegrationTest.DebuggerSupportsConcurrentLaunchAttachAndBreakpoints")
+string(APPEND RECODE_RUNTIME_RPC_TEST_SHARD_EXCLUDED_FILTER
+    ":BackendServiceIntegrationTest.ProjectMigrationImportsTheGhidraGzfArchive"
+    ":BackendServiceIntegrationTest.ListingChangeTypePersistsAndDecoratesMappedHeaderData"
+    ":BackendServiceIntegrationTest.GeneratedFunctionLayoutDisplaysItsQualifiedCppName"
+    ":BackendServiceIntegrationTest.ProgramAnalysisRpcPublishesAndReportsDurableDfgOnlyGeneration"
+    ":BackendServiceIntegrationTest.ProgramAnalysisRpcValueFlowTraversesPublishedGenerationAfterReopen"
+    ":BackendServiceIntegrationTest.ProgramAnalysisRpcResolvesPersistedCallindAfterReopen"
+    ":BackendServiceIntegrationTest.ProgramAnalysisRpcBuildsAndPublishesPsmAfterItsDfgInput")
 if(NOT RECODE_ENABLE_STRESS_TESTS)
     string(APPEND RECODE_RUNTIME_RPC_TEST_SHARD_EXCLUDED_FILTER
         ":RuntimeRpcGeneratedSourceRepository.BuildsBoundedTrigramIndexForMigrationScaleGlobals")
@@ -198,6 +226,66 @@ foreach(shard_index RANGE 0 3)
         TIMEOUT 1800
     )
 endforeach()
+# These whole-project scenarios wait for asynchronous indexing/source work and inspect startup telemetry. Keep them
+# outside the concurrent RPC shards so unrelated heavyweight test processes cannot starve those bounded waits.
+add_test(NAME recode_runtime_rpc_project_migration_test
+    COMMAND "${CMAKE_COMMAND}"
+            "-DRECODE_RPC_TEST_EXECUTABLE=$<TARGET_FILE:recode_runtime_rpc_tests>"
+            "-DRECODE_RPC_TEST_MODE=single"
+            "-DRECODE_RPC_TEST_SINGLE_FILTER=BackendServiceIntegrationTest.ProjectMigrationImportsTheGhidraGzfArchive"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/run_gtest_test.cmake"
+)
+set_tests_properties(recode_runtime_rpc_project_migration_test PROPERTIES
+    RUN_SERIAL TRUE
+    TIMEOUT 1800
+)
+add_test(NAME recode_runtime_rpc_listing_change_type_test
+    COMMAND "${CMAKE_COMMAND}"
+            "-DRECODE_RPC_TEST_EXECUTABLE=$<TARGET_FILE:recode_runtime_rpc_tests>"
+            "-DRECODE_RPC_TEST_MODE=single"
+            "-DRECODE_RPC_TEST_SINGLE_FILTER=BackendServiceIntegrationTest.ListingChangeTypePersistsAndDecoratesMappedHeaderData"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/run_gtest_test.cmake"
+)
+set_tests_properties(recode_runtime_rpc_listing_change_type_test PROPERTIES
+    RUN_SERIAL TRUE
+    TIMEOUT 1800
+)
+add_test(NAME recode_runtime_rpc_function_layout_test
+    COMMAND "${CMAKE_COMMAND}"
+            "-DRECODE_RPC_TEST_EXECUTABLE=$<TARGET_FILE:recode_runtime_rpc_tests>"
+            "-DRECODE_RPC_TEST_MODE=single"
+            "-DRECODE_RPC_TEST_SINGLE_FILTER=BackendServiceIntegrationTest.GeneratedFunctionLayoutDisplaysItsQualifiedCppName"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/run_gtest_test.cmake"
+)
+set_tests_properties(recode_runtime_rpc_function_layout_test PROPERTIES
+    RUN_SERIAL TRUE
+    TIMEOUT 1800
+)
+# Program-analysis scenarios share one suite-scoped BackendService when run in a GoogleTest process. They switch
+# fixture images and publish durable analysis generations, so keep each scenario in its own process to prevent a
+# preceding scenario's reopened project/task state from changing the next scenario's status assertions.
+function(recode_add_serial_program_analysis_rpc_test ctest_name gtest_filter)
+    add_test(NAME ${ctest_name}
+        COMMAND "${CMAKE_COMMAND}"
+                "-DRECODE_RPC_TEST_EXECUTABLE=$<TARGET_FILE:recode_runtime_rpc_tests>"
+                "-DRECODE_RPC_TEST_MODE=single"
+                "-DRECODE_RPC_TEST_SINGLE_FILTER=${gtest_filter}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/run_gtest_test.cmake"
+    )
+    set_tests_properties(${ctest_name} PROPERTIES RUN_SERIAL TRUE TIMEOUT 1800)
+endfunction()
+recode_add_serial_program_analysis_rpc_test(
+    recode_runtime_rpc_program_analysis_dfg_test
+    BackendServiceIntegrationTest.ProgramAnalysisRpcPublishesAndReportsDurableDfgOnlyGeneration)
+recode_add_serial_program_analysis_rpc_test(
+    recode_runtime_rpc_program_analysis_value_flow_test
+    BackendServiceIntegrationTest.ProgramAnalysisRpcValueFlowTraversesPublishedGenerationAfterReopen)
+recode_add_serial_program_analysis_rpc_test(
+    recode_runtime_rpc_program_analysis_callind_test
+    BackendServiceIntegrationTest.ProgramAnalysisRpcResolvesPersistedCallindAfterReopen)
+recode_add_serial_program_analysis_rpc_test(
+    recode_runtime_rpc_program_analysis_psm_test
+    BackendServiceIntegrationTest.ProgramAnalysisRpcBuildsAndPublishesPsmAfterItsDfgInput)
 add_test(NAME recode_runtime_rpc_debugger_test
     COMMAND "${CMAKE_COMMAND}"
             "-DRECODE_RPC_TEST_EXECUTABLE=$<TARGET_FILE:recode_runtime_rpc_tests>"

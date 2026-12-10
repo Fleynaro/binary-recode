@@ -33,8 +33,11 @@ and process-wide leases bound aggregate retained bytes across multiple stores. B
 have explicit limits. Atomic rename publishes only a completely written and verified pack. Stream flush and rename
 are not a device power-loss guarantee.
 
-The store does not garbage-collect objects. A published object whose referencing event or manifest did not commit is
-an unreferenced immutable orphan; cleanup waits for the T25 reachability and branch-retention design. The
+The general object-store API does not discover reachability or run autonomous garbage collection. Runtime analysis
+has a deliberately narrower catalog-coordinated path for retired Global DFG function-body and graph-page packs; it
+deletes only objects whose generation, staging writer, shared references, active reader pins and grace period have
+been checked by the analysis catalog. A crash after a pack is published but before its catalog reference commits can
+still leave an unreferenced immutable orphan: bounded orphan discovery and reconciliation are not implemented. The
 `event-blobs/` directory stores raw retained event payload bytes; event replay still uses
 [`../retained_blob_store.cppm`](../retained_blob_store.cppm) and keeps that payload role separate from domain packs.
 
@@ -43,7 +46,14 @@ SQLite BLOB table pages with the filesystem-allocated bytes of equivalent raw ob
 64 KiB and a 4-sample sweep at 1 MiB and 4 MiB recommended keeping domain payloads through 1 MiB inline when both
 layouts are available; at 4 MiB the raw packs used fewer allocated bytes. This measured crossover depends on filesystem
 allocation units and SQLite page size. It is guidance for a caller's layout choice, not an enforcement inside
-`ObjectStore`; event payloads continue to use their active retained-byte references.
+`ObjectStore`; event payloads continue to use their active retained-byte references. The store exposes
+`erase_reclaimed_analysis_object` as a deliberately narrow physical-GC primitive for the two Global DFG namespaces.
+It deletes one complete content-addressed `.objpack` and invalidates that store's bounded read caches. It does not
+discover reachability or protect readers by itself: the analysis catalog first commits a durable retirement fence and
+proves that no active/staged/pinned generation references the object while holding its exclusion barrier through
+deletion. PSM snapshots have their own snapshot-store deletion journal. This catalog-managed cleanup does not collect
+generic binary-input packs or retained event blobs and does not reconcile unreferenced objects left by interrupted
+publication.
 
 ## Build, dependencies, and tests
 
@@ -52,7 +62,8 @@ dependencies for [`lz4`](../../../vcpkg.json), `zstd`, zlib, and OpenSSL Crypto;
 shared core dependency set. The project uses [`../../../build.bat`](../../../build.bat) with CMake, Ninja, and MSVC.
 The adjacent runtime tests in [`../../tests/object_store_runtime_tests.cppm`](../../tests/object_store_runtime_tests.cppm)
 cover deduplication, codecs, missing/corrupt/schema-mismatched objects, bounded decompression, partial writes,
-cross-segment reads, concurrent publication, and retained event-payload readability. Their target is declared in
+cross-segment reads, analysis-pack reclamation/cache invalidation, concurrent publication, and retained event-payload
+readability. Their target is declared in
 [`../../tests/CMakeLists.txt`](../../tests/CMakeLists.txt) and runs with `build.bat runtime --test`.
 
 The separate benchmark is documented in

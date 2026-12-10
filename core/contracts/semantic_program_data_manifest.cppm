@@ -359,11 +359,15 @@ public:
     /// Content identity of all known source-data rows, including exact loaded bytes and explicit address fallbacks.
     std::string content_id;
     /// Rebase-comparable identity of known bytes and relocation facts under available source-module mappings.
+    /// This is not authoritative for ASLR identity unless `relocation_inventory_complete` is true.
     std::string relocation_normalized_content_id;
     /// Whole image-set digest, present only when architecture, complete module bytes, and all relocations are stable.
     std::optional<std::string> derived_image_set_content_id;
     /// Sum of exact known bytes across all mapped regions; gaps are never counted as zero-filled data.
     std::uint64_t mapped_byte_count{};
+    /// Whether the source provider supplied every relocation that can affect these bytes.
+    /// False keeps module-relative and image-set identities unresolved even if byte coverage is complete.
+    bool relocation_inventory_complete{true};
     /// Canonically ordered digest-only byte ranges across mapped modules and absolute fallbacks.
     RegionTable regions;
     /// Canonically ordered relocation facts with both module-relative and current absolute coordinates.
@@ -396,7 +400,8 @@ public:
                left.global_dfg_content_id == right.global_dfg_content_id && left.content_id == right.content_id &&
                left.relocation_normalized_content_id == right.relocation_normalized_content_id &&
                left.derived_image_set_content_id == right.derived_image_set_content_id &&
-               left.mapped_byte_count == right.mapped_byte_count && left.regions == right.regions &&
+               left.mapped_byte_count == right.mapped_byte_count &&
+               left.relocation_inventory_complete == right.relocation_inventory_complete && left.regions == right.regions &&
                left.relocations == right.relocations && left.modules == right.modules &&
                left.all_modules_fully_covered == right.all_modules_fully_covered;
     }

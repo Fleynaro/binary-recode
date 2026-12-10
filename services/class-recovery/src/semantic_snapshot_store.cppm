@@ -225,6 +225,9 @@ private:
 class FileSemanticSnapshotStore final : public recode::core::contracts::ISemanticSnapshotStore {
 public:
 #if defined(RECODE_CLASS_RECOVERY_TESTING)
+    /// Test-only callback for child-process termination at the rename-to-ledger crash boundary.
+    using TestAfterAtomicPublishHook = std::function<void()>;
+
     /// Selects one deterministic ENOSPC failure for exercising publication rollback in storage tests.
     enum class TestFaultPoint : std::uint8_t {
         none,
@@ -255,6 +258,17 @@ public:
                               TestFaultPoint test_fault_point)
         : root_directory_(std::move(root_directory)), limits_(limits), quota_ledger_(root_directory_),
           test_fault_point_(test_fault_point) {}
+
+    /// Creates a store that calls a test hook after a real immutable-generation rename.
+    /// @param root_directory Dedicated test repository owned by the caller.
+    /// @param limits Per-generation and aggregate payload limits.
+    /// @param after_atomic_publish_hook Called after the final directory rename and before quota-ledger commit;
+    ///                                  crash tests must terminate the child process from this callback.
+    FileSemanticSnapshotStore(std::filesystem::path root_directory,
+                              recode::core::contracts::SemanticSnapshotStoreLimits limits,
+                              TestAfterAtomicPublishHook after_atomic_publish_hook)
+        : root_directory_(std::move(root_directory)), limits_(limits), quota_ledger_(root_directory_),
+          test_after_atomic_publish_hook_(std::move(after_atomic_publish_hook)) {}
 #endif
 
     /// Writes a bounded snapshot into a staging directory and atomically publishes its immutable locator directory.
@@ -573,6 +587,11 @@ public:
                                       error);
             return std::unexpected(std::move(error));
         }
+#if defined(RECODE_CLASS_RECOVERY_TESTING)
+        // The final directory is visible now, while the durable publish intent is still pending for next-open repair.
+        if (test_after_atomic_publish_hook_)
+            test_after_atomic_publish_hook_();
+#endif
         auto finalized = quota_ledger_.commit_publish(locator);
         if (!finalized) {
             // Atomic directory rename is the visibility point, so retain the journal for the next operation to finish.
@@ -924,6 +943,11 @@ public:
                                       "snapshot_store_publish_stream", error);
             return std::unexpected(std::move(error));
         }
+#if defined(RECODE_CLASS_RECOVERY_TESTING)
+        // The runtime uses this streamed path; keep its crash boundary equivalent to the buffered compatibility API.
+        if (test_after_atomic_publish_hook_)
+            test_after_atomic_publish_hook_();
+#endif
         auto finalized = quota_ledger_.commit_publish(*locator);
         if (!finalized) {
             span.attribute("class_recovery.snapshot_store.ledger_finalization_deferred", true);
@@ -1169,6 +1193,81 @@ public:
         telemetry::log(telemetry::Severity::info, "class_recovery", "Removed immutable semantic snapshot generation",
                        std::array{telemetry::Field{"locator_scheme", std::string{"sha256-v1"}}});
         return {};
+    }
+
+    /// Checks whether an already-initialized quota index has any snapshot rows without migrating the repository.
+    /// This O(1) startup probe lets Runtime schedule orphan collection without a directory walk on project open.
+    [[nodiscard]] recode::core::Result<bool> has_indexed_snapshots_without_migration() const {
+        telemetry::Span span{"class_recovery.snapshot_store.has_indexed_snapshots",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "class_recovery"};
+        auto result = quota_ledger_.has_indexed_generations_if_initialized();
+        if (!result) {
+            span.fail(result.error(), "probe_indexed_snapshots");
+            return std::unexpected(result.error());
+        }
+        span.attribute("class_recovery.snapshot_store.indexed_snapshots_present", *result);
+        span.attribute("class_recovery.snapshot_store.migration_triggered", false);
+        span.result(*result ? "present" : "absent");
+        return *result;
+    }
+
+    /// Returns a bounded metadata page used by the runtime's background orphan sweep.
+    /// The repository lock also completes any interrupted quota-ledger mutation before exposing candidates.
+    /// @param after_locator Exclusive lexical cursor; empty begins at the first indexed generation.
+    /// @param limit Maximum locator rows returned, capped by the quota-ledger API.
+    /// @return Locator, byte size, and publication state without reading snapshot payloads.
+    [[nodiscard]] recode::core::Result<SnapshotQuotaGenerationPage> snapshot_generation_page(
+        std::string_view after_locator, std::uint32_t limit = 64U) const {
+        using recode::core::DiagnosticCode;
+        using recode::core::Error;
+        telemetry::Span span{"class_recovery.snapshot_store.generation_page", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        const bool cursor_valid = after_locator.empty() || is_valid_locator(after_locator);
+        if (!limits_are_valid() || !cursor_valid || limit == 0U || limit > 256U) {
+            auto error = Error::make(DiagnosticCode::invalid_argument,
+                                     "Semantic snapshot generation page is outside its bounds");
+            span.fail(error, "validate_generation_page");
+            return std::unexpected(std::move(error));
+        }
+
+        std::unique_lock local_lock{repository_mutex_};
+        std::error_code root_error;
+        const bool root_exists = std::filesystem::exists(root_directory_, root_error);
+        if (root_error) {
+            auto error = storage_error("Semantic snapshot repository could not be inspected");
+            span.fail(error, "inspect_repository");
+            return std::unexpected(std::move(error));
+        }
+        if (!root_exists) {
+            span.attribute("class_recovery.snapshot_store.generation_count", static_cast<std::int64_t>(0));
+            span.attribute("class_recovery.snapshot_store.has_more", false);
+            span.result("empty_repository");
+            return SnapshotQuotaGenerationPage{};
+        }
+
+        auto process_lock = CrossProcessRepositoryLock::acquire(
+            root_directory_ / repository_lock_file_name, true, {});
+        if (!process_lock) {
+            span.fail(process_lock.error(), "acquire_repository_lock");
+            return std::unexpected(process_lock.error());
+        }
+        auto initialized = initialize_and_recover_locked({}, span);
+        if (!initialized) {
+            span.fail(initialized.error(), "initialize_or_recover_quota_index");
+            return std::unexpected(initialized.error());
+        }
+        auto page = quota_ledger_.generation_page(after_locator, limit);
+        if (!page) {
+            span.fail(page.error(), "query_generation_page");
+            return std::unexpected(page.error());
+        }
+        span.attribute("class_recovery.snapshot_store.generation_count",
+                       static_cast<std::int64_t>(page->entries.size()));
+        span.attribute("class_recovery.snapshot_store.has_more", page->has_more);
+        span.attribute("class_recovery.snapshot_store.page_limit", static_cast<std::int64_t>(limit));
+        span.result("ok");
+        return page;
     }
 
 private:
@@ -1932,6 +2031,8 @@ private:
 #if defined(RECODE_CLASS_RECOVERY_TESTING)
     /// Narrow deterministic fault seam for rollback tests; disabled in all default/production constructions.
     TestFaultPoint test_fault_point_{TestFaultPoint::none};
+    /// Optional test-only callback placed after an atomic rename and before the quota ledger is finalized.
+    TestAfterAtomicPublishHook test_after_atomic_publish_hook_;
 #endif
     /// Excludes in-process writers while allowing readers to share access to one immutable repository generation.
     inline static std::shared_mutex repository_mutex_;

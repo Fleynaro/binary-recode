@@ -15,7 +15,7 @@ A recovered local BRANCHIND switch reaches either one block with a real CALLIND 
 | Memory accesses / transparent queries | 0 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 1 / 0 / 1 / 2 |
+| Relations / fields / type uses / frontiers | 1 / 0 / 1 / 3 |
 | Source instructions / exact encodings / observed bytes | 5 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -192,4 +192,5 @@ flowchart LR
 ## Unresolved frontiers
 
 - **cfg_edge_unknown** at `switch_then_indirect_call/O2`: One or more CFG successor edges or path predicates from this operation remain unresolved; observations below them are not exhaustive.
+- **static_dispatch_symbolic_input** at `switch_then_indirect_call/O3`: Static CALLIND evaluation found no concrete target and could not resolve every target-expression dependency. First unresolved value ID: 4.
 - **call_target_unresolved** at `switch_then_indirect_call/O3`: The call has an unresolved target alternative; known targets remain indexed separately.

@@ -23,7 +23,9 @@ body budget reloads the same graph IDs for both compatibility handles and explic
 remains body-free. `ByteBudgetEvictsAndReloadsExactOlderRevision` calibrates equal-shaped bodies, verifies unpinned
 LRU eviction under a one-body budget, and checks reconstruction from the exact stored revision without a retained
 Low P-code fallback. No-store compatibility instances still retain canonical inputs; repository-wide stale-record
-collection remains open.
+collection remains open. `GlobalDfgInventory.ProjectionLeaseCanReleaseDirectoryCacheReference` verifies that a
+projection-oriented lease can drop the directory's cache ownership without invalidating a live graph handle, and
+that the resulting cache residency is visible in the lease span.
 `GlobalDfgServiceBodyResidency.CallSiteAndLocalQueryReloadDoNotHoldGraphStateLock` parks a call-site snapshot in a
 blocking body store while local input-summary queries, metadata inventory, an address-target update, and publication
 run; the test proves body acquisition does not retain the global state or publication lock and that the exact graph

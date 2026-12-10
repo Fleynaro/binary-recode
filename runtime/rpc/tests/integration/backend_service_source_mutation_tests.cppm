@@ -958,10 +958,15 @@ TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMateriali
     const auto image = image_id();
 
     // A selected global type should resolve through its one generic file membership.
+    const auto typed_global_requested_at = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                               std::chrono::system_clock::now().time_since_epoch())
+                                               .count();
     const auto typed_global = service().handle(
         "source/setSymbolType",
         object({{"symbolId", global_id}, {"typeId", "type.player_kind"}, {"targetKind", "global"}}));
     ASSERT_EQ(typed_global.at("entityId").string(), global_id);
+    static_cast<void>(wait_for_source_file_regeneration(
+        service(), global_file->at("fileId").string(), typed_global_requested_at));
     const auto marker = "// <recode-global id=\"" + global_id + "\">";
     std::optional<std::pair<std::int64_t, std::string>> selected_declaration;
     {
@@ -1023,12 +1028,20 @@ TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMateriali
     ASSERT_FALSE(resolved_selected_type.is_null());
     EXPECT_EQ(resolved_selected_type.at("definitionTypeId").string(), "type.player_kind");
     EXPECT_EQ(resolved_selected_type.at("definitionTypePath").string(), "types/player.h");
+    const auto restore_selected_global_requested_at = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                          std::chrono::system_clock::now().time_since_epoch())
+                                                          .count();
     const auto restore_selected_global = service().handle(
         "source/setSymbolType",
         object({{"symbolId", global_id}, {"typeId", "type.uint4"}, {"targetKind", "global"}}));
     EXPECT_EQ(restore_selected_global.at("entityId").string(), global_id);
+    static_cast<void>(wait_for_source_file_regeneration(
+        service(), global_file->at("fileId").string(), restore_selected_global_requested_at));
 
     const auto before = service().handle("listing/info", object({{"imageId", image}}));
+    const auto changed_requested_at = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::system_clock::now().time_since_epoch())
+                                         .count();
     const auto changed = [&] {
         recode::observability::telemetry::SpanCaptureScope captured_assignment;
         const auto result = service().handle(
@@ -1046,8 +1059,13 @@ TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMateriali
         return result;
     }();
     EXPECT_EQ(changed.at("entityId").string(), global_id);
-    ASSERT_EQ(changed.at("changedFiles").array().size(), 1U);
-    EXPECT_EQ(changed.at("changedFiles").array().front().string(), "globals/default.h");
+    EXPECT_TRUE(changed.at("changedFiles").array().empty());
+    EXPECT_TRUE(changed.at("publicationPending").boolean());
+    EXPECT_TRUE(std::ranges::any_of(changed.at("invalidatedFiles").array(), [](const auto& path) {
+        return path.string() == "globals/default.h";
+    }));
+    static_cast<void>(wait_for_source_file_regeneration(
+        service(), global_file->at("fileId").string(), changed_requested_at));
     recode::observability::telemetry::SpanCaptureScope captured_background_refresh;
     const auto refreshed_tree = service().handle("source/tree", object({{"backgroundGeneration", true}}));
     // The extension reloads metadata after source/changed; a stale generation revision must not decompile the
@@ -1057,6 +1075,8 @@ TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMateriali
               }),
               0U);
     EXPECT_EQ(refreshed_tree.at("sourceVersion").integer(), changed.at("sourceVersion").integer());
+    // The shared-header task is intentionally independent; wait for this one dependent artifact before mapping it.
+    static_cast<void>(wait_for_function_source_files(function_id));
     const auto updated_global_map =
         service().handle("source/map", object({{"documentPath", global_file->at("absolutePath")}}));
     const auto updated_global_type = std::ranges::find_if(updated_global_map.at("entries").array(), [&](const auto& entry) {
@@ -1077,10 +1097,15 @@ TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMateriali
     EXPECT_EQ(after.at("version").integer(), before.at("version").integer());
 
     // The suite reuses its project, so restore the fixture's original global type after this regression.
+    const auto restored_requested_at = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::system_clock::now().time_since_epoch())
+                                          .count();
     const auto restored = service().handle(
         "source/setSymbolType",
         object({{"symbolId", global_id}, {"typeId", "type.uint4"}, {"targetKind", "global"}}));
     EXPECT_EQ(restored.at("entityId").string(), global_id);
+    static_cast<void>(wait_for_source_file_regeneration(
+        service(), global_file->at("fileId").string(), restored_requested_at));
     const auto restored_global_map =
         service().handle("source/map", object({{"documentPath", global_file->at("absolutePath")}}));
     const auto restored_global_type = std::ranges::find_if(restored_global_map.at("entries").array(), [&](const auto& entry) {
@@ -1595,8 +1620,12 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     EXPECT_EQ(type_changed.at("entityId").string(), global_id);
     EXPECT_LT(type_mutation_elapsed, std::chrono::seconds{5})
         << "Changing a global type must return after bounded mutation and queue admission";
-    EXPECT_TRUE(std::ranges::any_of(type_changed.at("changedFiles").array(),
+    EXPECT_TRUE(type_changed.at("changedFiles").array().empty());
+    EXPECT_TRUE(type_changed.at("publicationPending").boolean());
+    EXPECT_TRUE(std::ranges::any_of(type_changed.at("invalidatedFiles").array(),
                                     [](const auto& path) { return path.string() == "globals/default.h"; }));
+    static_cast<void>(wait_for_source_file_regeneration(
+        service(), global_file->at("fileId").string(), type_mutation_requested_unix_ms));
     const auto fanout_tasks = service().handle(
         "taskQueue/list", object({{"taskKind", "source_refresh"}, {"limit", std::int64_t{100}}}));
     EXPECT_TRUE(std::ranges::any_of(fanout_tasks.at("tasks").array(), [&](const auto& task) {
@@ -1647,11 +1676,13 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
                              static_cast<std::int64_t>(core::contracts::ProjectModelEnumerationKind::data_types);
               }),
               0U) << "A global rename must resolve its indexed identity before enumerating data types";
-    EXPECT_EQ(renamed.at("changedFiles").array().size(), 1U)
-        << "The RPC reports the immediately written global header; dependent function files remain queued";
-    /// Confirms clients are told to refresh the shared header after a global rename.
-    EXPECT_TRUE(std::ranges::any_of(renamed.at("changedFiles").array(),
+    EXPECT_TRUE(renamed.at("changedFiles").array().empty());
+    EXPECT_TRUE(renamed.at("publicationPending").boolean());
+    /// Confirms clients are told to refresh the queued shared header after a global rename.
+    EXPECT_TRUE(std::ranges::any_of(renamed.at("invalidatedFiles").array(),
                                     [](const auto& path) { return path.string() == "globals/default.h"; }));
+    static_cast<void>(wait_for_source_file_regeneration(
+        service(), global_file->at("fileId").string(), rename_requested_unix_ms));
     const auto renamed_global_search = service().handle(
         "search/global", object({{"query", cleaned_renamed_global_name}, {"filter", "globals"},
                                   {"requestId", "global-rename-search"}}));
@@ -1757,12 +1788,22 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         previous_source_runs.emplace_back(dependent_function_id,
                                           latest_function_source_run_id(dependent_function_id));
     }
+    const auto restored_name_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                     std::chrono::system_clock::now().time_since_epoch())
+                                                     .count();
     const auto restored_name =
         service().handle("source/renameSymbol", object({{"symbolId", global_id}, {"newName", original_name}}));
     EXPECT_EQ(restored_name.at("entityId").string(), global_id);
+    static_cast<void>(wait_for_source_file_regeneration(
+        service(), global_file->at("fileId").string(), restored_name_requested_unix_ms));
+    const auto restored_type_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                     std::chrono::system_clock::now().time_since_epoch())
+                                                     .count();
     const auto restored_type = service().handle(
         "source/setSymbolType", object({{"symbolId", global_id}, {"typeId", original_type_id}, {"targetKind", "global"}}));
     EXPECT_EQ(restored_type.at("entityId").string(), global_id);
+    static_cast<void>(wait_for_source_file_regeneration(
+        service(), global_file->at("fileId").string(), restored_type_requested_unix_ms));
     for (const auto& [dependent_function_id, previous_run_id] : previous_source_runs)
         static_cast<void>(wait_for_function_source_task_after(dependent_function_id, previous_run_id));
 
@@ -2542,6 +2583,11 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     EXPECT_NE(header_text.find("// <recode-type id=\"type.integration.entity\">"), std::string::npos);
     EXPECT_NE(header_text.find("update_entity_pointer("), std::string::npos);
     EXPECT_NE(implementation_text.find("update_entity_pointer("), std::string::npos);
+    EXPECT_EQ(implementation_text.find("#include \"classes/initial/EntityMethods.h\""), std::string::npos)
+        << "Regrouping must rewrite the callee include to its current generated-header owner:\n"
+        << implementation_text;
+    EXPECT_NE(implementation_text.find("#include \"classes/grouped/EntityMethods.h\""), std::string::npos)
+        << implementation_text;
 
     const auto function_name = function.at("name").string();
     const auto layout_function_member = [&](const JsonValue& layout, std::string_view role) {

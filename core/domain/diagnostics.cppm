@@ -54,6 +54,8 @@ enum class DiagnosticCode : std::uint16_t {
     committed_projection_pending,
     /// The event history and live projection committed, but subscriber delivery is incomplete.
     committed_notification_pending,
+    /// A bounded operation exceeded an explicit, non-retryable resource budget.
+    resource_limit_exceeded,
 };
 
 /// Returns the stable readable spelling for a diagnostic code without changing its wire value.
@@ -93,6 +95,8 @@ enum class DiagnosticCode : std::uint16_t {
             return "committed_projection_pending";
         case DiagnosticCode::committed_notification_pending:
             return "committed_notification_pending";
+        case DiagnosticCode::resource_limit_exceeded:
+            return "resource_limit_exceeded";
     }
     return "unknown";
 }
@@ -101,6 +105,7 @@ enum class DiagnosticCode : std::uint16_t {
 static_assert(static_cast<std::uint16_t>(DiagnosticCode::unsupported) == 13U);
 static_assert(static_cast<std::uint16_t>(DiagnosticCode::committed_projection_pending) == 14U);
 static_assert(static_cast<std::uint16_t>(DiagnosticCode::committed_notification_pending) == 15U);
+static_assert(static_cast<std::uint16_t>(DiagnosticCode::resource_limit_exceeded) == 16U);
 
 /// Identifies a source location when a diagnostic can point into an artifact.
 struct SourceLocation {

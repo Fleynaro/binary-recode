@@ -1,6 +1,6 @@
 # Runtime Projections
 
-Projections own current query views and the ordered event-reduction boundary. `SoftwareModelProjection` keeps ordinary reducer-owned project entities behind one shared lock and creates immutable query snapshots at a single revision. References are queried from the SQLite materialized view instead of being copied into a process-wide index.
+Projections own current query views and the ordered event-reduction boundary. `SoftwareModelProjection` keeps ordinary reducer-owned project entities behind one shared lock and creates immutable query snapshots at a single revision. References are queried from the SQLite materialized view instead of being copied into a process-wide index. If a row-level entity query races the short interval between a SQLite commit and reducer publication, it retries against SQLite's indexed current checkpoint with a bounded number of attempts.
 
 Canonical migration frames first commit their rows to SQLite. When `SoftwareModelProjection` is empty or already using a durable-only read head, the coordinator advances that head from the exact checkpoint instead of decoding and retaining another copy of imported functions, symbols, types, data objects, and instructions. A populated in-memory model and ordinary event batches still use the regular reducer. Listing-scope replacement reads prior owner scopes from the revision-pinned SQLite manifest. This adds no project-sized cache or disk data and keeps migration-time model RAM independent of imported entity count.
 

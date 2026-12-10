@@ -35,9 +35,9 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-8071bee47df1bf60...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-69fc946601bda9e9...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-4cb7b517e9280fef...` |
-| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-0f0455206b66cfda...` |
+| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-4d46721e2a5c73a6...` |
 | Derived complete image-set identity | `unavailable` |
 | Known mapped bytes / regions / relocations | 16 B / 2 / 1 |
 | All provider-mapped modules fully covered | no / unknown coverage |
@@ -47,7 +47,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 | Start | Size | Exact byte digest | Relocation-normalized digest | Permissions | Byte order | Coordinate stability |
 |---|---:|---|---|---|---|---|
 | `ram:0x8a0000 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-af5570f5a1810b7a...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-ac43473c7e7faea1...` | read-only, non-executable | little-endian | absolute fallback |
-| `ram:0x8a0100 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-af5570f5a1810b7a...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-ac43473c7e7faea1...` | writable, non-executable | little-endian | absolute fallback |
+| `ram:0x8a0100 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-af5570f5a1810b7a...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-af5570f5a1810b7a...` | writable, non-executable | little-endian | absolute fallback |
 
 ### Loader relocation facts
 

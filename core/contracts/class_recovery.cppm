@@ -789,10 +789,11 @@ inline bool semantic_program_data_manifest_is_valid(const SemanticProgramDataMan
                data.relocation_normalized_content_id.empty() && !data.derived_image_set_content_id &&
                data.mapped_byte_count == 0U &&
                data.regions.empty() && data.relocations.empty() && data.modules.empty() &&
-               !data.all_modules_fully_covered;
+               !data.all_modules_fully_covered && data.relocation_inventory_complete;
 
     // The Global DFG identity versions, row budgets, and module count are the compatibility boundary for durable data.
-    if ((data.manifest_version != 1U && data.manifest_version != 2U && data.manifest_version != 3U) ||
+    if ((data.manifest_version != 1U && data.manifest_version != 2U && data.manifest_version != 3U &&
+         data.manifest_version != 4U) ||
         !(semantic_digest_label_is_valid(data.global_dfg_content_id, "gdf-machine-data-inventory-sha256-v2-") ||
           semantic_digest_label_is_valid(data.global_dfg_content_id, "gdf-machine-data-inventory-sha256-v3-")) ||
         !semantic_digest_label_is_valid(data.content_id, "psm-source-data-exact-sha256-v1-") ||
@@ -961,9 +962,11 @@ inline bool semantic_program_data_manifest_is_valid(const SemanticProgramDataMan
             return false;
         const bool complete_coverage = region_coverage_contiguous[module_index] &&
                                        expected_next_rvas[module_index] == module.image_size;
-        const bool module_relative_identity = module_relative_identities[module_index];
+        const bool module_relative_identity = module_relative_identities[module_index] &&
+            (data.manifest_version == 1U || data.relocation_inventory_complete);
         const bool has_relocatable_module_digest =
-            complete_coverage && (data.manifest_version == 1U || module_relative_identity);
+            complete_coverage && (data.manifest_version == 1U ||
+                                  (data.relocation_inventory_complete && module_relative_identity));
         // Persisted coverage claims are derived facts and must agree with this reconstruction from exact ranges.
         if (module.covered_byte_count != region_covered_bytes[module_index] ||
             module.region_count != region_counts[module_index] ||
@@ -985,7 +988,7 @@ inline bool semantic_program_data_manifest_is_valid(const SemanticProgramDataMan
         return !data.derived_image_set_content_id;
 
     const bool stable_complete_image_set = source_manifest.module_mapping_is_complete &&
-        source_manifest.target_architecture_identity && all_modules_covered &&
+        source_manifest.target_architecture_identity && data.relocation_inventory_complete && all_modules_covered &&
         std::ranges::all_of(data.modules, [](const SemanticModuleDataIdentity& module) {
             return module.identity_is_module_relative && module.relocation_normalized_content_id.has_value();
         });
@@ -12383,6 +12386,8 @@ struct ClassRecoveryBuildPolicy final {
     bool allow_partial_results{true};
     /// Optional cancellation check invoked between graph and fixed-point stages.
     std::function<bool()> is_cancelled;
+    /// Optional coarse stage observer for runtime resource attribution; observer failures never affect analysis.
+    std::function<void(std::string_view)> on_stage;
 };
 
 /// Caps iterative static target discovery independently from the general semantic work-item budget.
@@ -12796,6 +12801,8 @@ public:
     /// @param snapshot_store Artifact capability that owns durable byte limits and atomic generation visibility.
     /// @param policy Function, occurrence, work, and cancellation limits applied to build, encoding, and publication.
     /// @param source_manifest Provider-established architecture and module mappings; absent facts stay unknown.
+    /// @param before_snapshot_publication Optional bounded observer that may materialize a derived durable query index
+    ///        while the immutable model is still available. It must not mutate the model or publish semantic facts.
     /// @return Compact publication metadata; the large model and encoded buffer are released before the result returns.
     /// @errors Propagates build/codec/store diagnostics; cancellation or failures before atomic store publication leave
     ///         existing generations untouched and do not return a locator for a partial generation.
@@ -12803,7 +12810,8 @@ public:
     [[nodiscard]] virtual Result<SemanticSnapshotPublication>
     build_and_publish_snapshot(IGlobalDataFlowService& global_dfg, std::string_view program_identity,
         ISemanticSnapshotStore& snapshot_store, const ClassRecoveryBuildPolicy& policy = {},
-        const SemanticProgramSourceManifest& source_manifest = {}) = 0;
+        const SemanticProgramSourceManifest& source_manifest = {},
+        const std::function<Result<void>(const ProgramSemanticModel&)>& before_snapshot_publication = {}) = 0;
 
     /// Continues the value-only pointer dependency worklist of a partial generation without reacquiring graph bodies.
     /// @param partial_model Immutable generation returned by build or an earlier resume call.

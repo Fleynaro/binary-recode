@@ -34,9 +34,9 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-7e95bf3d16e1d237...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-79fd22033b3eae84...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-9181be32a464db1a...` |
-| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-352b1503bcbaefa4...` |
+| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-9c033561825d64ad...` |
 | Derived complete image-set identity | `unavailable` |
 | Known mapped bytes / regions / relocations | 416 B / 3 / 4 |
 | All provider-mapped modules fully covered | no / unknown coverage |
@@ -46,7 +46,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 | Start | Size | Exact byte digest | Relocation-normalized digest | Permissions | Byte order | Coordinate stability |
 |---|---:|---|---|---|---|---|
 | `ram:0x820000 (absolute fallback)` | 144 B | `gdf-machine-data-region-sha256-v1-81c611f35bff7949...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-348b50a55ec5ebad...` | read-only, non-executable | little-endian | absolute fallback |
-| `ram:0x860000 (absolute fallback)` | 264 B | `gdf-machine-data-region-sha256-v1-8147290dbfb74aa4...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-19eeb8dd836bfe74...` | read-only, non-executable | little-endian | absolute fallback |
+| `ram:0x860000 (absolute fallback)` | 264 B | `gdf-machine-data-region-sha256-v1-8147290dbfb74aa4...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-8147290dbfb74aa4...` | read-only, non-executable | little-endian | absolute fallback |
 | `ram:0x860200 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-af5570f5a1810b7a...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-ac43473c7e7faea1...` | read-only, non-executable | little-endian | absolute fallback |
 
 ### Loader relocation facts

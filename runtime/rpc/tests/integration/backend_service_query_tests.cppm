@@ -759,7 +759,7 @@ TEST_F(BackendServiceIntegrationTest, ListingChangeTypePersistsAndDecoratesMappe
         // Known globals use the generated declaration's type when their canonical symbol row has no type fact.
         stage = "checking a typed global Listing row";
         // Listing must also resolve types retained only by generated global declarations, not just persisted symbols.
-        static_cast<void>(wait_for_generated_source_tree());
+        static_cast<void>(wait_for_generated_source_tree(service()));
         const auto global_id = global_dependency_id_for_export("engine_state");
         const auto global_address = global_id.substr(std::string_view{"global.ram."}.size());
         const auto global_position = rpc("listing/resolvePosition",

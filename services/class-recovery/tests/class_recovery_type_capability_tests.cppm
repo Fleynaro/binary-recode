@@ -284,7 +284,7 @@ TEST(ClassRecoveryTypeCapabilityIntegration, PropagatesReadAndWriteRequirementsT
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
     const auto restored = service->decode_snapshot(*encoded);
     ASSERT_TRUE(restored) << restored.error().message;
     EXPECT_TRUE(std::ranges::any_of((*restored)->type_evidence, [](const SemanticTypeEvidence& evidence) {
@@ -1267,7 +1267,7 @@ TEST(ClassRecoveryTypeCapabilityIntegration, PropagatesTypeUseAcrossSharedCrossF
     // Schema v51 introduces directional slot assignability; preserve it and reject it under schema v50.
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
     const auto restored = service->decode_snapshot(*encoded);
     ASSERT_TRUE(restored) << restored.error().message;
     EXPECT_TRUE(std::ranges::any_of((*restored)->relations, [&](const SemanticRelationFact& relation) {
@@ -1280,9 +1280,9 @@ TEST(ClassRecoveryTypeCapabilityIntegration, PropagatesTypeUseAcrossSharedCrossF
                });
     })) << "Schema v51 must preserve directional slot semantics and its proof bundle.";
     auto mislabeled_v49 = *encoded;
-    const auto current_schema = mislabeled_v49.find("\"schema\":57");
+    const auto current_schema = mislabeled_v49.find("\"schema\":58");
     ASSERT_NE(current_schema, std::string::npos);
-    mislabeled_v49.replace(current_schema, std::string_view{"\"schema\":57"}.size(), "\"schema\":50");
+    mislabeled_v49.replace(current_schema, std::string_view{"\"schema\":58"}.size(), "\"schema\":50");
     EXPECT_FALSE(service->decode_snapshot(mislabeled_v49))
         << "Schema v50 predates directed field-slot assignability and must reject its rule identifier.";
 

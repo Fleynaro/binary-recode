@@ -63,6 +63,8 @@ target_compile_definitions(class_recovery_tests PRIVATE
 recode_add_gtest_test(class_recovery_tests class_recovery_tests
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../../.."
     STRESS_EXCLUSIONS
+        "ClassRecoveryScale.ThousandFunctionInventoryEncodesCompactSnapshot"
+        "ClassRecoveryScale.TenThousandFunctionInventoryKeepsRepresentativeOperationDensity"
         "ClassRecoveryScale.TenThousandFunctionRelayUsesIterativePointerTransfer"
         "ClassRecoveryScale.HundredThousandCallerSitesFeedSharedHandler"
         "ClassRecoveryScale.TenThousandVirtualTargetsKeepBoundedCandidatesAndResidual"

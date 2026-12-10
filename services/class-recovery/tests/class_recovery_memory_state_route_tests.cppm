@@ -31,6 +31,7 @@ using recode::core::AddressSpaceId;
 using recode::core::PcodeOpcode;
 using recode::core::StorageLocation;
 using recode::services::class_recovery::tests::SemanticReportFunction;
+using recode::services::class_recovery::tests::schema_v57_snapshot_from_v58;
 using recode::services::class_recovery::tests::verify_semantic_reports;
 namespace telemetry = recode::observability::telemetry;
 
@@ -2044,7 +2045,7 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":57"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":58"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->memory_state_facts, model.memory_state_facts)
@@ -5397,7 +5398,9 @@ TEST(ClassRecoveryMemoryStateIntegration, ExternalMemoryNoWriteContractPreserves
     // rebuild an identity for the older, less informative model instead of reusing the current generation's ID.
     const auto open_encoded = service->encode_snapshot(**open_model_result);
     ASSERT_TRUE(open_encoded) << open_encoded.error().message;
-    auto schema_44 = *open_encoded;
+    const auto schema_v57 = schema_v57_snapshot_from_v58(*open_encoded);
+    ASSERT_TRUE(schema_v57);
+    auto schema_44 = *schema_v57;
     const auto schema_marker = schema_44.find("\"schema\":57");
     const auto empty_contracts = schema_44.find(",\"external_memory_no_write_contracts\":[]");
     ASSERT_NE(schema_marker, std::string::npos);

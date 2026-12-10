@@ -11,6 +11,9 @@ documentation-only oracles and are never passed to the analyzer.
   small standalone CTest executable to keep spill-policy coverage out of the aggregate integration translation unit.
   Run it with `build.bat class_recovery_spill --test`; pass `--gtest_filter=ClassRecoveryQueryIndexSpillTest.*` to select
   spill cases.
+  Its mapped-scratch tests also cover file-backed PMR allocation alignment, finite aggregate extent limits, lazy
+  allocation, standard polymorphic-container use, and automatic scratch-file cleanup. Select them with
+  `--gtest_filter=ClassRecoveryQueryIndexSpillTest.MappedScratchArena*`.
 - [class_recovery_source_node_tests.cppm](class_recovery_source_node_tests.cppm) is a standalone CTest target for durable
   PSM provenance. It serializes a semantic generation, loads its Global DFG snapshot with a zero-byte resident-body
   budget, queries fields/type evidence and a tag overlay without source bodies, resolves an exact operation and value
@@ -61,7 +64,9 @@ documentation-only oracles and are never passed to the analyzer.
   table encoding, deterministic and lossless decode/encode identity, checksummed corruption rejection, and exact
   byte equivalence between streaming publication and the compatibility store API. It also checks bounded codec span
   attributes. `ClassRecoverySnapshotPublication.BuildsAndPublishesCompactGenerationEndToEnd` remains in the aggregate
-  test module and exercises public build-to-store orchestration plus reload through a fresh store instance.
+  test module and exercises public build-to-store orchestration plus reload through a fresh store instance. The
+  companion `CancelledPrepublicationObserverDoesNotPublishSnapshot` case verifies a stopped runtime query-index
+  observer cannot make the immutable PSM snapshot visible.
 - [class_recovery_snapshot_input_validation_tests.cppm](class_recovery_snapshot_input_validation_tests.cppm) rejects
   duplicate schema properties, wrong table value types, and truncated JSON before any partial semantic model can be
   returned.
@@ -249,7 +254,7 @@ documentation-only oracles and are never passed to the analyzer.
   `ClassRecoveryDispatchIntegration.ProjectsCallerAndCalleeGuardsAsScopedConjunction` guards a direct call on the
   caller's `kind` field and guards the callee payload read on an independent `enabled` field. It checks that the
   projected `+0x10` observation carries an explicit AND context linking caller- and callee-scoped typed predicates,
-   survives schema-v57 snapshot round-trip, appears in both semantic/raw reports, and emits projection span/log counts.
+   survives schema-v58 snapshot round-trip, appears in both semantic/raw reports, and emits projection span/log counts.
   Its paired artifacts are [the semantic guard-composition report](reports/semantic_model/InterproceduralCallerAndCalleeGuardsComposeByNamespace.md)
   and [the raw Global DFG/CFG report](reports/global_dfg/control_flow/InterproceduralCallerAndCalleeGuardsComposeByNamespace.md).
   The test also asserts that the report places the caller-relative projected field beside its callee source row and
@@ -530,7 +535,7 @@ documentation-only oracles and are never passed to the analyzer.
   `PropagatesTypeUseAcrossSharedCrossFunctionFieldSlot` adds a second route: a reader constrains an exact `+0x10/4B`
   field to f32 and a separate writer stores an XMM1 value through the same caller-owned object view. It checks that
   a provenance-backed MAY `type_assignability` relation carries the use constraint across functions while creating
-   neither exact-bit nor nominal-type identity. The schema-v57 round-trip preserves the directed rule, and a schema-v50 marker
+   neither exact-bit nor nominal-type identity. The schema-v58 round-trip preserves the directed rule, and a schema-v50 marker
    on that relation is rejected. A direct bounded-pass check confirms an exhausted field-row scan publishes a partial frontier.
   The pass caps its scan at 2,000,000 rows, candidate storage at 250,000 fixed-size rows, and output at 100,000
   relations, further limited by the build work budget. Its paired reports are
@@ -819,7 +824,7 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   before local CFG epoch rows, zero remainders, and matching lifecycle logs.
   `AppliesExternalLifetimeEffectContracts` builds the same graph with exact-address external summaries that forbid
   or permit lifetime termination, verifies the resulting shared versus split field views and boundary frontier,
-   round-trips the contract through current schema-v57 persistence, checks span attributes, and emits paired semantic/raw
+   round-trips the contract through current schema-v58 persistence, checks span attributes, and emits paired semantic/raw
   reports for both interpretations. It also reverses provider order for multiple lifetime/no-write contracts and checks
   canonical compact-row ordering, stable model identity, and handoff span/log accounting. The handoff metrics
   distinguish the no-write ordinal directory released after insertion from the lifetime lookup directory retained
@@ -1078,7 +1083,10 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   projection's contiguous SSA-ID arena, reports removed per-operation heap vectors and row-size reduction, and records
   the retained arena capacity. It records point-in-time memory samples after selected aggregate stages (excluding
   per-batch spans) to help attribute retained working data.
-- `ClassRecoveryScale.TenThousandFunctionInventoryKeepsRepresentativeOperationDensity` complements the sparse 200k
+- `ClassRecoveryScale.TenThousandFunctionInventoryKeepsRepresentativeOperationDensity` is an opt-in scale/stress
+  test excluded from ordinary CTest runs. Run it with
+  `build.bat class_recovery --test --include-stress-tests --gtest_filter=ClassRecoveryScale.TenThousandFunctionInventoryKeepsRepresentativeOperationDensity`.
+  It complements the sparse 200k
   inventory with 10,000 independent functions containing 50 ordered Low P-code operations each (500,000 total),
   published in batches of 256. Each function now includes a four-byte LOAD from `p + 0x20` and a four-byte STORE to
   `p + 0x28`, so the fixture has 20,000 memory accesses and exact field facts at four percent of its operation rows.
@@ -1115,6 +1123,13 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   relation checks. These point samples accompany the phase-wide peak sampler and distinguish retained table growth
   from temporary propagation state; they are not per-span peak
   measurements.
+- `ClassRecoveryScale.ThousandFunctionInventoryEncodesCompactSnapshot` is a separate opt-in snapshot-size/cost probe.
+  It uses 1,000 functions and 50,000 Low P-code operations, then serializes the built model with the compact codec
+  used by runtime publication. Its generated performance artifact records exact encoded bytes, serialization time,
+  sampled process-memory growth, and node-anchor validation span duration. The 10,000-function density lane currently
+  reports snapshot encoding as not measured. A pre-optimization 1-million-row compact-snapshot probe exceeded a
+  20-minute diagnostic bound on the current host without returning; the codec now uses sorted fixed-width digest
+  probes instead of a per-node ordered map, but that 10,000-function snapshot lane still needs a fresh measurement.
   `ClassRecoveryGuardContextIntegration.PreservesDisjunctiveGuardRoutesAndTheirConjunctiveAtoms` separately exercises
   compact lookup on guarded operations and verifies that the disjunctive route and conjunctive atom semantics survive.
   Its paired [semantic model report](reports/semantic_model/TenThousandFunctionInventoryKeepsRepresentativeOperationDensity.md)
@@ -1130,6 +1145,9 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   VERIFY measured 183,488,890 tracked bytes, including 72,080,000 value bytes, 61,540,000 operation bytes,
   24,000,000 call/local-input bytes, and 2,640,000 memory-access bytes. `ClassRecoveryMutationTest.GraphHandoffCancellationReportsProjectionFamilyBytes`
   verifies the same telemetry on a partial handoff and checks that family totals sum exactly to the cancellation total.
+  The profile/guard family includes retained typed-guard alternative and atom-vector capacities; the separate typed-
+  guard metric is a subset rather than an additional family. `ClassRecoveryResidencyTest.ProjectionPayloadBudgetIncludesPinnedTypedGuardRoutes`
+  proves a strict byte budget rejects a function when that shared route payload is the only amount that exceeds it.
   If the 200k system-commit guard stops graph publication, its skip diagnostic now records process-private and working-set
   high-water deltas, sample count, published operation/value/access counts, and compressed body-store bytes. This helps
   distinguish external system pressure from graph-publication residency before the semantic phase starts.

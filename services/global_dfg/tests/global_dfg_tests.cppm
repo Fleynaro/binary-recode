@@ -4066,12 +4066,35 @@ TEST(GlobalDfgSnapshot, EncodesIndependentFunctionBodyRecords) {
 
 /// Finds the direct call-site record targeting one absolute function entry.
 /// @param graph Caller graph containing machine-derived call boundaries.
-/// @param target Absolute target value encoded in the raw CALL input.
+/// @param target Absolute target value encoded by P-code or explicit direct-flow metadata.
 /// @return Pointer to the first matching boundary or null when no direct call exists.
 [[nodiscard]] static const GlobalDfgCallBoundary* find_direct_call(const GlobalDfgLocalGraph& graph,
                                                                    std::uint64_t target) {
     const auto found = std::ranges::find(graph.call_boundaries, target, &GlobalDfgCallBoundary::direct_target);
     return found == graph.call_boundaries.end() ? nullptr : &*found;
+}
+
+/// Uses decoded direct instruction flow when a CALL target varnode is not represented in the const space.
+TEST(GlobalDfgLocalGraph, DirectCallFlowRecoversTargetFromNonConstantPcodeTarget) {
+    constexpr std::uint64_t entry_offset = 0x1800U;
+    constexpr std::uint64_t callee_offset = 0x2900U;
+    const auto register_target = storage("register", 0x40U, 8U);
+    std::vector<Instruction> instructions{
+        one_operation_instruction(
+            "flow_direct_call", "ram", entry_offset,
+            operation(PcodeOpcode::call, std::nullopt, {register_target}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_offset}, std::nullopt, true, false}),
+        one_operation_instruction("flow_direct_call", "ram", entry_offset + 1U,
+                                  operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+                                  return_flow())};
+    const auto input = function_input("flow_direct_call", "ram", entry_offset, std::move(instructions));
+    GlobalDataFlowService service;
+    const auto built = service.build_function(input);
+    ASSERT_TRUE(built);
+
+    ASSERT_EQ((*built)->call_boundaries.size(), 1U);
+    EXPECT_EQ((*built)->call_boundaries.front().kind, GlobalDfgCallKind::direct);
+    EXPECT_EQ((*built)->call_boundaries.front().direct_target, callee_offset);
 }
 
 /// Verifies sparse entry materialization and conservative Unknown classification across a demanded opaque call effect.
@@ -8099,6 +8122,65 @@ TEST(GlobalDfgValueFlowPage, ReportsPendingRangesWhenCursorRetentionIsDisabled) 
     })) << "A bounded page without a retained cursor must identify each omitted state and selected range.";
 }
 
+/// Upstream call-target restoration limits remain explicit on every continuation page of the same query.
+TEST(GlobalDfgValueFlowPage, PreservesQueryPreparationFrontierAcrossContinuation) {
+    constexpr std::uint64_t entry = 0x68d5U;
+    const auto first = storage("unique", 0x20U, 8U);
+    const auto second = storage("unique", 0x28U, 8U);
+    const auto third = storage("unique", 0x30U, 8U);
+    const auto input = function_input(
+        "query_preparation_frontier", "ram", entry,
+        {one_operation_instruction("query_preparation_frontier", "ram", entry,
+                                   operation(PcodeOpcode::copy, first, {storage("register", 0x08U, 8U)})),
+         one_operation_instruction("query_preparation_frontier", "ram", entry + 1U,
+                                   operation(PcodeOpcode::copy, second, {first})),
+         one_operation_instruction("query_preparation_frontier", "ram", entry + 2U,
+                                   operation(PcodeOpcode::copy, third, {second})),
+         one_operation_instruction("query_preparation_frontier", "ram", entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph);
+    const auto definition = std::ranges::find_if((*graph)->operations, [&](const auto& candidate) {
+        return candidate.low_pcode.output == std::optional<StorageLocation>{first};
+    });
+    ASSERT_NE(definition, (*graph)->operations.end());
+    ASSERT_TRUE(definition->output);
+
+    GlobalDfgValueFlowPageRequest request;
+    request.origin = GlobalDfgValueFlowOrigin{input.function.key, *definition->output,
+                                              (*graph)->graph_version, {{0U, 64U}}};
+    request.query_preparation_incomplete_reason = "call_target_expansion_limit";
+    request.limit = 1U;
+    request.work_items = 1U;
+    auto page = service.value_flow_page(request);
+    ASSERT_TRUE(page);
+    ASSERT_TRUE(page->next_cursor);
+    EXPECT_TRUE(page->incomplete);
+    EXPECT_EQ(page->incomplete_reason, "call_target_expansion_limit");
+
+    std::vector<GlobalDfgTraversalFrontier> frontiers = page->frontiers;
+    auto cursor = page->next_cursor;
+    std::size_t continuation_count{};
+    while (cursor && continuation_count++ < 16U) {
+        GlobalDfgValueFlowPageRequest continuation;
+        continuation.cursor = cursor;
+        continuation.limit = 1U;
+        continuation.work_items = 1U;
+        page = service.value_flow_page(continuation);
+        ASSERT_TRUE(page);
+        EXPECT_TRUE(page->incomplete) << page->incomplete_reason;
+        EXPECT_EQ(page->incomplete_reason, "call_target_expansion_limit");
+        frontiers.insert(frontiers.end(), page->frontiers.begin(), page->frontiers.end());
+        cursor = page->next_cursor;
+    }
+    EXPECT_FALSE(cursor) << "The small fixture must finish within its bounded page count";
+    EXPECT_EQ(std::ranges::count_if(frontiers, [](const auto& frontier) {
+        return frontier.reason == "call_target_expansion_limit" && frontier.node.has_value();
+    }), 1U);
+}
+
 /// Verifies a state-budget stop identifies the omitted value ranges and pages those frontiers without loss.
 /// The legacy incomplete reason remains available, while clients can inspect every retained stopping context.
 TEST(GlobalDfgValueFlowFrontier, StateBudgetReportsAndPagesExactPendingRanges) {
@@ -8264,6 +8346,73 @@ TEST(GlobalDfgValueFlowPage, BoundedCursorCacheExpiresLeastRecentlyUsedSession) 
     const auto expired_page = service.value_flow_page(expired_request);
     ASSERT_FALSE(expired_page);
     EXPECT_EQ(expired_page.error().code, DiagnosticCode::resource_unavailable);
+}
+
+/// Verifies abandoned slice and transparent value-flow cursors expire by idle time, even without cache pressure.
+TEST(GlobalDfgTraversalPage, IdleTimeoutReleasesAbandonedWorklists) {
+    constexpr std::uint64_t entry = 0x6930U;
+    const auto first = storage("unique", 0x20U, 8U);
+    const auto second = storage("unique", 0x28U, 8U);
+    const auto third = storage("unique", 0x30U, 8U);
+    auto input = function_input(
+        "idle_cursor_chain", "ram", entry,
+        {one_operation_instruction("idle_cursor_chain", "ram", entry,
+                                   operation(PcodeOpcode::copy, first, {storage("register", 0x08U, 8U)})),
+         one_operation_instruction("idle_cursor_chain", "ram", entry + 1U,
+                                   operation(PcodeOpcode::copy, second, {first})),
+         one_operation_instruction("idle_cursor_chain", "ram", entry + 2U,
+                                   operation(PcodeOpcode::copy, third, {second})),
+         one_operation_instruction("idle_cursor_chain", "ram", entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDfgServiceOptions options;
+    options.cursor_idle_timeout = std::chrono::milliseconds{1};
+    GlobalDataFlowService service{options};
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph);
+    const auto definition = std::ranges::find_if((*graph)->operations, [&](const auto& candidate) {
+        return candidate.low_pcode.output == std::optional<StorageLocation>{first};
+    });
+    ASSERT_NE(definition, (*graph)->operations.end());
+    ASSERT_TRUE(definition->output);
+
+    GlobalDfgSlicePageRequest slice_request;
+    slice_request.origin = GlobalDfgSliceOrigin{input.function.key, *definition->output, false,
+                                                (*graph)->graph_version};
+    slice_request.work_items = 1U;
+    const auto slice_page = service.slice_page(slice_request);
+    ASSERT_TRUE(slice_page);
+    ASSERT_TRUE(slice_page->next_cursor);
+
+    GlobalDfgValueFlowPageRequest value_flow_request;
+    value_flow_request.origin = GlobalDfgValueFlowOrigin{input.function.key, *definition->output,
+                                                         (*graph)->graph_version, {}};
+    value_flow_request.limit = 1U;
+    value_flow_request.work_items = 1U;
+    const auto value_flow_page = service.value_flow_page(value_flow_request);
+    ASSERT_TRUE(value_flow_page);
+    ASSERT_TRUE(value_flow_page->next_cursor);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds{20});
+
+    GlobalDfgValueFlowPageRequest expired_value_flow;
+    expired_value_flow.cursor = value_flow_page->next_cursor;
+    expired_value_flow.origin.reset();
+    expired_value_flow.limit = 1U;
+    const auto expired_value_flow_page = service.value_flow_page(expired_value_flow);
+    ASSERT_FALSE(expired_value_flow_page);
+    EXPECT_EQ(expired_value_flow_page.error().code, DiagnosticCode::resource_unavailable);
+    EXPECT_NE(expired_value_flow_page.error().message.find("expired"), std::string::npos);
+
+    GlobalDfgSlicePageRequest expired_slice;
+    expired_slice.cursor = slice_page->next_cursor;
+    expired_slice.origin.reset();
+    expired_slice.work_items = 1U;
+    const auto expired_slice_page = service.slice_page(expired_slice);
+    ASSERT_FALSE(expired_slice_page);
+    EXPECT_EQ(expired_slice_page.error().code, DiagnosticCode::resource_unavailable);
+    EXPECT_NE(expired_slice_page.error().message.find("expired"), std::string::npos);
 }
 
 /// Verifies clients can release a partially consumed page session and immediately discard its continuation.
@@ -8752,6 +8901,50 @@ TEST(GlobalDfgMemory, ExactDominatingStoreResolvesLoadContents) {
     ASSERT_NE(may_count, query_span->attributes.end());
     EXPECT_EQ(std::get<std::int64_t>(must_count->value), 1);
     EXPECT_EQ(std::get<std::int64_t>(may_count->value), 0);
+}
+
+/// Verifies an absolute address computed by constant-only P-code arithmetic stays an exact STORE target.
+/// The address is materialized in unique space, as typical lowered pointer arithmetic does before STORE.
+TEST(GlobalDfgMemory, ConstantDerivedAbsoluteStoreAddressResolvesExactLoad) {
+    constexpr std::uint64_t entry = 0x4a08U;
+    constexpr std::uint64_t memory_address = 0x5100U;
+    const auto computed_address = storage("unique", 0x18U, 8U);
+    const auto load_output = storage("unique", 0x20U, 4U);
+    auto input = function_input(
+        "constant_derived_memory", "ram", entry,
+        {one_operation_instruction("constant_derived_memory", "ram", entry,
+                                   operation(PcodeOpcode::int_add, computed_address,
+                                             {storage("const", memory_address, 8U), storage("const", 0x10U, 8U)})),
+         one_operation_instruction("constant_derived_memory", "ram", entry + 1U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), computed_address, storage("const", 0xdecafbadU, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("constant_derived_memory", "ram", entry + 2U,
+                                   operation(PcodeOpcode::load, load_output,
+                                             {storage("const", 1U), storage("const", memory_address + 0x10U, 8U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("constant_derived_memory", "ram", entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph);
+    const auto load = std::ranges::find_if((*graph)->operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(load, (*graph)->operations.end());
+
+    const auto contents = service.resolve_value_at(
+        input.function.key,
+        GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before, (*graph)->graph_version},
+        GlobalDfgLocation{storage("const", memory_address + 0x10U, 4U), true, AddressSpaceId{"ram"}});
+    ASSERT_TRUE(contents);
+    ASSERT_FALSE(contents->has_unresolved_remainder) << contents->incomplete_reason;
+    ASSERT_EQ(contents->alternatives.size(), 1U);
+    EXPECT_EQ(contents->alternatives.front().value.kind, GlobalDfgValueKind::constant);
+    EXPECT_EQ(contents->alternatives.front().value.constant_value, 0xdecafbadU);
+    EXPECT_EQ(contents->alternatives.front().certainty, GlobalDfgProofState::must);
 }
 
 /// Verifies overlapping unconditional STOREs compose an exact byte interval without inventing scalar endianness.
@@ -14929,6 +15122,55 @@ TEST(GlobalDfgInventory, BulkGraphLeaseCanUseAggregateTelemetry) {
     }
     EXPECT_EQ(lease_span_count(), before_aggregate_lease + 1)
         << "Standalone graph leases retain their detailed telemetry by default.";
+}
+
+/// Verifies a projection consumer can release the directory's cache ownership while its graph lease remains valid.
+/// The build-returned handle is released first so the directory cache is the only prior strong body owner.
+TEST(GlobalDfgInventory, ProjectionLeaseCanReleaseDirectoryCacheReference) {
+    telemetry::SpanCaptureScope spans;
+    GlobalDataFlowService service;
+    constexpr std::uint64_t entry = 0xB40380U;
+    const auto input = function_input(
+        "projection_transient_graph_lease", "ram", entry,
+        {one_operation_instruction("projection_transient_graph_lease", "ram", entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    std::uint64_t graph_version{};
+    {
+        const auto built = service.build_function(input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+        graph_version = (*built)->graph_version;
+    }
+    {
+        const auto lease = service.lease_local_graph(
+            input.function.key, graph_version,
+            GlobalDfgGraphLeasePolicy{.release_cached_body_after_acquire = true});
+        ASSERT_TRUE(lease) << (lease ? std::string{} : lease.error().message);
+        EXPECT_EQ((*lease)->function, input.function.key);
+        EXPECT_EQ((*lease)->graph_version, graph_version)
+            << "Releasing the cache reference must leave the exact leased revision alive.";
+    }
+
+    const auto captured_spans = spans.spans();
+    const auto lease_span = std::ranges::find(
+        captured_spans, "global_dfg.service.lease_local_graph", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(lease_span, captured_spans.end());
+    const auto attribute = [&](std::string_view key) {
+        return std::ranges::find(lease_span->attributes, key, &telemetry::Field::key);
+    };
+    const auto requested = attribute("recode.global_dfg.graph_body.release_cached_reference_requested");
+    ASSERT_NE(requested, lease_span->attributes.end());
+    ASSERT_NE(std::get_if<bool>(&requested->value), nullptr);
+    EXPECT_TRUE(*std::get_if<bool>(&requested->value));
+    const auto released = attribute("recode.global_dfg.graph_body.cached_reference_released");
+    ASSERT_NE(released, lease_span->attributes.end());
+    ASSERT_NE(std::get_if<bool>(&released->value), nullptr);
+    EXPECT_TRUE(*std::get_if<bool>(&released->value));
+    const auto resident_bytes = attribute("recode.global_dfg.graph_body.resident_bytes");
+    ASSERT_NE(resident_bytes, lease_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&resident_bytes->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&resident_bytes->value), 0)
+        << "The LRU should no longer retain the leased body, even though the current lease is still valid.";
 }
 
 /// Verifies bulk body-store I/O is summarized while standalone body-store queries retain per-record spans.

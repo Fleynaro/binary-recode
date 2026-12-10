@@ -36,7 +36,9 @@ set "TEST_FILTER=^recode_app_smoke$"
 set "GTEST_FILTER="
 set "RUN_TESTS=0"
 set "INCLUDE_STRESS_TESTS=0"
+set "RUN_DISABLED_GTESTS=0"
 set "PRESERVE_TESTS_ENABLED=0"
+set "RPC_TEST_BUILD_BACKEND_OPTION=ON"
 rem CMake build parallelism uses its native default; CTest defaults to 16 slots unless overridden.
 set "CMAKE_BUILD_PARALLEL_ARGUMENT=--parallel"
 if defined CMAKE_BUILD_PARALLEL_LEVEL set "CMAKE_BUILD_PARALLEL_ARGUMENT=--parallel %CMAKE_BUILD_PARALLEL_LEVEL%"
@@ -93,7 +95,14 @@ if /I "%MODE%"=="patch" (
 )
 if /I "%MODE%"=="rpc" (
     set "BUILD_TARGET=recode-backend recode-debugger-worker recode_runtime_rpc_tests"
-    set "TEST_FILTER=^(recode_runtime_rpc_tests(_shard_[1-3])?|recode_patch_sdk_tests|recode_patch_sdk_runtime_tests)$"
+    set "TEST_FILTER=^(recode_runtime_rpc_tests(_shard_[1-3])?|recode_runtime_rpc_(project_migration|listing_change_type|function_layout)_test|recode_runtime_rpc_program_analysis_(dfg|value_flow|callind|psm)_test|recode_patch_sdk_tests|recode_patch_sdk_runtime_tests)$"
+    goto mode_selected
+)
+if /I "%MODE%"=="rpc_tests" (
+    set "BUILD_TARGET=recode_runtime_rpc_tests"
+    set "TEST_FILTER=^(recode_runtime_rpc_tests(_shard_[1-3])?|recode_runtime_rpc_(project_migration|listing_change_type|function_layout)_test|recode_runtime_rpc_program_analysis_(dfg|value_flow|callind|psm)_test|recode_runtime_rpc_debugger_test)$"
+    set "RUN_TESTS=1"
+    set "RPC_TEST_BUILD_BACKEND_OPTION=OFF"
     goto mode_selected
 )
 if /I "%MODE%"=="rpc_compile" (
@@ -465,9 +474,26 @@ if defined GTEST_FILTER_SPECIFIED if "%GTEST_FILTER_SUPPORTED%"=="0" (
     echo ERROR: The selected mode does not run GoogleTest executables.
     exit /b 2
 )
+if "%RUN_DISABLED_GTESTS%"=="1" if "%RUN_TESTS%"=="0" (
+    echo ERROR: --run-disabled requires --test.
+    exit /b 2
+)
+if "%RUN_DISABLED_GTESTS%"=="1" if not defined GTEST_FILTER_SPECIFIED (
+    echo ERROR: --run-disabled requires an explicit --gtest_filter to keep the opt-in test run bounded.
+    exit /b 2
+)
+if "%RUN_DISABLED_GTESTS%"=="1" if /I not "%MODE%"=="class_recovery" (
+    echo ERROR: --run-disabled is currently supported only for the class_recovery mode.
+    exit /b 2
+)
+if "%RUN_DISABLED_GTESTS%"=="1" if "%PROFILE_TESTS%"=="1" (
+    echo ERROR: --run-disabled cannot be combined with --profile.
+    exit /b 2
+)
 if defined GTEST_FILTER_SPECIFIED (
     if "%FULL_BUILD%"=="1" set "TEST_FILTER=^.*_tests$"
-    if /I "%MODE%"=="rpc" set "TEST_FILTER=^(recode_runtime_rpc_tests(_shard_[1-3])?|recode_runtime_rpc_debugger_test|recode_patch_sdk_tests|recode_patch_sdk_runtime_tests)$"
+    if /I "%MODE%"=="rpc" set "TEST_FILTER=^(recode_runtime_rpc_tests(_shard_[1-3])?|recode_runtime_rpc_(project_migration|listing_change_type|function_layout)_test|recode_runtime_rpc_program_analysis_(dfg|value_flow|callind|psm)_test|recode_runtime_rpc_debugger_test|recode_patch_sdk_tests|recode_patch_sdk_runtime_tests)$"
+    if /I "%MODE%"=="rpc_tests" set "TEST_FILTER=^(recode_runtime_rpc_tests(_shard_[1-3])?|recode_runtime_rpc_(project_migration|listing_change_type|function_layout)_test|recode_runtime_rpc_program_analysis_(dfg|value_flow|callind|psm)_test|recode_runtime_rpc_debugger_test)$"
     if /I "%MODE%"=="decompiler" set "TEST_FILTER=^(decompiler_tests|native_paramstore_tests|native_circlerange_tests|native_funcproto_tests|decompiler_architecture_tests|metadata_provider_tests)$"
     if /I "%MODE%"=="class_recovery" set "TEST_FILTER=^(class_recovery_tests|class_recovery_loader_identity_tests)$"
     if /I "%MODE%"=="class_recovery_spill" set "TEST_FILTER=^class_recovery_query_index_spill_tests$"
@@ -609,6 +635,9 @@ if /I not "%CACHED_SNAPSHOT_MODE%"=="%SNAPSHOT_MODE%" set "NEEDS_CMAKE_CONFIGURE
 set "CACHED_STRESS_TESTS_OPTION="
 if exist "%BUILD_DIR%\CMakeCache.txt" for /f "tokens=1,* delims==" %%A in ('findstr /B /C:"RECODE_ENABLE_STRESS_TESTS:BOOL=" "%BUILD_DIR%\CMakeCache.txt"') do set "CACHED_STRESS_TESTS_OPTION=%%B"
 if /I not "%CACHED_STRESS_TESTS_OPTION%"=="%RECODE_STRESS_TESTS_OPTION%" set "NEEDS_CMAKE_CONFIGURE=1"
+set "CACHED_RPC_TEST_BUILD_BACKEND_OPTION="
+if exist "%BUILD_DIR%\CMakeCache.txt" for /f "tokens=1,* delims==" %%A in ('findstr /B /C:"RECODE_RPC_TEST_BUILD_BACKEND:BOOL=" "%BUILD_DIR%\CMakeCache.txt"') do set "CACHED_RPC_TEST_BUILD_BACKEND_OPTION=%%B"
+if /I not "%CACHED_RPC_TEST_BUILD_BACKEND_OPTION%"=="%RPC_TEST_BUILD_BACKEND_OPTION%" set "NEEDS_CMAKE_CONFIGURE=1"
 
 if "%NEEDS_CMAKE_CONFIGURE%"=="1" (
     echo CMake build configuration: %BUILD_CONFIG%
@@ -618,6 +647,7 @@ if "%NEEDS_CMAKE_CONFIGURE%"=="1" (
         -DCMAKE_BUILD_TYPE=%BUILD_CONFIG% ^
         -DBUILD_TESTING=%BUILD_TESTING_VALUE% ^
         -DRECODE_ENABLE_STRESS_TESTS=%RECODE_STRESS_TESTS_OPTION% ^
+        -DRECODE_RPC_TEST_BUILD_BACKEND=%RPC_TEST_BUILD_BACKEND_OPTION% ^
         -DRECODE_TEST_SNAPSHOT_MODE=%SNAPSHOT_MODE% ^
         -DRECODE_ENABLE_VTUNE_PROFILING=%PROFILE_CMAKE_OPTION% ^
         "-DRECODE_VTUNE_PROFILE_MODE=%MODE%" ^
@@ -641,14 +671,47 @@ if "%RUN_TESTS%"=="1" if "%FULL_BUILD%"=="1" (
     if errorlevel 1 exit /b 1
 )
 
+if "%RUN_DISABLED_GTESTS%"=="1" set "DISABLED_GTEST_OUTPUT=%TEMP%\recode-disabled-gtest-%RANDOM%-%RANDOM%-%RANDOM%.log"
+
 if "%RUN_TESTS%"=="1" (
-    if "%PROFILE_TESTS%"=="1" (
-        "%CMAKE_EXE%" --build "%BUILD_DIR%" --target recode_profile_tests
+    if "%RUN_DISABLED_GTESTS%"=="1" (
+        if not exist "%BUILD_DIR%\services\class-recovery\tests\class_recovery_tests.exe" (
+            echo ERROR: Class Recovery test executable not found under "%BUILD_DIR%\services\class-recovery\tests".
+            exit /b 1
+        )
+        if exist "%DISABLED_GTEST_OUTPUT%" (
+            echo ERROR: Temporary disabled-test output path already exists; refusing to overwrite it.
+            exit /b 1
+        )
+        echo Running opt-in disabled GoogleTest filter directly: %GTEST_FILTER%
+        "%BUILD_DIR%\services\class-recovery\tests\class_recovery_tests.exe" --gtest_also_run_disabled_tests --gtest_fail_if_no_test_selected "--gtest_filter=%GTEST_FILTER%" > "%DISABLED_GTEST_OUTPUT%" 2>&1
+        if errorlevel 1 (
+            type "%DISABLED_GTEST_OUTPUT%"
+            echo ERROR: The selected disabled GoogleTest process failed or selected no test case.
+            del /q "%DISABLED_GTEST_OUTPUT%"
+            exit /b 1
+        )
+        type "%DISABLED_GTEST_OUTPUT%"
+        rem Require a real run event as a second empty-selection guard if a different GoogleTest build exits zero here.
+        findstr /L /C:"[ RUN " "%DISABLED_GTEST_OUTPUT%" >nul
+        if errorlevel 1 (
+            del /q "%DISABLED_GTEST_OUTPUT%"
+            echo ERROR: GoogleTest selected no test cases for the disabled-test filter.
+            exit /b 1
+        )
+        del /q "%DISABLED_GTEST_OUTPUT%"
+        rem Disabled cases are absent from CTest's discovered list. Still validate loader identity and reports without
+        rem rerunning the aggregate GoogleTest executable through CTest.
+        "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 ctest --test-dir "%BUILD_DIR%" -R "^(class_recovery_loader_identity_tests|class_recovery_mermaid_validation)$"
     ) else (
-        if "%FULL_BUILD%"=="1" (
-            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" %CTEST_PARALLEL_ARGUMENT%
+        if "%PROFILE_TESTS%"=="1" (
+            "%CMAKE_EXE%" --build "%BUILD_DIR%" --target recode_profile_tests
         ) else (
-            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" -R "%TEST_FILTER%" %CTEST_PARALLEL_ARGUMENT%
+            if "%FULL_BUILD%"=="1" (
+                "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" %CTEST_PARALLEL_ARGUMENT%
+            ) else (
+                "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" -R "%TEST_FILTER%" %CTEST_PARALLEL_ARGUMENT%
+            )
         )
     )
     if errorlevel 1 exit /b 1
@@ -694,6 +757,14 @@ if exist "%BUILD_DIR%\abseil_dll.dll" (
     )
 )
 if not defined RECODE_SOURCE_ROOT exit /b 0
+for %%I in ("%BUILD_DIR%") do set "BUILD_DIR_FULL=%%~fI"
+for %%I in ("%RECODE_SOURCE_ROOT%\build") do set "PUBLISH_DIR_FULL=%%~fI"
+rem Custom build directories are isolated validation/build outputs and must not disturb a running published backend.
+rem The short-path workflow is the exception: it builds in a temporary directory and publishes into the checkout build.
+if /I not "%BUILD_DIR_FULL%"=="%PUBLISH_DIR_FULL%" if not defined RECODE_BUILD_SHORT_PATH (
+    echo Isolated build directory "%BUILD_DIR_FULL%"; leaving shared backend publication untouched.
+    exit /b 0
+)
 if exist "%RECODE_SOURCE_ROOT%\build\recode-backend.exe" del /q /f "%RECODE_SOURCE_ROOT%\build\recode-backend.exe"
 for %%D in (sqlite3.dll pugixml.dll zd.dll TTDReplay.dll TTDReplayCPU.dll recode-debugger-worker.exe) do if exist "%RECODE_SOURCE_ROOT%\build\%%D" del /q /f "%RECODE_SOURCE_ROOT%\build\%%D"
 if exist "%RECODE_SOURCE_ROOT%\build\abseil_dll.dll" (
@@ -722,6 +793,10 @@ for %%I in ("%BUILD_DIR%") do set "BUILD_DIR_FULL=%%~fI"
 for %%I in ("%RECODE_SOURCE_ROOT%\build") do set "PUBLISH_DIR_FULL=%%~fI"
 if /I "%BUILD_DIR_FULL%"=="%PUBLISH_DIR_FULL%" (
     echo RPC backend is already in its publication directory: "%PUBLISH_DIR_FULL%"
+    exit /b 0
+)
+if not defined RECODE_BUILD_SHORT_PATH (
+    echo Isolated RPC build completed in "%BUILD_DIR_FULL%"; shared backend publication was left untouched.
     exit /b 0
 )
 if not exist "%PUBLISH_DIR_FULL%" mkdir "%PUBLISH_DIR_FULL%"
@@ -853,13 +928,14 @@ if /I "%BUILD_ARGUMENT:~0,15%"=="--snapshot-mode" (
 )
 if /I "%~1"=="--test" set "RUN_TESTS=1"
 if /I "%~1"=="--include-stress-tests" set "INCLUDE_STRESS_TESTS=1"
+if /I "%~1"=="--run-disabled" set "RUN_DISABLED_GTESTS=1"
 if /I "%~1"=="--profile" set "PROFILE_TESTS=1"
 if /I "%~1"=="--clean" set "CLEAN_BUILD=1"
 call :parse_gtest_filter_option "%~1" "%~2"
 exit /b 0
 
 :usage
-echo Usage: build.bat [mode] [--config=Debug^|Release^|RelWithDebInfo^|MinSizeRel] [--test] [--include-stress-tests] [--snapshot-mode=verify^|rewrite] [--clean] [--profile] [--gtest_filter=PATTERN]
+echo Usage: build.bat [mode] [--config=Debug^|Release^|RelWithDebInfo^|MinSizeRel] [--test] [--include-stress-tests] [--run-disabled] [--snapshot-mode=verify^|rewrite] [--clean] [--profile] [--gtest_filter=PATTERN]
 echo.
 echo Default mode: all. The build directory is preserved for fast incremental builds.
 echo Default configuration: RelWithDebInfo. It uses optimized code and keeps debug information.
@@ -868,9 +944,11 @@ echo Tests are disabled by default; add --test to run the selected registered te
 echo Markdown snapshots default to verify mode; use --snapshot-mode=rewrite with --test to update reviewed baselines.
 echo Use a module mode to build only that module.
 echo Use rpc_compile to build only the RPC library while keeping test targets configured for later focused checks.
+echo Use rpc_tests to build and run RPC tests without relinking the backend executable; process-launch tests need an existing backend.
 echo Use analyzer_cli --start followed by analyzer CLI arguments to build and launch the analyzer benchmark tool.
 echo Use all to build every target; add --test to run every registered test.
 echo Scale and stress GoogleTests are filtered from CTest by default; add --include-stress-tests with --test to run them.
+echo For one disabled Class Recovery case, use --run-disabled with --test and an explicit --gtest_filter.
 echo Use --clean only when a clean rebuild is required.
 echo Combine --test and --profile to run the selected tests under Intel VTune Profiler and export a hotspots CSV under build\vtune.
 echo Add --gtest_filter=PATTERN to restrict GoogleTest cases; it also applies during profiled runs.

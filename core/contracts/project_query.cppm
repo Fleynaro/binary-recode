@@ -478,6 +478,68 @@ struct ProjectModelInstructionCursorPage final {
     bool has_more{};
 };
 
+/// Requests a keyset page of instructions confined to one normalized function-body range set.
+struct ProjectModelInstructionRangeCursorPageRequest final {
+    /// Exact normalized body ranges; one query must never scan instructions outside this set.
+    AddressRangeSet ranges;
+    /// Exclusive continuation key returned by the preceding page, if any.
+    std::optional<ProjectModelAddressCursor> cursor;
+    /// Maximum instruction rows returned; must be from one through the shared project-model page limit.
+    std::size_t limit{};
+};
+
+/// Holds one bounded function-body instruction page and its durable event sequences.
+struct ProjectModelInstructionRangeCursorPage final {
+    /// At most `limit` direct instruction snapshots within the requested body ranges.
+    std::vector<Instruction> instructions;
+    /// Durable event sequence aligned with `instructions`.
+    std::vector<std::uint64_t> row_sequences;
+    /// Processor context carried by the winning Listing publication, aligned with `instructions`.
+    /// Direct event rows have an empty context because that event family does not persist decode context.
+    std::vector<ProcessorContext> processor_contexts;
+    /// Exclusive continuation key for the final returned row, absent when the page is empty.
+    std::optional<ProjectModelAddressCursor> next_cursor;
+    /// True only when another matching instruction exists after this page.
+    bool has_more{};
+};
+
+/// Validates one bounded function-body instruction cursor page.
+[[nodiscard]] inline Result<void> validate_project_model_instruction_range_cursor_page(
+    const ProjectModelInstructionRangeCursorPage& page,
+    const ProjectModelInstructionRangeCursorPageRequest& request) {
+    if (request.ranges.empty() || request.ranges.ranges().size() > maximum_project_model_partition_rows ||
+        request.limit == 0U || request.limit > maximum_project_model_enumeration_page_size ||
+        (request.cursor && (request.cursor->address.space.empty() || request.cursor->entity_id.empty() ||
+                            request.cursor->entity_id.size() > 4096U ||
+                            !request.ranges.contains(request.cursor->address))))
+        return std::unexpected(Error::make(
+            DiagnosticCode::invalid_argument,
+            "Project-model function-body instruction cursor request is outside its supported bounds"));
+    if (page.instructions.size() > request.limit || page.row_sequences.size() != page.instructions.size() ||
+        page.processor_contexts.size() != page.instructions.size() ||
+        (page.has_more && page.instructions.size() != request.limit) ||
+        (page.instructions.empty() != !page.next_cursor))
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model function-body cursor page has invalid row coverage"));
+
+    std::optional<ProjectModelAddressCursor> previous = request.cursor;
+    for (const auto& instruction : page.instructions) {
+        ProjectModelAddressCursor current{instruction.key.address, instruction.key.entity.value()};
+        if (current.address.space.empty() || current.entity_id.empty() ||
+            current.entity_id.size() > 4096U || !request.ranges.contains(current.address) ||
+            (previous && !(previous->address < current.address ||
+                           (previous->address == current.address && previous->entity_id < current.entity_id))))
+            return std::unexpected(Error::make(
+                DiagnosticCode::event_corrupt,
+                "Project-model function-body instruction cursor contains an unordered or out-of-body row"));
+        previous = std::move(current);
+    }
+    if (previous && page.next_cursor != previous)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model function-body instruction cursor has an invalid continuation"));
+    return {};
+}
+
 /// Identifies one function row in the global SQLite order `(address_space, entry_address, function_id)`.
 struct ProjectModelFunctionCursor final {
     /// Canonical address-space name used by the persisted composite function index.
@@ -2440,6 +2502,18 @@ public:
     /// It returns one copied instruction per projected address contained by the normalized ranges.
     /// @param ranges Address ranges that bound the operation.
     [[nodiscard]] virtual std::vector<Instruction> instructions_in(const AddressRangeSet& ranges) const = 0;
+
+    /// Returns one keyset page of instructions from exact function-body ranges without materializing the full body.
+    /// @param request Normalized body ranges, exclusive continuation, and bounded page size.
+    /// @return One exact instruction page with durable row sequences and a continuation when more rows remain.
+    /// @note File-backed providers must use address-index range predicates and a keyset cursor, not OFFSET paging.
+    [[nodiscard]] virtual Result<ProjectModelInstructionRangeCursorPage>
+    instructions_in_cursor_page(const ProjectModelInstructionRangeCursorPageRequest& request) const {
+        static_cast<void>(request);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot keyset-page instructions from exact address ranges"));
+    }
 
     /// Returns all current data objects.
     [[nodiscard]] virtual std::vector<DataObject> data_objects() const = 0;

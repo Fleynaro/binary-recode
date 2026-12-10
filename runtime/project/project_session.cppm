@@ -30,6 +30,7 @@ import recode.runtime.workers.task;
 import recode.observability.telemetry;
 import recode.service.decompiler;
 import recode.service.pe_loader;
+import pe_loader;
 import recode.service.sleigh;
 import recode.service.analyzers.entry_materialization;
 import recode.runtime.project.config;
@@ -37,11 +38,26 @@ import recode.runtime.project.state;
 import recode.runtime.project.loading.primary_binary_loader;
 import recode.runtime.project.analysis.coordinator;
 import recode.runtime.project.analysis.legacy_analysis_adapter;
+import recode.runtime.program_analysis.object_body_store;
+import recode.runtime.program_analysis.analysis_catalog;
+import recode.runtime.program_analysis.source_provider;
+import recode.runtime.program_analysis.graph_page_codec;
+import recode.runtime.program_analysis.graph_page_store;
+import recode.runtime.program_analysis.graph_repository;
+import recode.runtime.program_analysis.machine_data_provider;
+import recode.runtime.program_analysis.process_memory_sampler;
+import recode.runtime.program_analysis.psm_build_admission;
+import recode.runtime.program_analysis.source_identity;
 import recode.runtime.task_queue.sqlite_store;
 import recode.runtime.task_queue.dispatcher;
 import recode.runtime.decompilation_index.index;
 import recode.runtime.decompilation_index.snapshot;
 import recode.core.digest;
+import recode.core.contracts.global_dfg;
+import recode.service.global_dfg;
+import recode.service.class_recovery;
+import recode.service.class_recovery.source_manifest;
+import recode.service.class_recovery.snapshot_store;
 
 namespace project_session_detail {
 
@@ -49,6 +65,20 @@ namespace core = recode::core;
 namespace storage = recode::runtime::storage;
 namespace task_queue = recode::runtime::task_queue;
 namespace telemetry = recode::observability::telemetry;
+
+/// Captures the source/profile identity and exact default ABI semantics used by one project DFG generation.
+struct GlobalDfgRuntimeSourceProfile final {
+    /// Stable source dependencies that fence local graph reuse and generation publication.
+    recode::runtime::program_analysis::GlobalDfgSourceProfileInput identity;
+    /// Resolved convention passed to Global DFG, hashed into `identity` when present.
+    std::optional<core::AbiCallingConventionProfile> default_calling_convention_profile;
+    /// Resolved language identity used to select architecture-specific ABI behavior.
+    std::string language_id;
+    /// Primary artifact format used to decide whether the default ABI is supported.
+    std::string artifact_format;
+    /// Compiler specification identity associated with the resolved ABI profile.
+    std::string compiler_spec_id;
+};
 
 /// Whitelists event families that leave function identity and input snapshots unchanged.
 /// Function, instruction, memory, object, analysis, and migration events deliberately require backfill.
@@ -1416,6 +1446,157 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
     return R"({"scope":"all_functions"})";
 }
 
+/// Records one restartable DFG inventory checkpoint; PSM fixed-point state is deliberately not implied here.
+struct ProgramSemanticsBuildTask final {
+    std::uint64_t project_revision{};
+    std::optional<core::contracts::ProjectModelFunctionCursor> cursor;
+    std::optional<std::string> membership_cursor;
+    std::string stage{"build_dfg"};
+    std::string generation_id;
+    bool include_psm{};
+};
+
+/// Serializes one bounded source cursor for the durable DFG-only build step.
+[[nodiscard]] std::string serialize_program_semantics_build_task(const ProgramSemanticsBuildTask& task) {
+    nlohmann::json cursor = nullptr;
+    if (task.cursor)
+        cursor = {{"addressSpace", task.cursor->address_space}, {"entryOffset", task.cursor->entry_offset},
+                  {"functionId", task.cursor->function_id}};
+    nlohmann::json membership_cursor = nullptr;
+    if (task.membership_cursor)
+        membership_cursor = *task.membership_cursor;
+    return nlohmann::json{{"schemaVersion", 1}, {"product", task.include_psm ? "dfg_psm" : "dfg"},
+                          {"stage", task.stage},
+                          {"projectRevision", task.project_revision}, {"cursor", std::move(cursor)},
+                          {"membershipCursor", std::move(membership_cursor)},
+                          {"generationId", task.generation_id.empty() ? nlohmann::json(nullptr)
+                                                                        : nlohmann::json(task.generation_id)}}
+        .dump();
+}
+
+/// Parses and bounds the durable inventory cursor before it is used against the project query.
+[[nodiscard]] std::optional<ProgramSemanticsBuildTask>
+parse_program_semantics_build_task(std::string_view payload_json) {
+    const auto is_nonnegative_integer = [](const nlohmann::json& value) {
+        if (value.is_number_unsigned())
+            return true;
+        return value.is_number_integer() && value.get<std::int64_t>() >= 0;
+    };
+    const auto json = nlohmann::json::parse(payload_json, nullptr, false);
+    if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
+        !is_nonnegative_integer(json["schemaVersion"]) || json["schemaVersion"].get<int>() != 1 ||
+        !json.contains("product") || !json["product"].is_string() ||
+        (json["product"].get<std::string>() != "dfg" && json["product"].get<std::string>() != "dfg_psm") ||
+        !json.contains("stage") || !json["stage"].is_string() ||
+        (json["stage"].get<std::string>() != "build_dfg" &&
+         json["stage"].get<std::string>() != "reconcile_graph_revisions" &&
+         json["stage"].get<std::string>() != "restore_dfg_for_psm" &&
+         json["stage"].get<std::string>() != "build_psm") ||
+        !json.contains("projectRevision") || !is_nonnegative_integer(json["projectRevision"]) ||
+        !json.contains("cursor") || !json.contains("membershipCursor") ||
+        (!json["membershipCursor"].is_null() && !json["membershipCursor"].is_string()) ||
+        !json.contains("generationId") ||
+        (!json["generationId"].is_null() && !json["generationId"].is_string()))
+        return std::nullopt;
+    ProgramSemanticsBuildTask task;
+    task.stage = json["stage"].get<std::string>();
+    task.include_psm = json["product"].get<std::string>() == "dfg_psm";
+    task.project_revision = json["projectRevision"].get<std::uint64_t>();
+    if (json["generationId"].is_string()) {
+        task.generation_id = json["generationId"].get<std::string>();
+        if (task.generation_id.empty() || task.generation_id.size() > 256U)
+            return std::nullopt;
+    }
+    const bool psm_stage = task.stage == "restore_dfg_for_psm" || task.stage == "build_psm";
+    if ((psm_stage && !task.include_psm) ||
+        (task.stage != "build_dfg" && task.generation_id.empty()))
+        return std::nullopt;
+    if (json["membershipCursor"].is_string()) {
+        task.membership_cursor = json["membershipCursor"].get<std::string>();
+        if (task.membership_cursor->empty() || task.membership_cursor->size() > 16U * 1024U)
+            return std::nullopt;
+    }
+    if (json["cursor"].is_null())
+        return task;
+    const auto& cursor = json["cursor"];
+    if (!cursor.is_object() || !cursor.contains("addressSpace") || !cursor["addressSpace"].is_string() ||
+        !cursor.contains("entryOffset") || !is_nonnegative_integer(cursor["entryOffset"]) ||
+        !cursor.contains("functionId") || !cursor["functionId"].is_string())
+        return std::nullopt;
+    const auto address_space = cursor["addressSpace"].get<std::string>();
+    const auto function_id = cursor["functionId"].get<std::string>();
+    if (address_space.empty() || address_space.size() > 4096U || function_id.empty() || function_id.size() > 4096U)
+        return std::nullopt;
+    task.cursor = core::contracts::ProjectModelFunctionCursor{
+        address_space, cursor["entryOffset"].get<std::uint64_t>(), function_id};
+    return task;
+}
+
+/// Records bounded progress through retired bundle rows and historical publication-order candidates.
+struct ProgramAnalysisGcTask final {
+    std::uint64_t after_retirement_id{};
+    std::uint64_t after_publication_order{};
+    std::string after_snapshot_locator;
+};
+
+/// Serializes only keyset cursors; product reachability and deletion phase remain durable in the analysis catalog.
+[[nodiscard]] std::string serialize_program_analysis_gc_task(const ProgramAnalysisGcTask& task) {
+    return nlohmann::json{{"schemaVersion", 1}, {"afterRetirementId", task.after_retirement_id},
+                          {"afterPublicationOrder", task.after_publication_order},
+                          {"afterSnapshotLocator", task.after_snapshot_locator}}
+        .dump();
+}
+
+/// Parses nonnegative SQLite-safe GC cursors without retaining any project inventory in the queue payload.
+[[nodiscard]] std::optional<ProgramAnalysisGcTask> parse_program_analysis_gc_task(std::string_view payload_json) {
+    const auto is_nonnegative_integer = [](const nlohmann::json& value) {
+        return value.is_number_unsigned() ||
+               (value.is_number_integer() && value.get<std::int64_t>() >= 0);
+    };
+    const auto json = nlohmann::json::parse(payload_json, nullptr, false);
+    if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
+        !is_nonnegative_integer(json["schemaVersion"]) || json["schemaVersion"].get<int>() != 1 ||
+        !json.contains("afterRetirementId") || !is_nonnegative_integer(json["afterRetirementId"]) ||
+        !json.contains("afterPublicationOrder") || !is_nonnegative_integer(json["afterPublicationOrder"]))
+        return std::nullopt;
+    ProgramAnalysisGcTask task{json["afterRetirementId"].get<std::uint64_t>(),
+                               json["afterPublicationOrder"].get<std::uint64_t>(), {}};
+    if (json.contains("afterSnapshotLocator")) {
+        if (!json["afterSnapshotLocator"].is_string())
+            return std::nullopt;
+        task.after_snapshot_locator = json["afterSnapshotLocator"].get<std::string>();
+        if (task.after_snapshot_locator.size() > 128U)
+            return std::nullopt;
+    }
+    constexpr auto maximum_sqlite_integer = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    if (task.after_retirement_id > maximum_sqlite_integer || task.after_publication_order > maximum_sqlite_integer)
+        return std::nullopt;
+    return task;
+}
+
+/// The current integration stage deliberately requests a DFG-only bundle and keeps the identity stable per product.
+[[nodiscard]] std::string serialize_program_semantics_build_parameters(bool include_psm = false) {
+    return include_psm ? R"({"schemaVersion":1,"products":["global_dfg","program_semantic_model"]})"
+                       : R"({"schemaVersion":1,"products":["global_dfg"]})";
+}
+
+/// Formats the generation-membership key shared with the immutable function-body catalog.
+[[nodiscard]] std::string program_function_key(const core::FunctionKey& function) {
+    return function.entity.value() + "@" + function.entry.space.name() + ":" +
+           std::to_string(function.entry.offset);
+}
+
+/// Reduces expected per-function source limits to stable frontier reasons without persisting diagnostics or paths.
+[[nodiscard]] std::optional<std::string_view> program_analysis_frontier_reason(const core::Error& error) noexcept {
+    switch (error.code) {
+    case core::DiagnosticCode::invalid_argument: return "function_input_invalid";
+    case core::DiagnosticCode::resource_unavailable: return "function_input_unavailable_or_over_budget";
+    case core::DiagnosticCode::resource_mismatch: return "function_source_identity_mismatch";
+    case core::DiagnosticCode::unsupported: return "function_input_unsupported";
+    default: return std::nullopt;
+    }
+}
+
 /// Gives each distinct impact generation its own stable task identity while coalescing exact duplicate admissions.
 [[nodiscard]] std::string serialize_source_refresh_impact_parameters(std::string_view generation) {
     return nlohmann::json{{"generation", generation}, {"scope", "impact"}}.dump();
@@ -2350,6 +2531,54 @@ public:
             return fail_open("sqlite_open", opened.error());
         }
         sqlite_span.result("opened");
+        // Analysis catalog initialization is intentionally O(1): it creates only a namespaced table and never
+        // enumerates project functions during open. Failure leaves the project usable and is exposed when analysis is
+        // requested, rather than blocking the interactive project lifecycle.
+        std::shared_ptr<program_analysis::ObjectStoreGlobalDfgFunctionBodyStore> global_dfg_body_store;
+        std::shared_ptr<program_analysis::ProgramAnalysisCatalog> program_analysis_catalog;
+        const auto analysis_catalog_connection = projection_store->open_auxiliary_connection();
+        if (!analysis_catalog_connection) {
+            telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                      "global_dfg_body_catalog_open", analysis_catalog_connection.error());
+        } else {
+            const auto opened_body_store = program_analysis::ObjectStoreGlobalDfgFunctionBodyStore::open(
+                *object_store, *analysis_catalog_connection);
+            if (!opened_body_store) {
+                telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                          "global_dfg_body_catalog_initialize", opened_body_store.error());
+            } else {
+                global_dfg_body_store = *opened_body_store;
+            }
+        }
+        const auto analysis_generation_connection = projection_store->open_auxiliary_connection();
+        if (!analysis_generation_connection) {
+            telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                      "dfg_generation_catalog_open", analysis_generation_connection.error());
+        } else {
+            const auto opened_catalog = program_analysis::ProgramAnalysisCatalog::open(
+                *analysis_generation_connection, config.id.value());
+            if (!opened_catalog) {
+                telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                          "dfg_generation_catalog_initialize", opened_catalog.error());
+            } else {
+                program_analysis_catalog = *opened_catalog;
+            }
+        }
+        std::shared_ptr<program_analysis::ObjectStoreDfgGraphPageStore> global_dfg_graph_page_store;
+        const auto graph_page_connection = projection_store->open_auxiliary_connection();
+        if (!graph_page_connection) {
+            telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                      "global_dfg_graph_page_store_open", graph_page_connection.error());
+        } else {
+            const auto opened_pages = program_analysis::ObjectStoreDfgGraphPageStore::open(
+                *object_store, *graph_page_connection);
+            if (!opened_pages) {
+                telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                          "global_dfg_graph_page_store_initialize", opened_pages.error());
+            } else {
+                global_dfg_graph_page_store = *opened_pages;
+            }
+        }
         telemetry::Span event_log_span{"project.open.event_log", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "project"};
         event_store::AppendOnlyLogOptions event_log_options;
@@ -2426,7 +2655,9 @@ public:
         auto session = std::shared_ptr<ProjectSession>(
             new ProjectSession(std::move(config), std::move(workers), std::move(bus), std::move(*log),
                                std::move(*object_store), std::move(projection_store), std::move(projection),
-                               std::move(*runtime_queue), std::move(*dependency_index)));
+                               std::move(*runtime_queue), std::move(*dependency_index),
+                               std::move(global_dfg_body_store), std::move(program_analysis_catalog),
+                               std::move(global_dfg_graph_page_store)));
         if (const auto registered = session->task_queue_->register_session(session->runtime_session_id_); !registered)
             return fail_open("runtime_task_queue_session_register", registered.error());
         std::weak_ptr<ProjectSession> weak_session = session;
@@ -2460,7 +2691,7 @@ public:
                                                              error.what()));
                 } catch (...) {
                     return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::resource_unavailable,
+                        core::DiagnosticCode::resource_limit_exceeded,
                         "Runtime worker failed while executing durable work"));
                 }
             });
@@ -2534,6 +2765,12 @@ public:
             if (const auto committed = session->commit(std::span{&created, 1}, std::nullopt); !committed)
                 return fail_open("create_initial_project_event", committed.error());
         }
+        // Project open performs only the two indexed one-row probes; the durable task owns every cleanup mutation.
+        // A catalog probe failure is diagnostic and must not make an otherwise usable project unavailable.
+        const auto scheduled_analysis_gc = session->enqueue_program_analysis_gc_if_needed();
+        if (!scheduled_analysis_gc)
+            telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                      "schedule_retired_analysis_cleanup", scheduled_analysis_gc.error());
         if (const auto subscribed = session->subscribe_to_automatic_analysis(); !subscribed)
             return fail_open("analysis_trigger_subscription", subscribed.error());
         if (!session->config_.defer_task_dispatch_until_callbacks_registered) {
@@ -2584,6 +2821,12 @@ public:
             // A copied in-flight callback may outlive unsubscribe, so stop its mailbox before removing the observer.
             std::scoped_lock trigger_lock(automatic_analysis_mutex_);
             automatic_analysis_stopping_ = true;
+        }
+        {
+            // A copied source callback may outlive unsubscribe; stop the analysis-refresh mailbox at the same boundary.
+            std::scoped_lock refresh_lock(program_analysis_refresh_mutex_);
+            program_analysis_source_stopping_ = true;
+            program_analysis_refresh_pending_ = false;
         }
         if (automatic_analysis_subscription_) {
             bus_->unsubscribe(*automatic_analysis_subscription_);
@@ -2757,6 +3000,614 @@ public:
     /// Returns the current revision-stamped project query.
     [[nodiscard]] std::shared_ptr<const core::contracts::IProjectQuery> query() const noexcept {
         return projection_;
+    }
+
+    /// Reads the active DFG-only generation through its singleton SQLite pointer lookup.
+    /// @return No value before the first successful publication, otherwise the immutable generation and coverage.
+    [[nodiscard]] core::Result<std::optional<program_analysis::ActiveDfgGeneration>>
+    active_global_dfg_generation() const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->active_dfg_generation();
+    }
+
+    /// Reads the active PSM snapshot metadata through its indexed singleton pointer lookup.
+    [[nodiscard]] core::Result<std::optional<program_analysis::ActivePsmGeneration>>
+    active_program_semantic_model_generation() const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->active_psm_generation();
+    }
+
+    /// Reads one bounded PSM group page through the durable function-to-group posting index.
+    [[nodiscard]] core::Result<program_analysis::PsmFunctionGroupIndexPage>
+    program_semantic_model_function_groups(std::string_view generation_id, std::string_view function_key,
+                                          std::optional<std::uint32_t> after_group_id,
+                                          std::uint32_t limit) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->psm_function_group_index_page(
+            generation_id, function_key, after_group_id, limit);
+    }
+
+    /// Resolves one generation-pinned graph node to its bounded contextual PSM object-group views.
+    [[nodiscard]] core::Result<program_analysis::PsmNodeViewIndexPage> program_semantic_model_node_views(
+        std::string_view generation_id, std::string_view function_key, std::string_view node_kind,
+        std::uint64_t local_id, std::optional<std::uint32_t> after_group_id, std::uint32_t limit) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->psm_node_view_index_page(
+            generation_id, function_key, node_kind, local_id, after_group_id, limit);
+    }
+
+    /// Reads one bounded PSM field-evidence page for a single semantic object group.
+    [[nodiscard]] core::Result<program_analysis::PsmFieldIndexPage>
+    program_semantic_model_group_fields(std::string_view generation_id, std::uint32_t group_id,
+                                        std::optional<std::uint32_t> after_field_index,
+                                        std::uint32_t limit) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->psm_group_field_index_page(
+            generation_id, group_id, after_field_index, limit);
+    }
+
+    /// Reads machine field evidence by a stable Low P-code operation or value anchor.
+    [[nodiscard]] core::Result<program_analysis::PsmFieldAnchorIndexPage>
+    program_semantic_model_field_evidence(std::string_view generation_id,
+                                           program_analysis::PsmFieldAnchorKind anchor_kind,
+                                           std::string_view stable_anchor,
+                                           std::optional<program_analysis::PsmFieldAnchorCursor> after_cursor,
+                                           std::uint32_t limit) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->psm_field_anchor_index_page(
+            generation_id, anchor_kind, stable_anchor, after_cursor, limit);
+    }
+
+    /// Reads one bounded PSM object-group relation page from the durable indexed projection.
+    [[nodiscard]] core::Result<program_analysis::PsmGroupRelationIndexPage>
+    program_semantic_model_group_relations(std::string_view generation_id, std::uint32_t group_id,
+                                           std::optional<std::uint32_t> after_related_group_id,
+                                           std::uint32_t limit) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->psm_group_relation_index_page(
+            generation_id, group_id, after_related_group_id, limit);
+    }
+
+    /// Reads a bounded incoming or outgoing typed relation page for one stable function-local DFG node.
+    [[nodiscard]] core::Result<program_analysis::PsmSemanticRelationIndexPage>
+    program_semantic_model_relations(std::string_view generation_id, std::string_view function_key,
+                                     std::string_view node_kind, std::uint64_t local_id,
+                                     std::string_view direction,
+                                     std::optional<std::uint8_t> relation_kind,
+                                     std::optional<program_analysis::PsmSemanticRelationCursor> after_cursor,
+                                     std::uint32_t limit) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->psm_semantic_relation_index_page(
+            generation_id, function_key, node_kind, local_id, direction, relation_kind, after_cursor, limit);
+    }
+
+    /// Reads one bounded page of proof-DAG items for a semantic relation in a pinned PSM generation.
+    [[nodiscard]] core::Result<program_analysis::PsmSemanticProofIndexPage>
+    program_semantic_model_proofs(std::string_view generation_id, std::uint32_t relation_index,
+                                  std::optional<program_analysis::PsmSemanticProofCursor> after_cursor,
+                                  std::uint32_t limit) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->psm_semantic_proof_index_page(
+            generation_id, relation_index, after_cursor, limit);
+    }
+
+    /// Reads one generation-pinned PSM group summary and a bounded page of contributing functions.
+    [[nodiscard]] core::Result<program_analysis::PsmGroupSummaryPage>
+    program_semantic_model_group_summary(std::string_view generation_id, std::uint32_t group_id,
+                                         std::optional<std::string_view> after_function_key,
+                                         std::uint32_t limit) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis catalog is unavailable"));
+        return program_analysis_catalog_->psm_group_summary_page(
+            generation_id, group_id, after_function_key, limit);
+    }
+
+    /// Reads one deduplicated typed guard/caller context without materializing the PSM snapshot.
+    [[nodiscard]] core::Result<std::optional<std::string>>
+    program_semantic_model_context(std::string_view generation_id, std::uint32_t context_id) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis catalog is unavailable"));
+        return program_analysis_catalog_->psm_context_index_entry(generation_id, context_id);
+    }
+
+    /// Reads one bounded, indexed page of unresolved semantic dependencies for an immutable PSM generation.
+    [[nodiscard]] core::Result<program_analysis::PsmFrontierIndexPage>
+    program_semantic_model_frontiers(std::string_view generation_id,
+        std::optional<std::string_view> function_key, std::optional<std::uint32_t> group_id,
+        std::optional<std::string_view> reason, std::optional<std::uint32_t> after_frontier_index,
+        std::uint32_t limit) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis catalog is unavailable"));
+        return program_analysis_catalog_->psm_frontier_index_page(
+            generation_id, function_key, group_id, reason, after_frontier_index, limit);
+    }
+
+    /// Reads one bounded, generation-pinned indirect-call target page for a single function.
+    [[nodiscard]] core::Result<program_analysis::PsmDispatchIndexPage> program_semantic_model_dispatch(
+        std::string_view generation_id, std::string_view function_key,
+        std::optional<std::string_view> callsite_anchor,
+        std::optional<std::string_view> after_callsite_anchor, std::uint32_t limit) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis catalog is unavailable"));
+        return program_analysis_catalog_->psm_dispatch_index_page(
+            generation_id, function_key, callsite_anchor, after_callsite_anchor, limit);
+    }
+
+    /// Resolves one durable CALLIND dispatch fact through the indexed graph-local operation ID.
+    [[nodiscard]] core::Result<std::optional<program_analysis::PsmDispatchIndexRow>>
+    program_semantic_model_dispatch_for_operation(std::string_view generation_id,
+        std::string_view function_key, std::uint64_t operation_local_id) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis catalog is unavailable"));
+        return program_analysis_catalog_->psm_dispatch_index_for_operation(
+            generation_id, function_key, operation_local_id);
+    }
+
+    /// Reads a bounded page of semantic-tag assignments captured in the immutable PSM generation.
+    [[nodiscard]] core::Result<program_analysis::PsmTagAssignmentIndexPage> program_semantic_model_tags(
+        std::string_view generation_id, std::optional<std::string_view> tag,
+        std::optional<std::uint64_t> after_assignment_index, std::uint32_t limit) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis catalog is unavailable"));
+        return program_analysis_catalog_->psm_tag_assignment_index_page(
+            generation_id, tag, after_assignment_index, limit);
+    }
+
+    /// Reads the atomically published DFG/PSM product manifest.
+    [[nodiscard]] core::Result<std::optional<program_analysis::ActiveAnalysisBundle>>
+    active_program_analysis_bundle() const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->active_analysis_bundle();
+    }
+
+    /// Atomically selects and pins the active DFG/PSM bundle before a multi-page runtime query starts reading it.
+    [[nodiscard]] core::Result<program_analysis::ProgramAnalysisBundleReadPin>
+    pin_active_program_analysis_bundle(std::string_view owner_id,
+                                       std::chrono::milliseconds lease_duration = std::chrono::minutes{5}) {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->pin_active_analysis_bundle(owner_id, lease_duration);
+    }
+
+    /// Renews one live bundle pin; expired leases remain expired and must not be revived.
+    [[nodiscard]] core::Result<program_analysis::ProgramAnalysisBundleReadPin>
+    renew_program_analysis_bundle_pin(std::uint64_t pin_id, std::string_view owner_id,
+                                      std::chrono::milliseconds lease_duration = std::chrono::minutes{5}) {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->renew_analysis_bundle_pin(pin_id, owner_id, lease_duration);
+    }
+
+    /// Checks a cursor's persistent pin capability before releasing its process-local graph worklist.
+    [[nodiscard]] core::Result<void> validate_program_analysis_bundle_pin(
+        std::uint64_t pin_id, std::string_view owner_id, std::string_view bundle_id) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->validate_analysis_bundle_pin(pin_id, owner_id, bundle_id);
+    }
+
+    /// Releases one bundle pin after its cursor completes or is explicitly abandoned.
+    [[nodiscard]] core::Result<void> release_program_analysis_bundle_pin(std::uint64_t pin_id,
+                                                                         std::string_view owner_id) {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->release_analysis_bundle_pin(pin_id, owner_id);
+    }
+
+    /// Reads one bounded membership page from a sealed DFG generation.
+    /// @param generation_id Immutable generation identity selected by the caller.
+    /// @param after_function_key Exclusive keyset cursor from the preceding page.
+    /// @param limit Maximum page size, capped by the catalog at 1024 records.
+    [[nodiscard]] core::Result<program_analysis::DfgGenerationFunctionPage>
+    global_dfg_generation_function_page(std::string_view generation_id,
+                                        std::optional<std::string_view> after_function_key,
+                                        std::uint32_t limit) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->dfg_function_page(generation_id, after_function_key, limit);
+    }
+
+    /// Reads one exact member from a sealed DFG generation through its composite primary-key lookup.
+    [[nodiscard]] core::Result<program_analysis::DfgGenerationFunction>
+    global_dfg_generation_function(std::string_view generation_id, std::string_view function_key) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->dfg_generation_function(generation_id, function_key);
+    }
+
+    /// Finds body-backed functions at one exact code entry through the persistent DFG generation's address index.
+    [[nodiscard]] core::Result<std::vector<program_analysis::DfgGenerationFunction>>
+    global_dfg_generation_functions_at_entry(std::string_view generation_id, std::string_view address_space,
+                                             std::uint64_t entry_offset, std::uint32_t limit) const {
+        if (!program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Program-analysis generation catalog is unavailable"));
+        return program_analysis_catalog_->dfg_generation_functions_at_entry(
+            generation_id, address_space, entry_offset, limit);
+    }
+
+    /// Reads a durable section page directly from ObjectStore after verifying the active source and graph revisions.
+    /// This path deliberately does not acquire or reconstruct a whole local graph body.
+    [[nodiscard]] core::Result<program_analysis::DfgGraphSectionPage>
+    global_dfg_generation_function_section_page(std::string_view generation_id, std::string_view function_key,
+                                                program_analysis::DfgGraphSection section, std::uint64_t offset,
+                                                std::uint32_t page_size) const {
+        telemetry::Span span{"program_analysis.runtime.read_graph_section_page", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "program_analysis"};
+        if (!program_analysis_catalog_ || !global_dfg_graph_page_store_) {
+            auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                           "Durable Global DFG graph-page storage is unavailable");
+            span.fail(error, "resolve_graph_page_store");
+            return std::unexpected(std::move(error));
+        }
+        const auto active = program_analysis_catalog_->active_dfg_generation();
+        if (!active) {
+            span.fail(active.error(), "read_active_generation");
+            return std::unexpected(active.error());
+        }
+        const auto current_revision = projection_->checkpoint().value;
+        if (!active->has_value() || active->value().generation_id != generation_id ||
+            active->value().source_revision != current_revision) {
+            auto error = core::Error::make(core::DiagnosticCode::conflict,
+                                           "Selected Global DFG generation is stale or is not the active generation");
+            span.fail(error, "validate_active_source_epoch");
+            return std::unexpected(std::move(error));
+        }
+        const auto membership = program_analysis_catalog_->dfg_generation_function(generation_id, function_key);
+        if (!membership) {
+            span.fail(membership.error(), "read_function_membership");
+            return std::unexpected(membership.error());
+        }
+        if (membership->availability != program_analysis::DfgFunctionAvailability::built) {
+            auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                           "Selected function has no local Global DFG graph pages",
+                                           membership->frontier_reason);
+            span.fail(error, "function_has_no_graph_pages");
+            return std::unexpected(std::move(error));
+        }
+        auto page = global_dfg_graph_page_store_->read_section_page(
+            generation_id, function_key, membership->graph_revision, section, offset, page_size);
+        if (!page) {
+            span.fail(page.error(), "read_object_page");
+            return std::unexpected(page.error());
+        }
+        span.attribute("recode.program_analysis.current_revision", static_cast<std::int64_t>(current_revision));
+        span.attribute("recode.program_analysis.graph_revision", static_cast<std::int64_t>(page->graph_revision));
+        span.attribute("recode.program_analysis.graph_page.rows", static_cast<std::int64_t>(page->rows_json.size()));
+        span.result("read");
+        return page;
+    }
+
+    /// Acquires one exact graph body from the active/fresh DFG generation, cold-restoring it if needed.
+    [[nodiscard]] core::Result<core::contracts::GlobalDfgLocalGraphLease>
+    lease_global_dfg_generation_function(std::string_view generation_id, std::string_view function_key) const {
+        telemetry::Span span{"program_analysis.runtime.lease_generation_function", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "program_analysis"};
+        if (!program_analysis_catalog_ || !global_dfg_body_store_) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Durable Global DFG generation storage is unavailable");
+            span.fail(error, "resolve_dfg_storage");
+            return std::unexpected(std::move(error));
+        }
+        const auto service = global_dfg_service();
+        if (!service) {
+            span.fail(service.error(), "resolve_global_dfg_service");
+            return std::unexpected(service.error());
+        }
+        const auto current_revision = projection_->checkpoint().value;
+        auto lease = program_analysis::lease_active_dfg_function(
+            *program_analysis_catalog_, *global_dfg_body_store_, **service, generation_id, function_key,
+            current_revision);
+        if (!lease) {
+            span.fail(lease.error(), "lease_active_dfg_function");
+            return std::unexpected(lease.error());
+        }
+        span.attribute("recode.program_analysis.current_revision", static_cast<std::int64_t>(current_revision));
+        span.result("leased");
+        return std::move(*lease);
+    }
+
+    /// Runs one page of the existing Global DFG transparent value-flow traversal against the session-owned service.
+    /// The service retains its opaque cursor and lazily reloads function bodies as interprocedural work reaches them.
+    [[nodiscard]] core::Result<core::contracts::GlobalDfgValueFlowPage> global_dfg_value_flow_page(
+        const core::contracts::GlobalDfgValueFlowPageRequest& request) const {
+        telemetry::Span span{"program_analysis.runtime.value_flow_page", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "program_analysis"};
+        const auto service = global_dfg_service();
+        if (!service) {
+            span.fail(service.error(), "resolve_global_dfg_service");
+            return std::unexpected(service.error());
+        }
+        auto page = (*service)->value_flow_page(request);
+        if (!page) {
+            span.fail(page.error(), "traverse_value_flow_page");
+            return std::unexpected(page.error());
+        }
+        span.attribute("recode.program_analysis.value_flow.nodes", static_cast<std::int64_t>(page->nodes.size()));
+        span.attribute("recode.program_analysis.value_flow.transitions",
+                       static_cast<std::int64_t>(page->transitions.size()));
+        span.attribute("recode.program_analysis.value_flow.has_more", page->has_more);
+        span.attribute("recode.program_analysis.value_flow.incomplete", page->incomplete);
+        span.result("page");
+        return page;
+    }
+
+    /// Reads the current query revision through a one-row metadata page without materializing graph bodies.
+    [[nodiscard]] core::Result<std::uint64_t> global_dfg_target_snapshot_version() const {
+        telemetry::Span span{"program_analysis.runtime.read_target_snapshot_revision",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "program_analysis"};
+        const auto service = global_dfg_service();
+        if (!service) {
+            span.fail(service.error(), "resolve_global_dfg_service");
+            return std::unexpected(service.error());
+        }
+        core::contracts::GlobalDfgFunctionInventoryPageRequest page_request;
+        page_request.limit = 1U;
+        auto page = (*service)->get_function_inventory_page(page_request);
+        if (!page) {
+            span.fail(page.error(), "read_function_inventory_revision");
+            return std::unexpected(page.error());
+        }
+        span.attribute("recode.program_analysis.target_snapshot_version",
+                       static_cast<std::int64_t>(page->target_snapshot_version));
+        span.result("read");
+        return page->target_snapshot_version;
+    }
+
+    /// Releases an abandoned transparent value-flow continuation from the bounded Global DFG cursor cache.
+    /// @param cursor Exact service-issued cursor; release is idempotent for an already-expired session.
+    /// @return No value after the owning service has removed or confirmed absence of the retained worklist.
+    [[nodiscard]] core::Result<void> release_global_dfg_value_flow_cursor(
+        const core::contracts::GlobalDfgValueFlowCursor& cursor) const {
+        telemetry::Span span{"program_analysis.runtime.release_value_flow_cursor",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "program_analysis"};
+        const auto service = global_dfg_service();
+        if (!service) {
+            span.fail(service.error(), "resolve_global_dfg_service");
+            return std::unexpected(service.error());
+        }
+        const auto released = (*service)->release_value_flow_cursor(cursor);
+        if (!released) {
+            span.fail(released.error(), "release_value_flow_session");
+            return std::unexpected(released.error());
+        }
+        span.result("released_or_expired");
+        return {};
+    }
+
+    /// Returns the project-owned Global DFG service once native decoding and durable input storage are available.
+    /// @return Shared service with bounded graph residency and ObjectStore-backed canonical function inputs.
+    /// @errors Returns resource_unavailable when native decoding or the durable body catalog is unavailable.
+    [[nodiscard]] core::Result<std::shared_ptr<core::contracts::IGlobalDataFlowService>>
+    global_dfg_service() const {
+        telemetry::Span span{"program_analysis.runtime.global_dfg_service", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "program_analysis"};
+        const auto decoder = decoder_for_read();
+        if (!decoder) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Global DFG requires an initialized native project decoder");
+            span.fail(error, "decoder_unavailable");
+            return std::unexpected(error);
+        }
+        if (!global_dfg_body_store_) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Global DFG durable function-body storage is unavailable",
+                "Restore projection.sqlite and ObjectStore write access, then reopen the project.");
+            span.fail(error, "body_store_unavailable");
+            return std::unexpected(error);
+        }
+
+        const auto runtime_profile = capture_global_dfg_runtime_source_profile(decoder);
+        if (!runtime_profile) {
+            span.fail(runtime_profile.error(), "capture_runtime_source_profile");
+            return std::unexpected(runtime_profile.error());
+        }
+
+        std::shared_ptr<pe_service::PeImage> current_image;
+        bool relocation_inventory_current{};
+        {
+            std::scoped_lock session_lock{mutex_};
+            if (state_.status == ProjectStatus::closed || state_.status == ProjectStatus::closing) {
+                const auto error = core::Error::make(core::DiagnosticCode::project_closed,
+                                                     "Project closed while requesting Global DFG");
+                span.fail(error, "project_closed");
+                return std::unexpected(error);
+            }
+            current_image = image_;
+            relocation_inventory_current = global_dfg_relocation_inventory_current_.load(std::memory_order_acquire);
+        }
+
+        std::scoped_lock service_lock{global_dfg_service_mutex_};
+        const auto machine_data_epoch = global_dfg_machine_data_source_epoch_.load(std::memory_order_acquire);
+        const auto& effect_profile_fingerprint = runtime_profile->identity.effect_profile_fingerprint;
+        const bool cached_effect_profile_matches =
+            global_dfg_service_effect_profile_fingerprint_ == effect_profile_fingerprint;
+        if (global_dfg_service_ && cached_effect_profile_matches &&
+            global_dfg_machine_data_provider_epoch_ == machine_data_epoch) {
+            span.result("reused");
+            return global_dfg_service_;
+        }
+        const auto machine_data_provider = program_analysis::ProjectGlobalDfgMachineDataProvider::capture(
+            std::static_pointer_cast<const core::contracts::IProjectQuery>(projection_), object_store_,
+            current_image ? &current_image->parsed_image() : nullptr, relocation_inventory_current);
+        if (!machine_data_provider) {
+            span.fail(machine_data_provider.error(), "capture_project_machine_data");
+            return std::unexpected(machine_data_provider.error());
+        }
+        if (global_dfg_service_ && cached_effect_profile_matches) {
+            const auto refreshed = global_dfg_service_->replace_machine_data_provider(*machine_data_provider);
+            if (!refreshed) {
+                span.fail(refreshed.error(), "replace_project_machine_data");
+                return std::unexpected(refreshed.error());
+            }
+            global_dfg_machine_data_provider_epoch_ = machine_data_epoch;
+            span.attribute("recode.program_analysis.machine_data.snapshot_version",
+                           static_cast<std::int64_t>(*refreshed));
+            span.result("machine_data_refreshed");
+            return global_dfg_service_;
+        }
+        core::contracts::GlobalDfgServiceOptions options;
+        options.function_body_store = global_dfg_body_store_;
+        options.machine_data_provider = *machine_data_provider;
+        options.default_calling_convention_profile = runtime_profile->default_calling_convention_profile;
+        span.attribute("recode.program_analysis.abi_profile_fingerprint",
+                       runtime_profile->identity.effect_profile_fingerprint);
+        span.attribute("recode.program_analysis.abi_profile",
+                       runtime_profile->default_calling_convention_profile
+                           ? runtime_profile->default_calling_convention_profile->id
+                           : "unavailable_or_not_configured");
+        global_dfg_service_ = recode::services::global_dfg::make_global_dfg_service(std::move(options));
+        global_dfg_machine_data_provider_epoch_ = machine_data_epoch;
+        global_dfg_service_effect_profile_fingerprint_ = effect_profile_fingerprint;
+        span.attribute("recode.program_analysis.dfg_body_store_enabled", true);
+        span.attribute("recode.program_analysis.machine_data_provider_enabled", true);
+        span.result("created");
+        return global_dfg_service_;
+    }
+
+    /// Builds one project function's local graph from bounded Low P-code pages under a revision fence.
+    /// @param function Function snapshot returned by this project's indexed query.
+    /// @param function_row_sequence Durable sequence belonging to that exact function snapshot.
+    /// @param policy Per-function body, instruction, and P-code resource limits.
+    /// @return Immutable local graph whose canonical input record is backed by the project ObjectStore.
+    /// @errors Returns conflict if the projection revision changes while source pages or graph construction are in
+    ///         flight; such a graph is removed before the stale result is returned.
+    [[nodiscard]] core::Result<std::shared_ptr<const core::contracts::GlobalDfgLocalGraph>>
+    build_global_dfg_function(const core::FunctionSnapshot& function, std::uint64_t function_row_sequence,
+                              program_analysis::GlobalDfgFunctionSourcePolicy policy = {}) {
+        return build_global_dfg_function(function, function_row_sequence, std::string_view{}, 0U,
+                                         std::string_view{}, policy);
+    }
+
+    /// Builds one local graph while fencing its canonical body publication to the durable whole-program task.
+    [[nodiscard]] core::Result<std::shared_ptr<const core::contracts::GlobalDfgLocalGraph>>
+    build_global_dfg_function(const core::FunctionSnapshot& function, std::uint64_t function_row_sequence,
+                              std::string_view generation_id, std::uint64_t writer_fence,
+                              std::string_view writer_owner,
+                              program_analysis::GlobalDfgFunctionSourcePolicy policy = {}) {
+        telemetry::Span span{"program_analysis.runtime.build_local_graph", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "program_analysis"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.function.id", function.key.entity.value());
+        std::scoped_lock build_lock{global_dfg_build_mutex_};
+        const auto service = global_dfg_service();
+        if (!service) {
+            span.fail(service.error(), "acquire_global_dfg_service");
+            return std::unexpected(service.error());
+        }
+        const auto source_revision = projection_->checkpoint().value;
+        const auto decoder = decoder_for_read();
+        if (!decoder) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Native decoder closed before Low P-code materialization");
+            span.fail(error, "decoder_revoked");
+            return std::unexpected(error);
+        }
+        std::string language_id;
+        {
+            std::scoped_lock session_lock{mutex_};
+            language_id = architecture_ ? architecture_->language_id : config_.primary_artifact.architecture_hint;
+        }
+        core::ProcessorContext default_context;
+        if (config_.primary_artifact.format == "PE" &&
+            language_id.starts_with("x86:LE:64:"))
+            default_context = core::ProcessorContext{{{"addrsize", 2U}, {"opsize", 1U},
+                                                      {"rexprefix", 0U}, {"longMode", 1U}}};
+        program_analysis::GlobalDfgProjectSourceProvider source_provider{
+            *projection_,
+            [decoder](const core::Instruction& instruction, const core::ProcessorContext& context) {
+                return decoder->decode(core::contracts::DecodeRequest{
+                    instruction.key.address, instruction.bytes, context});
+            },
+            std::move(default_context)};
+        const auto input = source_provider.load_function_input(function, function_row_sequence, policy);
+        if (!input) {
+            span.fail(input.error(), "load_low_pcode_input");
+            return std::unexpected(input.error());
+        }
+        if (projection_->checkpoint().value != source_revision) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::conflict,
+                "Project source changed while the Global DFG function input was being read",
+                "Retry the function build against the current project revision.");
+            span.fail(error, "source_revision_changed_during_read");
+            return std::unexpected(error);
+        }
+        std::optional<program_analysis::ObjectStoreGlobalDfgFunctionBodyStore::ScopedWriterFence> body_writer_fence;
+        if (!generation_id.empty()) {
+            auto scoped_fence = global_dfg_body_store_->scoped_writer_fence(
+                generation_id, writer_fence, writer_owner);
+            if (!scoped_fence) {
+                span.fail(scoped_fence.error(), "establish_body_object_writer_fence");
+                return std::unexpected(scoped_fence.error());
+            }
+            body_writer_fence.emplace(std::move(*scoped_fence));
+        } else if (writer_fence != 0U || !writer_owner.empty()) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "An unfenced local Global DFG build cannot carry a partial generation-writer identity");
+            span.fail(error, "validate_optional_body_writer_fence");
+            return std::unexpected(error);
+        }
+        const auto built = (*service)->build_function(*input);
+        if (!built) {
+            span.fail(built.error(), "build_local_graph");
+            return std::unexpected(built.error());
+        }
+        if (projection_->checkpoint().value != source_revision) {
+            static_cast<void>((*service)->remove_function(function.key));
+            const auto error = core::Error::make(
+                core::DiagnosticCode::conflict,
+                "Project source changed before the Global DFG graph could be accepted",
+                "Retry the function build; the stale local graph was removed.");
+            span.fail(error, "source_revision_changed_during_build");
+            return std::unexpected(error);
+        }
+        span.attribute("recode.program_analysis.source_revision", static_cast<std::int64_t>(source_revision));
+        span.attribute("recode.program_analysis.graph_version", static_cast<std::int64_t>((*built)->graph_version));
+        span.attribute("recode.program_analysis.instruction_count", static_cast<std::int64_t>(input->instructions.size()));
+        std::uint64_t low_pcode_operation_count{};
+        for (const auto& instruction : input->instructions)
+            low_pcode_operation_count += instruction.pcode.operations.size();
+        span.attribute("recode.program_analysis.low_pcode_operation_count",
+                       static_cast<std::int64_t>(low_pcode_operation_count));
+        span.result("built_and_revision_checked");
+        return std::move(*built);
     }
 
     /// Returns the durable project task store used by queue status, mutation invalidation, and runtime dispatch.
@@ -2939,6 +3790,99 @@ public:
         return task_queue_->find_task("decompilation", "source_refresh",
                                       project_session_detail::serialize_decompile_all_parameters(),
                                       "all_functions");
+    }
+
+    /// Resolves the stable one-per-project semantic-build task by its product-selection identity.
+    [[nodiscard]] core::Result<std::optional<task_queue::TaskRecord>>
+    runtime_program_semantics_task(bool include_psm = false) const {
+        if (!task_queue_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project runtime task queue is unavailable"));
+        return task_queue_->find_task("decompilation", "build_program_semantics",
+                                      project_session_detail::serialize_program_semantics_build_parameters(include_psm),
+                                      include_psm ? "program_semantics_dfg_psm" : "program_semantics_dfg");
+    }
+
+    /// Starts or reuses one durable project-wide analysis task with an explicit product set.
+    [[nodiscard]] core::Result<task_queue::EnqueueResult> start_program_semantics_build(bool include_psm = false) {
+        if (!task_queue_ || !program_analysis_catalog_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project task queue or analysis catalog is unavailable"));
+        program_analysis_requested_.store(true, std::memory_order_release);
+        if (include_psm)
+            program_analysis_psm_requested_.store(true, std::memory_order_release);
+        const auto revision = projection_->checkpoint().value;
+        if (revision == 0U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project has no committed source revision to analyze"));
+        const auto runtime_profile = capture_global_dfg_runtime_source_profile(decoder_for_read());
+        if (!runtime_profile)
+            return std::unexpected(runtime_profile.error());
+        const auto& source_profile_input = runtime_profile->identity;
+        const auto source_profile_fingerprint =
+            program_analysis::make_global_dfg_profile_fingerprint(source_profile_input);
+        if (!source_profile_fingerprint)
+            return std::unexpected(source_profile_fingerprint.error());
+        const auto compatible_generation_prefix = "dfg-" + *source_profile_fingerprint + "-";
+        const auto parameters = project_session_detail::serialize_program_semantics_build_parameters(include_psm);
+        const auto existing = runtime_program_semantics_task(include_psm);
+        if (!existing)
+            return std::unexpected(existing.error());
+        if (existing->has_value() && existing->value().status == "completed" &&
+            existing->value().requested_revision == revision &&
+            existing->value().result_key ==
+                (include_psm ? "psm_generation_published" : "dfg_generation_published")) {
+            const auto active = program_analysis_catalog_->active_dfg_generation();
+            if (!active)
+                return std::unexpected(active.error());
+            if (active->has_value() && active->value().source_revision == revision &&
+                active->value().generation_id.starts_with(compatible_generation_prefix)) {
+                if (!include_psm)
+                    return task_queue::EnqueueResult{existing->value().task_id, true, false};
+                const auto psm = program_analysis_catalog_->active_psm_generation();
+                if (!psm)
+                    return std::unexpected(psm.error());
+                if (psm->has_value() && psm->value().fresh &&
+                    psm->value().generation.source_revision == revision)
+                    return task_queue::EnqueueResult{existing->value().task_id, true, false};
+            }
+        }
+
+        project_session_detail::ProgramSemanticsBuildTask initial;
+        initial.project_revision = revision;
+        initial.stage = "build_dfg";
+        initial.include_psm = include_psm;
+        const auto payload = project_session_detail::serialize_program_semantics_build_task(initial);
+        const task_queue::TaskRequest request{
+            .queue_name = "decompilation",
+            .task_kind = "build_program_semantics",
+            .deduplication_key = include_psm ? "program_semantics_dfg_psm" : "program_semantics_dfg",
+            .payload_json = payload,
+            .input_fingerprint = std::to_string(revision),
+            .requested_revision = revision,
+            .priority = 300,
+            .parameters_json = parameters,
+            .persistent = true,
+            .restart_if_terminal = true,
+            .retry_failed_terminal_only = true,
+            .restart_payload_json = payload,
+            .task_name = include_psm ? "Build Global DFG and Program Semantic Model" : "Build Global DFG"};
+        const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
+        if (!enqueued)
+            return std::unexpected(enqueued.error());
+        if (task_dispatcher_)
+            task_dispatcher_->wake();
+        return enqueued->front();
+    }
+
+    /// Starts or reuses the durable DFG-only product.
+    [[nodiscard]] core::Result<task_queue::EnqueueResult> start_program_semantics_dfg_build() {
+        return start_program_semantics_build(false);
+    }
+
+    /// Starts or reuses DFG construction followed by PSM derivation.
+    [[nodiscard]] core::Result<task_queue::EnqueueResult> start_program_semantic_model_build() {
+        return start_program_semantics_build(true);
     }
 
     /// Starts or reuses the permanent project-wide task after function indexing is ready.
@@ -4252,6 +5196,93 @@ public:
     }
 
 private:
+    /// Enqueues one durable GC pass when catalog probes find retired history, and also schedules the bounded PSM
+    /// snapshot orphan sweep. The project-open work stays to constant-size indexed probes and task enqueue; snapshot
+    /// locator pages and reachability checks run only after background task dispatch is enabled.
+    [[nodiscard]] core::Result<bool> enqueue_program_analysis_gc_if_needed() {
+        if (!task_queue_ || !program_analysis_catalog_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Program-analysis cleanup requires the task queue and analysis catalog"));
+        telemetry::Span span{"program_analysis.gc.enqueue_if_needed", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "program_analysis"};
+        const auto pending = program_analysis_catalog_->pending_analysis_bundle_retirements(0U, 1U);
+        if (!pending) {
+            span.fail(pending.error(), "probe_pending_retirements");
+            return std::unexpected(pending.error());
+        }
+        const auto candidates = program_analysis_catalog_->analysis_bundle_gc_candidate_page(0U, 2U, 1U);
+        if (!candidates) {
+            span.fail(candidates.error(), "probe_gc_candidates");
+            return std::unexpected(candidates.error());
+        }
+        recode::core::contracts::SemanticSnapshotStoreLimits store_limits;
+        store_limits.maximum_snapshot_bytes = 256U * 1024U * 1024U;
+        store_limits.maximum_store_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+        recode::services::class_recovery::FileSemanticSnapshotStore snapshot_store{
+            config_.directory / "program-analysis" / "psm-snapshots", store_limits};
+        const auto snapshot_probe = snapshot_store.has_indexed_snapshots_without_migration();
+        const bool snapshot_orphan_sweep_requested = !snapshot_probe || *snapshot_probe;
+        if (!snapshot_probe)
+            telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                      "psm_snapshot_orphan_probe", snapshot_probe.error());
+        const bool work_available = snapshot_orphan_sweep_requested || !pending->retirements.empty() || !candidates->candidates.empty() ||
+                                   candidates->has_more || candidates->deferred_by_staging ||
+                                   candidates->deferred_by_reader_grace;
+        span.attribute("recode.program_analysis.gc.pending_probe_count",
+                       static_cast<std::int64_t>(pending->retirements.size()));
+        span.attribute("recode.program_analysis.gc.candidate_probe_count",
+                       static_cast<std::int64_t>(candidates->candidates.size()));
+        span.attribute("recode.program_analysis.gc.snapshot_orphan_sweep_requested",
+                       snapshot_orphan_sweep_requested);
+        span.attribute("recode.program_analysis.gc.work_available", work_available);
+        if (!work_available) {
+            span.result("no_work");
+            return false;
+        }
+        const auto active_bundle = program_analysis_catalog_->active_analysis_bundle();
+        if (!active_bundle) {
+            span.fail(active_bundle.error(), "read_gc_task_fingerprint");
+            return std::unexpected(active_bundle.error());
+        }
+        const auto revision = projection_->checkpoint().value;
+        const auto publication_revision = active_bundle->has_value()
+                                              ? active_bundle->value().publication_revision
+                                              : 0U;
+        const auto fingerprint = std::to_string(revision) + ":" + std::to_string(publication_revision);
+        const auto initial_payload = project_session_detail::serialize_program_analysis_gc_task({});
+        const task_queue::TaskRequest request{
+            .queue_name = "decompilation",
+            .task_kind = "reclaim_program_analysis",
+            .deduplication_key = "program_analysis_gc",
+            .function_identity = "program_analysis_gc",
+            .payload_json = initial_payload,
+            .input_fingerprint = fingerprint,
+            .requested_revision = revision,
+            .priority = 800,
+            .parameters_json = R"({"schemaVersion":1,"scope":"retired_analysis_artifacts"})",
+            .persistent = true,
+            .restart_if_terminal = true,
+            .retry_failed_terminal_only = false,
+            .restart_payload_json = initial_payload,
+            .task_name = "Reclaim retired program-analysis artifacts"};
+        const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
+        if (!enqueued || enqueued->size() != 1U) {
+            auto error = enqueued ? core::Error::make(core::DiagnosticCode::projection_failure,
+                                                      "GC task enqueue returned an invalid result count")
+                                  : enqueued.error();
+            span.fail(error, "enqueue_gc_task");
+            return std::unexpected(std::move(error));
+        }
+        span.attribute("recode.task.id", enqueued->front().task_id);
+        span.attribute("recode.task_queue.coalesced", enqueued->front().coalesced);
+        span.attribute("recode.task_queue.new_run", enqueued->front().new_run);
+        span.result("enqueued");
+        if (task_dispatcher_)
+            task_dispatcher_->wake();
+        return true;
+    }
+
     /// Starts the resumable exact-rank worker only when the active SQLite projection needs compatibility repair.
     [[nodiscard]] core::Result<void> start_listing_rank_backfill_worker() {
         if (listing_rank_backfill_thread_.joinable())
@@ -5786,12 +6817,2481 @@ private:
         return task_queue::TaskHandlerResult{"source_file_regenerated", false};
     }
 
+    /// Executes one bounded, restartable DFG-generation stage of the project-level semantic build task.
+    [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
+    execute_program_semantics_dfg_task(const task_queue::TaskRecord& task, std::stop_token stop) {
+        telemetry::Span span{"program_analysis.task.build_dfg_step", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "program_analysis"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.task.id", task.task_id);
+        span.attribute("recode.task.run_id", task.active_run_id);
+        span.attribute("recode.task.attempt_count", static_cast<std::int64_t>(task.attempt_count));
+        const auto parsed = project_session_detail::parse_program_semantics_build_task(task.payload_json);
+        std::string_view claim_failure;
+        if (!parsed)
+            claim_failure = "invalid_payload";
+        else if (task.task_kind != "build_program_semantics")
+            claim_failure = "wrong_task_kind";
+        else if (!task.persistent)
+            claim_failure = "not_persistent";
+        else if (task.task_id <= 0)
+            claim_failure = "invalid_task_id";
+        else if (task.active_run_id <= 0)
+            claim_failure = "invalid_active_run_id";
+        else if (task.attempt_count == 0U)
+            claim_failure = "missing_attempt_fence";
+        else if (task.lease_owner.empty())
+            claim_failure = "missing_lease_owner";
+        else if (task.parameters_json != project_session_detail::serialize_program_semantics_build_parameters(
+                                             parsed && parsed->include_psm))
+            claim_failure = "unexpected_product_parameters";
+        if (!claim_failure.empty()) {
+            span.attribute("recode.program_analysis.task.validation_failure", claim_failure);
+            span.attribute("recode.program_analysis.task.task_kind", task.task_kind);
+            span.attribute("recode.program_analysis.task.payload_bytes",
+                           static_cast<std::int64_t>(task.payload_json.size()));
+            span.attribute("recode.program_analysis.task.parameters", task.parameters_json);
+            auto error = core::Error::make(core::DiagnosticCode::unsupported,
+                                           "Program semantic task validation failed at " + std::string{claim_failure});
+            span.fail(error, "validate_task_claim");
+            return std::unexpected(std::move(error));
+        }
+        const auto state = *parsed;
+        const auto current_revision = projection_->checkpoint().value;
+        if (state.project_revision == 0U || task.requested_revision != state.project_revision ||
+            current_revision != state.project_revision) {
+            auto error = core::Error::make(
+                core::DiagnosticCode::conflict,
+                "Project source changed while the DFG generation task was queued or running",
+                "Start a new project semantic build against the current source revision.");
+            span.fail(error, "validate_source_epoch");
+            return std::unexpected(std::move(error));
+        }
+        if (!program_analysis_catalog_ || !global_dfg_body_store_ || !global_dfg_graph_page_store_) {
+            auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                           "Durable DFG generation or graph-page storage is unavailable");
+            span.fail(error, "resolve_durable_analysis_stores");
+            return std::unexpected(std::move(error));
+        }
+        const auto runtime_profile = capture_global_dfg_runtime_source_profile(decoder_for_read());
+        if (!runtime_profile) {
+            span.fail(runtime_profile.error(), "capture_runtime_source_profile");
+            return std::unexpected(runtime_profile.error());
+        }
+        const auto& source_profile_input = runtime_profile->identity;
+        const auto profile_fingerprint = program_analysis::make_global_dfg_profile_fingerprint(source_profile_input);
+        if (!profile_fingerprint) {
+            span.fail(profile_fingerprint.error(), "compute_source_profile_fingerprint");
+            return std::unexpected(profile_fingerprint.error());
+        }
+        const auto profile_generation_prefix = "dfg-" + *profile_fingerprint + "-";
+        std::string generation_prefix;
+        std::string machine_data_fingerprint;
+        auto generation_id = state.generation_id;
+        if (generation_id.empty()) {
+            if (state.stage != "build_dfg") {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "A non-initial Program Analysis stage has no pinned DFG generation identity");
+                span.fail(error, "missing_generation_source_identity");
+                return std::unexpected(error);
+            }
+            const auto service = global_dfg_service();
+            if (!service) {
+                span.fail(service.error(), "capture_machine_data_source_identity");
+                return std::unexpected(service.error());
+            }
+            const auto machine_data_manifest = (*service)->get_machine_data_manifest();
+            if (!machine_data_manifest) {
+                span.fail(machine_data_manifest.error(), "read_machine_data_source_identity");
+                return std::unexpected(machine_data_manifest.error());
+            }
+            const auto machine_identity = program_analysis::make_global_dfg_machine_data_fingerprint(
+                machine_data_manifest->content_id);
+            if (!machine_identity) {
+                span.fail(machine_identity.error(), "validate_machine_data_source_identity");
+                return std::unexpected(machine_identity.error());
+            }
+            machine_data_fingerprint = *machine_identity;
+            generation_prefix = profile_generation_prefix + machine_data_fingerprint + "-";
+            if (projection_->checkpoint().value != state.project_revision) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "Project source changed while the Global DFG machine-data identity was captured");
+                span.fail(error, "validate_source_after_machine_manifest_capture");
+                return std::unexpected(error);
+            }
+            const auto generation_material = config_.id.value() + ":" + std::to_string(task.task_id) + ":" +
+                                             std::to_string(task.active_run_id) + ":" +
+                                             std::to_string(state.project_revision) + ":" +
+                                             *profile_fingerprint + ":" + machine_data_manifest->content_id;
+            generation_id = generation_prefix + core::sha256_digest_hex(generation_material);
+            span.attribute("recode.program_analysis.dfg_generation.machine_data_content_id",
+                           machine_data_manifest->content_id);
+            span.attribute("recode.program_analysis.dfg_generation.machine_data_region_count",
+                           static_cast<std::int64_t>(machine_data_manifest->regions.size()));
+        } else {
+            // The first DFG page pins its complete source identity in the durable task payload. Later pages recover
+            // that prefix from the bounded generation ID instead of re-copying the entire machine-data manifest.
+            constexpr std::size_t fingerprint_bytes{64U};
+            const auto profile_matches = generation_id.starts_with(profile_generation_prefix);
+            const auto machine_start = profile_generation_prefix.size();
+            const auto machine_field_available = generation_id.size() >= machine_start + fingerprint_bytes + 1U &&
+                                                 generation_id[machine_start + fingerprint_bytes] == '-';
+            bool valid_machine_fingerprint = machine_field_available;
+            if (machine_field_available) {
+                for (std::size_t index{}; index < fingerprint_bytes; ++index) {
+                    const auto value = generation_id[machine_start + index];
+                    valid_machine_fingerprint = valid_machine_fingerprint &&
+                        ((value >= '0' && value <= '9') || (value >= 'a' && value <= 'f'));
+                }
+            }
+            if (!profile_matches || !valid_machine_fingerprint) {
+                auto restarted = state;
+                restarted.project_revision = current_revision;
+                restarted.stage = "build_dfg";
+                restarted.cursor.reset();
+                restarted.membership_cursor.reset();
+                restarted.generation_id.clear();
+                const auto yielded = task_queue_->yield_task(
+                    task.task_id, task.active_run_id, task.lease_owner,
+                    project_session_detail::serialize_program_semantics_build_task(restarted), 0U, 0U);
+                if (!yielded) {
+                    span.fail(yielded.error(), "restart_for_changed_dfg_source_profile");
+                    return std::unexpected(yielded.error());
+                }
+                span.attribute("recode.program_analysis.dfg_generation.source_profile_changed", true);
+                span.result("restarted_for_source_profile_change");
+                return task_queue::TaskHandlerResult{"dfg_source_profile_restarted", false, true};
+            }
+            machine_data_fingerprint = generation_id.substr(machine_start, fingerprint_bytes);
+            generation_prefix = profile_generation_prefix + machine_data_fingerprint + "-";
+        }
+        span.attribute("recode.program_analysis.dfg_generation.profile_fingerprint", *profile_fingerprint);
+        span.attribute("recode.program_analysis.dfg_generation.machine_data_fingerprint", machine_data_fingerprint);
+        span.attribute("recode.program_analysis.dfg_generation.id", generation_id);
+        if (stop.stop_requested()) {
+            auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                                           "Program semantic task was stopped before its bounded work step");
+            span.fail(error, "stop_before_batch");
+            return std::unexpected(std::move(error));
+        }
+        const auto active_before = program_analysis_catalog_->active_dfg_generation();
+        if (!active_before) {
+            span.fail(active_before.error(), "read_active_generation");
+            return std::unexpected(active_before.error());
+        }
+        project_session_detail::ProgramSemanticsBuildTask next = state;
+        if (state.stage == "build_dfg" && state.generation_id.empty() && state.include_psm &&
+            active_before->has_value() && active_before->value().source_revision == state.project_revision &&
+            active_before->value().generation_id.starts_with(generation_prefix)) {
+            // A PSM-only refresh can reuse the exact already-published DFG source epoch after process restart.
+            generation_id = active_before->value().generation_id;
+            next.generation_id = generation_id;
+            next.stage = "restore_dfg_for_psm";
+            next.cursor.reset();
+            next.membership_cursor.reset();
+            const auto yielded =
+                task_queue_->yield_task(task.task_id, task.active_run_id, task.lease_owner,
+                                        project_session_detail::serialize_program_semantics_build_task(next), 0U,
+                                        active_before->value().coverage.graphs_built);
+            if (!yielded) {
+                span.fail(yielded.error(), "yield_for_psm_dfg_restore");
+                return std::unexpected(yielded.error());
+            }
+            span.attribute("recode.program_analysis.psm.dfg_reused", true);
+            span.result("yielded_for_dfg_restore");
+            return task_queue::TaskHandlerResult{"dfg_generation_reused", false, true};
+        }
+        const auto fence = static_cast<std::uint64_t>(task.attempt_count);
+        if (state.stage == "build_dfg" || state.stage == "reconcile_graph_revisions") {
+            if (const auto begun = program_analysis_catalog_->begin_dfg_generation(
+                    generation_id, state.project_revision, fence, task.lease_owner);
+                !begun) {
+                span.fail(begun.error(), "claim_generation_writer_fence");
+                return std::unexpected(begun.error());
+            }
+            const auto reconciled_orphans =
+                global_dfg_graph_page_store_->reconcile_fenced_orphaned_pages(1024U);
+            if (!reconciled_orphans) {
+                span.fail(reconciled_orphans.error(), "reconcile_fenced_graph_page_orphans");
+                return std::unexpected(reconciled_orphans.error());
+            }
+            span.attribute("recode.program_analysis.dfg_generation.orphan_candidates_examined",
+                           static_cast<std::int64_t>(reconciled_orphans->candidates_examined));
+            span.attribute("recode.program_analysis.dfg_generation.orphan_packs_removed",
+                           static_cast<std::int64_t>(reconciled_orphans->packs_removed));
+            span.attribute("recode.program_analysis.dfg_generation.orphan_reachable_kept",
+                           static_cast<std::int64_t>(reconciled_orphans->reachable_objects_kept));
+            span.attribute("recode.program_analysis.dfg_generation.orphan_active_writers_deferred",
+                           static_cast<std::int64_t>(reconciled_orphans->active_writers_deferred));
+            span.attribute("recode.program_analysis.dfg_generation.orphan_reference_index_ready",
+                           reconciled_orphans->object_reference_index_ready);
+            span.attribute("recode.program_analysis.dfg_generation.orphan_reference_index_backfilled_rows",
+                           static_cast<std::int64_t>(reconciled_orphans->object_reference_index_rows_backfilled));
+            const auto reconciled_body_orphans =
+                global_dfg_body_store_->reconcile_fenced_orphaned_body_objects(1024U);
+            if (!reconciled_body_orphans) {
+                span.fail(reconciled_body_orphans.error(), "reconcile_fenced_body_object_orphans");
+                return std::unexpected(reconciled_body_orphans.error());
+            }
+            span.attribute("recode.program_analysis.dfg_generation.body_orphan_candidates_examined",
+                           static_cast<std::int64_t>(reconciled_body_orphans->candidates_examined));
+            span.attribute("recode.program_analysis.dfg_generation.body_orphan_packs_removed",
+                           static_cast<std::int64_t>(reconciled_body_orphans->packs_removed));
+            span.attribute("recode.program_analysis.dfg_generation.body_orphan_reachable_kept",
+                           static_cast<std::int64_t>(reconciled_body_orphans->reachable_objects_kept));
+            span.attribute("recode.program_analysis.dfg_generation.body_orphan_active_writers_deferred",
+                           static_cast<std::int64_t>(reconciled_body_orphans->active_writers_deferred));
+            span.attribute("recode.program_analysis.dfg_generation.body_object_reference_index_ready",
+                           reconciled_body_orphans->object_reference_index_ready);
+            span.attribute("recode.program_analysis.dfg_generation.body_object_reference_index_backfilled_rows",
+                           static_cast<std::int64_t>(
+                               reconciled_body_orphans->object_reference_index_rows_backfilled));
+            if (!reconciled_orphans->object_reference_index_ready ||
+                !reconciled_body_orphans->object_reference_index_ready) {
+                // Keep retirement's shared-object checks index-only. Re-enter the same durable DFG stage after one
+                // keyset batch so backfill work stays bounded and can resume after worker/process interruption.
+                next.generation_id = generation_id;
+                const auto yielded = task_queue_->yield_task(
+                    task.task_id, task.active_run_id, task.lease_owner,
+                    project_session_detail::serialize_program_semantics_build_task(next), 0U, 0U);
+                if (!yielded) {
+                    span.fail(yielded.error(), "yield_for_bounded_object_reference_backfill");
+                    return std::unexpected(yielded.error());
+                }
+                span.attribute("recode.program_analysis.dfg_generation.object_reference_backfill_pending", true);
+                span.result("yielded_for_object_reference_index_backfill");
+                return task_queue::TaskHandlerResult{"dfg_object_reference_index_backfill", false, true};
+            }
+        } else if (!active_before->has_value() || active_before->value().generation_id != generation_id ||
+                   active_before->value().source_revision != state.project_revision) {
+            const auto error = core::Error::make(core::DiagnosticCode::conflict,
+                                                 "PSM stage no longer references the active sealed DFG generation");
+            span.fail(error, "validate_psm_dfg_pin");
+            return std::unexpected(error);
+        }
+
+        if (state.stage == "build_dfg") {
+            constexpr std::size_t function_batch_size = 8U;
+            program_analysis::GlobalDfgProjectSourceProvider source_provider{*projection_};
+            const core::contracts::ProjectModelFunctionCursorPageRequest page_request{state.cursor,
+                                                                                      function_batch_size};
+            const auto page = source_provider.function_page(page_request);
+            if (!page) {
+                span.fail(page.error(), "read_function_inventory_page");
+                return std::unexpected(page.error());
+            }
+            span.attribute("recode.program_analysis.dfg_generation.batch_function_count",
+                           static_cast<std::int64_t>(page->functions.size()));
+            std::uint64_t reused_graph_count{};
+            std::uint64_t rebuilt_graph_count{};
+            for (std::size_t index{}; index < page->functions.size(); ++index) {
+                if (stop.stop_requested()) {
+                    auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                                                   "Program semantic task was stopped between function builds");
+                    span.fail(error, "stop_between_functions");
+                    return std::unexpected(std::move(error));
+                }
+                if (projection_->checkpoint().value != state.project_revision) {
+                    auto error = core::Error::make(core::DiagnosticCode::conflict,
+                                                   "Project source changed during the DFG inventory batch");
+                    span.fail(error, "source_epoch_changed_during_batch");
+                    return std::unexpected(std::move(error));
+                }
+                const auto& function = page->functions[index];
+                const auto function_key = project_session_detail::program_function_key(function.key);
+                const auto checkpointed = program_analysis_catalog_->staging_dfg_function(
+                    generation_id, fence, task.lease_owner, function_key);
+                if (!checkpointed) {
+                    span.fail(checkpointed.error(), "read_function_checkpoint");
+                    return std::unexpected(checkpointed.error());
+                }
+                if (checkpointed->has_value())
+                    continue;
+
+                program_analysis::DfgGenerationFunction membership;
+                membership.function_key = function_key;
+                if (function.external) {
+                    membership.availability = program_analysis::DfgFunctionAvailability::external;
+                    membership.frontier_reason = "external_declaration";
+                } else {
+                    bool reused_unchanged_graph{};
+                    if (active_before->has_value() && active_before->value().generation_id != generation_id &&
+                        active_before->value().generation_id.starts_with(generation_prefix) &&
+                        generation_id.starts_with(generation_prefix)) {
+                        const auto prior = program_analysis_catalog_->dfg_generation_function(
+                            active_before->value().generation_id, function_key);
+                        if (!prior && prior.error().code != core::DiagnosticCode::resource_unavailable) {
+                            span.fail(prior.error(), "read_prior_generation_membership");
+                            return std::unexpected(prior.error());
+                        }
+                        const auto current_body_revision =
+                            source_provider.source_body_revision(function, page->row_sequences[index]);
+                        if (!current_body_revision &&
+                            current_body_revision.error().code != core::DiagnosticCode::resource_unavailable) {
+                            span.fail(current_body_revision.error(), "read_current_body_source_revision");
+                            return std::unexpected(current_body_revision.error());
+                        }
+                        if (prior && current_body_revision &&
+                            prior->availability == program_analysis::DfgFunctionAvailability::built &&
+                            prior->source_body_revision == *current_body_revision) {
+                            // Reuse is admitted only when this exact function-local source revision is still in the
+                            // canonical body index and the prior sealed generation points at that exact body.
+                            const auto prior_body =
+                                global_dfg_body_store_->find_function_body_record(function.key, *current_body_revision);
+                            if (!prior_body) {
+                                span.fail(prior_body.error(), "lookup_prior_canonical_body");
+                                return std::unexpected(prior_body.error());
+                            }
+                            if (prior_body->has_value() && prior_body->value().locator == prior->body_locator &&
+                                prior_body->value().body_revision == prior->graph_revision &&
+                                prior_body->value().source_body_revision == prior->source_body_revision) {
+                                const auto reused_pages = global_dfg_graph_page_store_->reuse_function_pages(
+                                    active_before->value().generation_id, generation_id, fence, task.lease_owner,
+                                    function_key, prior->graph_revision);
+                                if (reused_pages) {
+                                    membership = *prior;
+                                    reused_unchanged_graph = true;
+                                    ++reused_graph_count;
+                                } else if (reused_pages.error().code != core::DiagnosticCode::resource_unavailable) {
+                                    span.fail(reused_pages.error(), "reuse_prior_graph_pages");
+                                    return std::unexpected(reused_pages.error());
+                                }
+                            }
+                        }
+                    }
+                    if (reused_unchanged_graph) {
+                        // Membership is written below after its viewer-page references are fully present.
+                    } else {
+                        auto graph = build_global_dfg_function(function, page->row_sequences[index], generation_id,
+                                                               fence, task.lease_owner);
+                        if (!graph) {
+                            const auto frontier =
+                                project_session_detail::program_analysis_frontier_reason(graph.error());
+                            if (!frontier) {
+                                span.fail(graph.error(), "build_local_dfg");
+                                return std::unexpected(graph.error());
+                            }
+                            membership.availability = program_analysis::DfgFunctionAvailability::unavailable;
+                            membership.frontier_reason = *frontier;
+                            telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                                      "dfg_function_frontier", graph.error());
+                        } else {
+                            const auto body = global_dfg_body_store_->latest_function_body_record(function.key);
+                            if (!body || !body->has_value()) {
+                                const auto error =
+                                    body ? core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                             "A built Global DFG has no durable body-store reference")
+                                         : body.error();
+                                span.fail(error, "resolve_built_function_body");
+                                return std::unexpected(error);
+                            }
+                            if (body->value().body_revision != (*graph)->graph_version ||
+                                body->value().source_body_revision == 0U) {
+                                auto error = core::Error::make(
+                                    core::DiagnosticCode::conflict,
+                                    "Global DFG body-store reference does not match the staged local graph revision");
+                                span.fail(error, "validate_built_body_revision");
+                                return std::unexpected(std::move(error));
+                            }
+                            membership.availability = program_analysis::DfgFunctionAvailability::built;
+                            membership.body_locator = body->value().locator;
+                            membership.graph_revision = body->value().body_revision;
+                            membership.source_body_revision = body->value().source_body_revision;
+                            if (const auto pages = global_dfg_graph_page_store_->write_function_pages(
+                                    generation_id, fence, task.lease_owner, function_key, **graph);
+                                !pages) {
+                                span.fail(pages.error(), "persist_graph_section_pages");
+                                return std::unexpected(pages.error());
+                            }
+                            ++rebuilt_graph_count;
+                        }
+                    }
+                }
+                if (const auto written = program_analysis_catalog_->write_dfg_function(
+                        generation_id, fence, task.lease_owner, membership);
+                    !written) {
+                    span.fail(written.error(), "checkpoint_function_membership");
+                    return std::unexpected(written.error());
+                }
+            }
+            if (projection_->checkpoint().value != state.project_revision) {
+                auto error = core::Error::make(core::DiagnosticCode::conflict,
+                                               "Project source changed before the DFG batch checkpoint");
+                span.fail(error, "source_epoch_changed_before_checkpoint");
+                return std::unexpected(std::move(error));
+            }
+            span.attribute("recode.program_analysis.dfg_generation.reused_graph_count",
+                           static_cast<std::int64_t>(reused_graph_count));
+            span.attribute("recode.program_analysis.dfg_generation.rebuilt_graph_count",
+                           static_cast<std::int64_t>(rebuilt_graph_count));
+            const auto coverage = program_analysis_catalog_->staging_dfg_coverage(
+                generation_id, fence, task.lease_owner);
+            if (!coverage) {
+                span.fail(coverage.error(), "count_staged_membership");
+                return std::unexpected(coverage.error());
+            }
+            if (page->has_more) {
+                next.cursor = page->next_cursor;
+                next.generation_id = generation_id;
+                const auto yielded = task_queue_->yield_task(
+                    task.task_id, task.active_run_id, task.lease_owner,
+                    project_session_detail::serialize_program_semantics_build_task(next), coverage->functions_seen, 0U);
+                if (!yielded) {
+                    span.fail(yielded.error(), "yield_dfg_function_batch");
+                    return std::unexpected(yielded.error());
+                }
+                span.attribute("recode.program_analysis.dfg_generation.completed_functions",
+                               static_cast<std::int64_t>(coverage->functions_seen));
+                span.result("yielded_after_dfg_batch");
+                return task_queue::TaskHandlerResult{"dfg_generation_batch", false, true};
+            }
+            next.stage = "reconcile_graph_revisions";
+            next.generation_id = generation_id;
+            next.cursor.reset();
+            next.membership_cursor.reset();
+            const auto yielded = task_queue_->yield_task(
+                task.task_id, task.active_run_id, task.lease_owner,
+                project_session_detail::serialize_program_semantics_build_task(next), coverage->functions_seen, 0U);
+            if (!yielded) {
+                span.fail(yielded.error(), "yield_dfg_reconciliation_stage");
+                return std::unexpected(yielded.error());
+            }
+            span.result("yielded_for_graph_revision_reconciliation");
+            return task_queue::TaskHandlerResult{"dfg_generation_reconcile", false, true};
+        }
+
+        if (state.stage == "restore_dfg_for_psm") {
+            constexpr std::uint32_t restore_page_size = 8U;
+            const auto service = global_dfg_service();
+            if (!service) {
+                span.fail(service.error(), "acquire_global_dfg_for_restore");
+                return std::unexpected(service.error());
+            }
+            const auto page = program_analysis_catalog_->dfg_function_page(
+                generation_id,
+                state.membership_cursor ? std::optional<std::string_view>{*state.membership_cursor} : std::nullopt,
+                restore_page_size);
+            if (!page) {
+                span.fail(page.error(), "read_dfg_membership_for_restore");
+                return std::unexpected(page.error());
+            }
+            std::string last_key;
+            std::uint64_t restored_count{};
+            for (const auto& membership : page->functions) {
+                if (stop.stop_requested()) {
+                    const auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "PSM DFG restoration was stopped between graph bodies");
+                    span.fail(error, "stop_during_dfg_restore");
+                    return std::unexpected(error);
+                }
+                if (membership.availability == program_analysis::DfgFunctionAvailability::built) {
+                    const program_analysis::GlobalDfgFunctionBodyCatalogEntry body{
+                        membership.function_key,
+                        {membership.body_locator, membership.graph_revision, membership.source_body_revision}};
+                    const auto restored = program_analysis::restore_global_dfg_function_body(
+                        *global_dfg_body_store_, **service, body);
+                    if (!restored) {
+                        span.fail(restored.error(), "restore_canonical_dfg_body");
+                        return std::unexpected(restored.error());
+                    }
+                    ++restored_count;
+                }
+                last_key = membership.function_key;
+            }
+            if (projection_->checkpoint().value != state.project_revision) {
+                const auto error = core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Project source changed during PSM DFG restoration");
+                span.fail(error, "validate_source_after_dfg_restore");
+                return std::unexpected(error);
+            }
+            if (page->has_more) {
+                next.membership_cursor = last_key;
+                const auto yielded = task_queue_->yield_task(
+                    task.task_id, task.active_run_id, task.lease_owner,
+                    project_session_detail::serialize_program_semantics_build_task(next),
+                    task.progress_completed + restored_count, active_before->value().coverage.graphs_built);
+                if (!yielded) {
+                    span.fail(yielded.error(), "yield_dfg_restore_page");
+                    return std::unexpected(yielded.error());
+                }
+                span.attribute("recode.program_analysis.psm.dfg_restore_page_count",
+                               static_cast<std::int64_t>(restored_count));
+                span.result("yielded_after_dfg_restore_page");
+                return task_queue::TaskHandlerResult{"psm_dfg_restore_page", false, true};
+            }
+            next.stage = "build_psm";
+            next.membership_cursor.reset();
+            const auto yielded = task_queue_->yield_task(
+                task.task_id, task.active_run_id, task.lease_owner,
+                project_session_detail::serialize_program_semantics_build_task(next),
+                active_before->value().coverage.graphs_built, active_before->value().coverage.graphs_built);
+            if (!yielded) {
+                span.fail(yielded.error(), "yield_for_psm_build");
+                return std::unexpected(yielded.error());
+            }
+            span.attribute("recode.program_analysis.psm.dfg_restore_page_count",
+                           static_cast<std::int64_t>(restored_count));
+            span.result("yielded_for_psm_build");
+            return task_queue::TaskHandlerResult{"psm_dfg_restored", false, true};
+        }
+
+        if (state.stage == "build_psm") {
+            telemetry::Span psm_span{"program_analysis.task.build_psm_snapshot", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "program_analysis"};
+            psm_span.attribute("recode.program.id", config_.id.value());
+            psm_span.attribute("recode.program_analysis.dfg_generation.id", generation_id);
+            const auto already_published = program_analysis_catalog_->active_psm_generation();
+            if (!already_published) {
+                psm_span.fail(already_published.error(), "read_existing_psm_publication");
+                return std::unexpected(already_published.error());
+            }
+            if (already_published->has_value() && already_published->value().fresh &&
+                already_published->value().generation.dfg_generation_id == generation_id) {
+                psm_span.attribute("recode.program_analysis.psm.publication_reconciled", true);
+                psm_span.result("publication_reconciled");
+                span.result("psm_publication_reconciled");
+                return task_queue::TaskHandlerResult{"psm_generation_published", false};
+            }
+            auto process_build_admission =
+                program_analysis::ProcessPsmBuildAdmission::try_acquire();
+            if (!process_build_admission) {
+                constexpr auto retry_delay{std::chrono::seconds{2}};
+                psm_span.attribute("recode.program_analysis.psm_build.admission", "deferred_process_slot_busy");
+                psm_span.attribute("recode.program_analysis.psm_build.admission_retry_delay_ms",
+                                   static_cast<std::int64_t>(retry_delay.count() * 1000));
+                psm_span.result("yielded_for_process_admission");
+                telemetry::log(
+                    telemetry::Severity::info, "program_analysis",
+                    "Deferred whole-program PSM build because another project owns the process build slot",
+                    std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                               telemetry::Field{"recode.task.id", task.task_id},
+                               telemetry::Field{"recode.program_analysis.psm_build.admission_retry_delay_ms",
+                                                static_cast<std::int64_t>(retry_delay.count() * 1000)}});
+                const auto yielded = task_queue_->yield_task(
+                    task.task_id, task.active_run_id, task.lease_owner,
+                    project_session_detail::serialize_program_semantics_build_task(state),
+                    task.progress_completed, task.progress_total, retry_delay);
+                if (!yielded) {
+                    psm_span.fail(yielded.error(), "yield_for_process_admission");
+                    return std::unexpected(yielded.error());
+                }
+                span.attribute("recode.program_analysis.psm_build.admission", "deferred_process_slot_busy");
+                span.result("yielded_for_process_admission");
+                return task_queue::TaskHandlerResult{"psm_build_process_admission_wait", false, true};
+            }
+            psm_span.attribute("recode.program_analysis.psm_build.admission", "process_slot_acquired");
+            psm_span.attribute("recode.program_analysis.psm_build.maximum_active_process_builds",
+                               static_cast<std::int64_t>(1));
+            program_analysis::ProcessMemorySpanSampler process_memory_sampler{
+                psm_span, std::chrono::milliseconds{100},
+                program_analysis::runtime_psm_maximum_private_growth_bytes,
+                program_analysis::runtime_psm_minimum_available_physical_reserve_bytes};
+            process_memory_sampler.set_stage(program_analysis::ProcessPsmMemoryStage::admission);
+            const auto yield_for_memory_headroom = [&](std::string_view stage)
+                -> core::Result<task_queue::TaskHandlerResult> {
+                if (process_memory_sampler.hard_private_growth_limit_exceeded()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "PSM build exceeded the fixed process-private growth limit",
+                        "The same build would exceed the configured memory envelope again; reduce its working set or "
+                        "adjust the reviewed PSM memory policy before retrying.");
+                    psm_span.attribute("recode.program_analysis.psm_build.admission",
+                                       "rejected_fixed_private_growth_limit");
+                    psm_span.attribute("recode.program_analysis.psm_build.memory_pressure_stage", stage);
+                    psm_span.attribute("recode.program_analysis.psm_build.memory_pressure_reason",
+                                       "fixed_private_growth_limit_exceeded");
+                    psm_span.attribute("recode.program_analysis.psm_build.peak_private_growth_bytes",
+                                       static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                           process_memory_sampler.peak_private_growth_bytes(),
+                                           static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+                    psm_span.attribute("recode.program_analysis.psm_build.maximum_private_growth_bytes",
+                                       static_cast<std::int64_t>(
+                                           program_analysis::runtime_psm_maximum_private_growth_bytes));
+                    psm_span.fail(error, "fixed_private_growth_limit_exceeded");
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                              "psm_build_fixed_private_growth_limit", error);
+                    return std::unexpected(error);
+                }
+                constexpr auto retry_delay{std::chrono::seconds{10}};
+                psm_span.attribute("recode.program_analysis.psm_build.admission",
+                                   "deferred_system_memory_headroom");
+                psm_span.attribute("recode.program_analysis.psm_build.memory_pressure_stage", stage);
+                psm_span.attribute("recode.program_analysis.psm_build.memory_pressure_reason",
+                                   "sampled_host_headroom_or_private_growth_limit");
+                psm_span.attribute("recode.program_analysis.psm_build.admission_retry_delay_ms",
+                                   static_cast<std::int64_t>(retry_delay.count() * 1000));
+                telemetry::log(
+                    telemetry::Severity::info, "program_analysis",
+                    "Deferred PSM build after a sampled memory budget was exceeded",
+                    std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                               telemetry::Field{"recode.task.id", task.task_id},
+                               telemetry::Field{"stage", std::string{stage}},
+                               telemetry::Field{"minimum_available_physical_bytes",
+                                   static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                       process_memory_sampler.minimum_available_physical_bytes(),
+                                       static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
+                               telemetry::Field{"minimum_effective_growth_limit_bytes",
+                                   static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                       process_memory_sampler.minimum_effective_growth_limit_bytes(),
+                                       static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
+                               telemetry::Field{"peak_private_growth_bytes",
+                                   static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                       process_memory_sampler.peak_private_growth_bytes(),
+                                       static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
+                               telemetry::Field{"minimum_available_physical_reserve_bytes",
+                                   static_cast<std::int64_t>(
+                                       program_analysis::runtime_psm_minimum_available_physical_reserve_bytes)},
+                               telemetry::Field{"maximum_private_growth_bytes",
+                                   static_cast<std::int64_t>(
+                                       program_analysis::runtime_psm_maximum_private_growth_bytes)},
+                               telemetry::Field{"retry_delay_ms",
+                                   static_cast<std::int64_t>(retry_delay.count() * 1000)}});
+                process_memory_sampler.finish();
+                const auto yielded = task_queue_->yield_task(
+                    task.task_id, task.active_run_id, task.lease_owner,
+                    project_session_detail::serialize_program_semantics_build_task(state),
+                    task.progress_completed, task.progress_total, retry_delay);
+                if (!yielded) {
+                    psm_span.fail(yielded.error(), "yield_for_system_memory_headroom");
+                    return std::unexpected(yielded.error());
+                }
+                span.attribute("recode.program_analysis.psm_build.admission",
+                               "deferred_system_memory_headroom");
+                span.result("yielded_for_system_memory_headroom");
+                return task_queue::TaskHandlerResult{"psm_build_system_memory_headroom_wait", false, true};
+            };
+            // Keep every long-running PSM stage on the same cooperative stop path. The sampler runs
+            // independently, so these bounded checkpoints observe its latest sample without taking locks.
+            const auto psm_build_should_cancel = [&] {
+                return stop.stop_requested() || process_memory_sampler.memory_budget_exceeded();
+            };
+            if (process_memory_sampler.memory_budget_exceeded()) {
+                const auto deferred = yield_for_memory_headroom("before_psm_writer_claim");
+                if (!deferred)
+                    return std::unexpected(deferred.error());
+                return *deferred;
+            }
+            if (const auto claimed = program_analysis_catalog_->begin_psm_build(
+                    generation_id, state.project_revision, fence, task.lease_owner);
+                !claimed) {
+                psm_span.fail(claimed.error(), "claim_psm_writer_fence");
+                return std::unexpected(claimed.error());
+            }
+            psm_span.attribute("recode.program_analysis.psm_build.admission", "admitted");
+            const auto service = global_dfg_service();
+            if (!service) {
+                psm_span.fail(service.error(), "acquire_global_dfg_for_psm");
+                return std::unexpected(service.error());
+            }
+            auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+            if (!semantic_service) {
+                const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Class Recovery service factory returned no service");
+                psm_span.fail(error, "create_class_recovery_service");
+                return std::unexpected(error);
+            }
+            recode::core::contracts::SemanticSnapshotStoreLimits store_limits;
+            store_limits.maximum_snapshot_bytes = 256U * 1024U * 1024U;
+            store_limits.maximum_store_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+            recode::services::class_recovery::FileSemanticSnapshotStore snapshot_store{
+                config_.directory / "program-analysis" / "psm-snapshots", store_limits};
+            recode::core::contracts::ClassRecoveryBuildPolicy policy;
+            policy.is_cancelled = [stop, &process_memory_sampler] {
+                if (stop.stop_requested())
+                    return true;
+                // Check the process envelope at the same cooperative boundaries where Class Recovery checks
+                // cancellation. The background sampler catches long stages, while this synchronous sample avoids
+                // waiting for its timer when the solver is already at a safe stopping point.
+                process_memory_sampler.sample_now();
+                return process_memory_sampler.memory_budget_exceeded();
+            };
+            policy.maximum_functions = program_analysis::runtime_psm_maximum_functions;
+            policy.maximum_estimated_graph_projection_bytes =
+                program_analysis::runtime_psm_maximum_graph_projection_bytes;
+            policy.maximum_occurrences = program_analysis::runtime_psm_maximum_occurrences;
+            policy.maximum_work_items = program_analysis::runtime_psm_maximum_work_items;
+            policy.on_stage = [&process_memory_sampler](std::string_view stage) {
+                using program_analysis::ProcessPsmMemoryStage;
+                if (stage == "function_inventory")
+                    process_memory_sampler.set_stage(ProcessPsmMemoryStage::function_inventory);
+                else if (stage == "graph_handoff")
+                    process_memory_sampler.set_stage(ProcessPsmMemoryStage::graph_handoff);
+                else if (stage == "global_memory_transfers")
+                    process_memory_sampler.set_stage(ProcessPsmMemoryStage::global_memory_transfers);
+                else if (stage == "memory_state_type_transfers")
+                    process_memory_sampler.set_stage(ProcessPsmMemoryStage::memory_state_type_transfers);
+                else if (stage == "interprocedural_memory_type_transfers")
+                    process_memory_sampler.set_stage(ProcessPsmMemoryStage::interprocedural_memory_type_transfers);
+                else if (stage == "derive_use_observations")
+                    process_memory_sampler.set_stage(ProcessPsmMemoryStage::derive_use_observations);
+                else if (stage == "graph_projection_release")
+                    process_memory_sampler.set_stage(ProcessPsmMemoryStage::graph_projection_release);
+                else if (stage == "snapshot_encoding")
+                    process_memory_sampler.set_stage(ProcessPsmMemoryStage::snapshot_encoding);
+            };
+            program_analysis::annotate_runtime_psm_build_limits(psm_span);
+            recode::core::contracts::SemanticProgramSourceManifest source_manifest;
+            std::shared_ptr<pe_service::PeImage> primary_image;
+            std::shared_ptr<const core::ArchitectureDescription> source_architecture;
+            core::BinaryArtifact primary_artifact;
+            process_memory_sampler.set_stage(program_analysis::ProcessPsmMemoryStage::source_manifest);
+            {
+                std::scoped_lock session_lock{mutex_};
+                primary_image = image_;
+                source_architecture = architecture_;
+                primary_artifact = config_.primary_artifact;
+            }
+            telemetry::Span source_manifest_span{"program_analysis.psm_build.source_manifest",
+                                                 telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                 "program_analysis"};
+            if (primary_image && source_architecture && primary_artifact.format == "PE") {
+                const auto& parsed_image = primary_image->parsed_image();
+                const auto source_bytes = parsed_image.file_bytes();
+                const auto source_digest = core::sha256_digest_hex(
+                    std::span<const std::uint8_t>{source_bytes});
+                const auto source_byte_count = static_cast<std::uint64_t>(source_bytes.size());
+                if ((primary_artifact.byte_size != 0U && primary_artifact.byte_size != source_byte_count) ||
+                    (!primary_artifact.sha256.empty() && primary_artifact.sha256 != source_digest)) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "The loaded primary image no longer matches the project's pinned artifact identity",
+                        "Restore the pinned primary artifact bytes before building the Program Semantic Model.");
+                    source_manifest_span.fail(error, "validate_primary_artifact_identity");
+                    psm_span.fail(error, "capture_source_manifest");
+                    return std::unexpected(error);
+                }
+                primary_artifact.byte_size = source_byte_count;
+                primary_artifact.sha256 = source_digest;
+
+                // The runtime's current PE inventory contains the primary image only. Mark it partial so the PSM
+                // can map primary-image evidence without claiming that imported or dynamically loaded modules are
+                // known to be absent.
+                core::contracts::PeLoadResult primary_module_facts;
+                primary_module_facts.artifact = primary_artifact;
+                primary_module_facts.architecture = *source_architecture;
+                primary_module_facts.details.machine =
+                    std::string{pe::machine_name(parsed_image.coff_header().machine)};
+                primary_module_facts.details.image_base = parsed_image.optional_header().image_base;
+                primary_module_facts.details.image_size = parsed_image.image_size();
+                const auto captured_manifest =
+                    program_analysis::capture_primary_pe_source_manifest(
+                        primary_module_facts, "primary:" + primary_artifact.id.value(),
+                        core::Address{source_architecture->code_space, primary_module_facts.details.image_base});
+                if (!captured_manifest) {
+                    source_manifest_span.fail(captured_manifest.error(), "build_primary_pe_manifest");
+                    psm_span.fail(captured_manifest.error(), "capture_source_manifest");
+                    return std::unexpected(captured_manifest.error());
+                }
+                source_manifest = *captured_manifest;
+                source_manifest_span.attribute("recode.program_analysis.source_manifest.capture",
+                                               "primary_pe_partial_inventory");
+                source_manifest_span.attribute("recode.program_analysis.source_manifest.module_count",
+                                               static_cast<std::int64_t>(source_manifest.modules.size()));
+                source_manifest_span.attribute("recode.program_analysis.source_manifest.inventory_complete",
+                                               source_manifest.module_mapping_is_complete);
+                source_manifest_span.attribute("recode.program_analysis.source_manifest.image_set_identity_available",
+                                               source_manifest.image_set_content_id.has_value());
+                source_manifest_span.attribute("recode.program_analysis.source_manifest.architecture_available",
+                                               source_manifest.target_architecture_identity.has_value());
+                source_manifest_span.result("captured_partial_primary_pe");
+                telemetry::log(
+                    telemetry::Severity::info, "program_analysis",
+                    "Captured a content-qualified primary PE mapping for the Program Semantic Model",
+                    std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                               telemetry::Field{"recode.program_analysis.source_manifest.module_count",
+                                                static_cast<std::int64_t>(source_manifest.modules.size())},
+                               telemetry::Field{"recode.program_analysis.source_manifest.inventory_complete", false},
+                               telemetry::Field{"recode.program_analysis.source_manifest.image_set_identity_available",
+                                                source_manifest.image_set_content_id.has_value()}});
+            } else {
+                if (source_architecture && !source_architecture->language_id.empty())
+                    source_manifest.target_architecture_identity = source_architecture->language_id;
+                source_manifest_span.attribute("recode.program_analysis.source_manifest.capture",
+                                               source_architecture ? "architecture_only" : "unavailable");
+                source_manifest_span.attribute("recode.program_analysis.source_manifest.module_count",
+                                               static_cast<std::int64_t>(0));
+                source_manifest_span.attribute("recode.program_analysis.source_manifest.inventory_complete", false);
+                source_manifest_span.attribute("recode.program_analysis.source_manifest.image_set_identity_available",
+                                               false);
+                source_manifest_span.attribute("recode.program_analysis.source_manifest.architecture_available",
+                                               source_manifest.target_architecture_identity.has_value());
+                source_manifest_span.result(source_architecture ? "captured_architecture_only" : "unavailable");
+            }
+            const auto before_snapshot_publication =
+                [&](const recode::core::contracts::ProgramSemanticModel& model) -> core::Result<void> {
+                process_memory_sampler.set_stage(program_analysis::ProcessPsmMemoryStage::query_index);
+                telemetry::Span index_span{"program_analysis.task.materialize_psm_query_index",
+                                           telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                           "program_analysis"};
+                const auto psm_id_material = generation_id + ":" + model.model_id + ":psm-query-index-v6";
+                const auto psm_generation_id = "psm-" + core::sha256_digest_hex(psm_id_material);
+                if (psm_build_should_cancel()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::cancelled,
+                        "PSM query-index materialization was cancelled by task stop or memory admission");
+                    index_span.fail(error, "cancel_before_index_materialization");
+                    return std::unexpected(error);
+                }
+                const auto begun = program_analysis_catalog_->begin_psm_query_index(
+                    psm_generation_id, generation_id, state.project_revision, model.model_id, fence, task.lease_owner);
+                if (!begun) {
+                    index_span.fail(begun.error(), "begin_index_generation");
+                    return std::unexpected(begun.error());
+                }
+                if (*begun) {
+                    index_span.attribute("recode.program_analysis.psm_query_index.reused", true);
+                    index_span.result("reused");
+                    return {};
+                }
+
+                const auto function_key_for_index = [&](std::uint32_t function_index)
+                    -> core::Result<std::string> {
+                    if (function_index >= model.functions.size())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "PSM object-group membership references an absent function manifest"));
+                    return project_session_detail::program_function_key(model.functions[function_index].function);
+                };
+                // Store function keys once per generation; field rows keep only compact dense function ordinals.
+                constexpr std::size_t function_identity_batch_size{128U};
+                std::vector<program_analysis::PsmFunctionIdentityIndexRow> function_identity_batch;
+                function_identity_batch.reserve(function_identity_batch_size);
+                const auto flush_function_identities = [&]() -> core::Result<void> {
+                    if (function_identity_batch.empty())
+                        return {};
+                    const auto written = program_analysis_catalog_->write_psm_function_identity_page(
+                        psm_generation_id, fence, task.lease_owner, function_identity_batch);
+                    if (!written)
+                        return std::unexpected(written.error());
+                    function_identity_batch.clear();
+                    return {};
+                };
+                for (std::size_t function_index{}; function_index < model.functions.size(); ++function_index) {
+                    if ((function_index & 0xffU) == 0U && psm_build_should_cancel())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::cancelled,
+                            "PSM function-identity index materialization was cancelled by task stop "
+                            "or memory admission"));
+                    const auto function_key = function_key_for_index(static_cast<std::uint32_t>(function_index));
+                    if (!function_key)
+                        return std::unexpected(function_key.error());
+                    function_identity_batch.push_back(program_analysis::PsmFunctionIdentityIndexRow{
+                        static_cast<std::uint32_t>(function_index), *function_key});
+                    if (function_identity_batch.size() == function_identity_batch_size) {
+                        if (const auto flushed = flush_function_identities(); !flushed)
+                            return std::unexpected(flushed.error());
+                    }
+                }
+                if (const auto flushed = flush_function_identities(); !flushed)
+                    return std::unexpected(flushed.error());
+                constexpr std::size_t index_batch_size{128U};
+                std::vector<program_analysis::PsmNodeViewIndexRow> node_view_batch;
+                node_view_batch.reserve(index_batch_size);
+                std::uint64_t node_view_count{};
+                const auto flush_node_views = [&]() -> core::Result<void> {
+                    if (node_view_batch.empty())
+                        return {};
+                    const auto written = program_analysis_catalog_->write_psm_node_view_index_page(
+                        psm_generation_id, fence, task.lease_owner, node_view_batch);
+                    if (!written)
+                        return std::unexpected(written.error());
+                    if (*written > std::numeric_limits<std::uint64_t>::max() - node_view_count)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "PSM unique node-view posting count exceeds its durable format"));
+                    node_view_count += *written;
+                    node_view_batch.clear();
+                    return {};
+                };
+                const auto node_view_kind_name = [](core::contracts::SemanticNodeKind kind) -> std::string_view {
+                    using Kind = core::contracts::SemanticNodeKind;
+                    switch (kind) {
+                    case Kind::value: return "value";
+                    case Kind::operation: return "operation";
+                    case Kind::global_memory: return "global_memory";
+                    case Kind::implicit_entry_port: return "implicit_entry_port";
+                    }
+                    return "unknown";
+                };
+                std::vector<program_analysis::PsmFunctionGroupIndexRow> group_batch;
+                group_batch.reserve(index_batch_size);
+                const auto flush_groups = [&]() -> core::Result<void> {
+                    if (group_batch.empty())
+                        return {};
+                    const auto written = program_analysis_catalog_->write_psm_group_index_page(
+                        psm_generation_id, fence, task.lease_owner, group_batch);
+                    if (!written)
+                        return std::unexpected(written.error());
+                    group_batch.clear();
+                    return {};
+                };
+                for (std::size_t group_index{}; group_index < model.object_groups.size(); ++group_index) {
+                    if ((group_index & 0xffU) == 0U && psm_build_should_cancel()) {
+                        const auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                            "PSM query-index materialization was cancelled by task stop or memory admission");
+                        index_span.fail(error, "cancel_during_group_projection");
+                        return std::unexpected(error);
+                    }
+                    const auto group = model.object_groups.view(group_index);
+                    const auto make_row = [&](std::string function_key, std::uint32_t root_count) {
+                        return program_analysis::PsmFunctionGroupIndexRow{
+                            std::move(function_key), group.id, root_count,
+                            static_cast<std::uint32_t>(group.root_occurrences.size()),
+                            static_cast<std::uint32_t>(group.field_indexes.size()),
+                            static_cast<std::uint32_t>(group.related_object_groups.size()), group.incomplete,
+                            group.stack_activation_ambiguous, group.observed_layout_shape, group.abstract_region};
+                    };
+                    std::map<std::string, std::uint32_t, std::less<>> roots_by_function;
+                    std::uint64_t node_view_cancellation_poll_count{};
+                    const auto add_node_view = [&](std::uint32_t occurrence_index,
+                                                   std::string_view occurrence_role) -> core::Result<void> {
+                        if ((node_view_cancellation_poll_count++ & 0xffU) == 0U &&
+                            psm_build_should_cancel())
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::cancelled,
+                                "PSM node-view projection was cancelled by task stop or memory admission"));
+                        if (occurrence_index >= model.occurrences.size())
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "PSM object-group " + std::string{occurrence_role} +
+                                    " references an absent occurrence"));
+                        const auto node = model.occurrences[occurrence_index];
+                        auto function_key = function_key_for_index(node.function_index);
+                        if (!function_key)
+                            return std::unexpected(function_key.error());
+                        const auto kind_name = node_view_kind_name(node.kind);
+                        if (kind_name == "unknown")
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "PSM object-group occurrence has an unsupported node kind"));
+                        roots_by_function.try_emplace(*function_key, 0U);
+                        node_view_batch.push_back({*function_key, std::string{kind_name}, node.local_id, group.id});
+                        if (node_view_batch.size() == index_batch_size) {
+                            if (const auto flushed = flush_node_views(); !flushed)
+                                return std::unexpected(flushed.error());
+                        }
+                        return {};
+                    };
+                    for (const auto occurrence_index : group.root_occurrences) {
+                        if ((node_view_cancellation_poll_count++ & 0xffU) == 0U &&
+                            psm_build_should_cancel()) {
+                            const auto error = core::Error::make(
+                                core::DiagnosticCode::cancelled,
+                                "PSM node-view root projection was cancelled by task stop or memory admission");
+                            index_span.fail(error, "cancel_during_node_view_root_projection");
+                            return std::unexpected(error);
+                        }
+                        if (occurrence_index >= model.occurrences.size()) {
+                            const auto error = core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "PSM object-group root references an absent occurrence");
+                            index_span.fail(error, "validate_group_root_occurrence");
+                            return std::unexpected(error);
+                        }
+                        const auto node = model.occurrences[occurrence_index];
+                        auto function_key = function_key_for_index(node.function_index);
+                        if (!function_key) {
+                            index_span.fail(function_key.error(), "resolve_group_root_function");
+                            return std::unexpected(function_key.error());
+                        }
+                        auto& root_count = roots_by_function[*function_key];
+                        if (root_count == std::numeric_limits<std::uint32_t>::max()) {
+                            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                                 "PSM per-function root count exceeds the index format");
+                            index_span.fail(error, "bound_group_root_count");
+                            return std::unexpected(error);
+                        }
+                        ++root_count;
+                        if (const auto indexed = add_node_view(occurrence_index, "root"); !indexed) {
+                            index_span.fail(indexed.error(), "index_group_root_view");
+                            return std::unexpected(indexed.error());
+                        }
+                    }
+                    // A field access node is also a useful object-view entry point even when it is not itself a
+                    // candidate root. Index the access operation and its logical contents separately; the
+                    // composite DFG identity keeps operation and value IDs from colliding.
+                    std::size_t group_field_ordinal{};
+                    for (const auto field_index : group.field_indexes) {
+                        if ((group_field_ordinal++ & 0xffU) == 0U && psm_build_should_cancel()) {
+                            const auto error = core::Error::make(
+                                core::DiagnosticCode::cancelled,
+                                "PSM node-view projection was cancelled by task stop or memory admission");
+                            index_span.fail(error, "cancel_during_node_view_field_projection");
+                            return std::unexpected(error);
+                        }
+                        if (field_index >= model.fields.size()) {
+                            const auto error = core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "PSM object-group field list references an absent observation");
+                            index_span.fail(error, "validate_group_field_occurrence");
+                            return std::unexpected(error);
+                        }
+                        const auto field = model.fields.view(field_index);
+                        if (field.owner_group != group.id) {
+                            const auto error = core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "PSM object-group field list contains an observation owned by another group");
+                            index_span.fail(error, "validate_group_field_owner");
+                            return std::unexpected(error);
+                        }
+                        if (const auto indexed = add_node_view(field.operation_occurrence, "field operation");
+                            !indexed) {
+                            index_span.fail(indexed.error(), "index_group_field_operation_view");
+                            return std::unexpected(indexed.error());
+                        }
+                        if (field.content_occurrence) {
+                            if (const auto indexed = add_node_view(*field.content_occurrence, "field content");
+                                !indexed) {
+                                index_span.fail(indexed.error(), "index_group_field_content_view");
+                                return std::unexpected(indexed.error());
+                            }
+                        }
+                    }
+                    if (roots_by_function.empty()) {
+                        group_batch.push_back(make_row({}, 0U));
+                        if (group_batch.size() == index_batch_size) {
+                            if (const auto flushed = flush_groups(); !flushed) {
+                                index_span.fail(flushed.error(), "write_unrooted_group_page");
+                                return std::unexpected(flushed.error());
+                            }
+                        }
+                    } else {
+                        std::uint64_t group_membership_poll_count{};
+                        for (const auto& [function_key, root_count] : roots_by_function) {
+                            if ((group_membership_poll_count++ & 0xffU) == 0U &&
+                                psm_build_should_cancel()) {
+                                const auto error = core::Error::make(
+                                    core::DiagnosticCode::cancelled,
+                                    "PSM group-membership projection was cancelled by task stop or memory admission");
+                                index_span.fail(error, "cancel_during_group_membership_projection");
+                                return std::unexpected(error);
+                            }
+                            group_batch.push_back(make_row(function_key, root_count));
+                            if (group_batch.size() == index_batch_size) {
+                                if (const auto flushed = flush_groups(); !flushed) {
+                                    index_span.fail(flushed.error(), "write_group_membership_page");
+                                    return std::unexpected(flushed.error());
+                                }
+                            }
+                        }
+                    }
+                }
+                if (const auto flushed = flush_groups(); !flushed) {
+                    index_span.fail(flushed.error(), "flush_group_memberships");
+                    return std::unexpected(flushed.error());
+                }
+                if (const auto flushed = flush_node_views(); !flushed) {
+                    index_span.fail(flushed.error(), "flush_node_view_pages");
+                    return std::unexpected(flushed.error());
+                }
+
+                std::vector<program_analysis::PsmGroupRelationIndexRow> relation_batch;
+                relation_batch.reserve(index_batch_size);
+                std::uint64_t relation_count{};
+                const auto flush_relations = [&]() -> core::Result<void> {
+                    if (relation_batch.empty())
+                        return {};
+                    const auto written = program_analysis_catalog_->write_psm_group_relation_index_page(
+                        psm_generation_id, fence, task.lease_owner, relation_batch);
+                    if (!written)
+                        return std::unexpected(written.error());
+                    relation_batch.clear();
+                    return {};
+                };
+                for (std::size_t group_index{}; group_index < model.object_groups.size(); ++group_index) {
+                    if ((group_index & 0xffU) == 0U && psm_build_should_cancel()) {
+                        const auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                            "PSM relation-index materialization was cancelled by task stop or memory admission");
+                        index_span.fail(error, "cancel_during_group_relations");
+                        return std::unexpected(error);
+                    }
+                    const auto group = model.object_groups.view(group_index);
+                    std::vector<std::uint32_t> related_groups{
+                        group.related_object_groups.begin(), group.related_object_groups.end()};
+                    std::ranges::sort(related_groups);
+                    related_groups.erase(std::unique(related_groups.begin(), related_groups.end()),
+                                         related_groups.end());
+                    for (const auto related_group_id : related_groups) {
+                        if (related_group_id >= model.object_groups.size() || related_group_id == group.id) {
+                            const auto error = core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "PSM object-group relationship references an absent or identical group");
+                            index_span.fail(error, "validate_related_object_group");
+                            return std::unexpected(error);
+                        }
+                        if (relation_count == std::numeric_limits<std::uint64_t>::max()) {
+                            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                                 "PSM relation count exceeds its durable index format");
+                            index_span.fail(error, "bound_group_relation_count");
+                            return std::unexpected(error);
+                        }
+                        ++relation_count;
+                        relation_batch.push_back({group.id, related_group_id});
+                        if (relation_batch.size() == index_batch_size) {
+                            if (const auto flushed = flush_relations(); !flushed) {
+                                index_span.fail(flushed.error(), "write_group_relation_page");
+                                return std::unexpected(flushed.error());
+                            }
+                        }
+                    }
+                }
+                if (const auto flushed = flush_relations(); !flushed) {
+                    index_span.fail(flushed.error(), "flush_group_relations");
+                    return std::unexpected(flushed.error());
+                }
+
+                using Json = nlohmann::json;
+                // JavaScript numbers are exact only through 2^53-1; keep larger Low-P-code identities as decimal text.
+                const auto local_id_json = [](std::uint64_t local_id) -> Json {
+                    constexpr std::uint64_t max_exact_json_integer{9'007'199'254'740'991ULL};
+                    // Parentheses select nlohmann::json's scalar constructor; braces would create a one-item array.
+                    return local_id <= max_exact_json_integer ? Json(local_id) : Json{std::to_string(local_id)};
+                };
+                const auto evidence_name = [](core::contracts::SemanticEvidenceStrength strength) {
+                    switch (strength) {
+                    case core::contracts::SemanticEvidenceStrength::must: return "must";
+                    case core::contracts::SemanticEvidenceStrength::may: return "may";
+                    case core::contracts::SemanticEvidenceStrength::hypothesis: return "hypothesis";
+                    case core::contracts::SemanticEvidenceStrength::unknown: return "unknown";
+                    }
+                    return "unknown";
+                };
+                const auto predicate_name = [](core::contracts::GlobalDfgPredicateOperator predicate) {
+                    using Predicate = core::contracts::GlobalDfgPredicateOperator;
+                    switch (predicate) {
+                    case Predicate::equal: return "equal";
+                    case Predicate::not_equal: return "not_equal";
+                    case Predicate::signed_less: return "signed_less";
+                    case Predicate::signed_less_equal: return "signed_less_equal";
+                    case Predicate::signed_greater: return "signed_greater";
+                    case Predicate::signed_greater_equal: return "signed_greater_equal";
+                    case Predicate::unsigned_less: return "unsigned_less";
+                    case Predicate::unsigned_less_equal: return "unsigned_less_equal";
+                    case Predicate::unsigned_greater: return "unsigned_greater";
+                    case Predicate::unsigned_greater_equal: return "unsigned_greater_equal";
+                    case Predicate::nonzero: return "nonzero";
+                    case Predicate::zero: return "zero";
+                    }
+                    return "unknown";
+                };
+                const auto node_kind_name = [](core::contracts::SemanticNodeKind kind) {
+                    switch (kind) {
+                    case core::contracts::SemanticNodeKind::value: return "value";
+                    case core::contracts::SemanticNodeKind::operation: return "operation";
+                    case core::contracts::SemanticNodeKind::global_memory: return "global_memory";
+                    case core::contracts::SemanticNodeKind::implicit_entry_port: return "implicit_entry_port";
+                    }
+                    return "unknown";
+                };
+                const auto occurrence_reference = [&](std::uint32_t occurrence_index) -> core::Result<Json> {
+                    if (occurrence_index >= model.occurrences.size())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "PSM context predicate references an absent value occurrence"));
+                    const auto occurrence = model.occurrences[occurrence_index];
+                    auto function_key = function_key_for_index(occurrence.function_index);
+                    if (!function_key)
+                        return std::unexpected(function_key.error());
+                    return Json{{"functionKey", *function_key}, {"nodeKind", node_kind_name(occurrence.kind)},
+                                {"localId", local_id_json(occurrence.local_id)},
+                                {"stableAnchor", occurrence.stable_anchor}};
+                };
+                const auto predicate_json = [&](const core::contracts::SemanticGuardPredicate& predicate)
+                    -> core::Result<Json> {
+                    auto left = occurrence_reference(predicate.left_occurrence);
+                    auto branch = occurrence_reference(predicate.branch_condition_occurrence);
+                    if (!left || !branch)
+                        return std::unexpected(!left ? left.error() : branch.error());
+                    Json right = nullptr;
+                    if (predicate.right_occurrence) {
+                        auto resolved = occurrence_reference(*predicate.right_occurrence);
+                        if (!resolved)
+                            return std::unexpected(resolved.error());
+                        right = std::move(*resolved);
+                    }
+                    Json comparison = nullptr;
+                    if (predicate.comparison_operation_occurrence) {
+                        auto resolved = occurrence_reference(*predicate.comparison_operation_occurrence);
+                        if (!resolved)
+                            return std::unexpected(resolved.error());
+                        comparison = std::move(*resolved);
+                    }
+                    return Json{{"left", std::move(*left)}, {"right", std::move(right)},
+                        {"branchCondition", std::move(*branch)}, {"comparisonOperation", std::move(comparison)},
+                        {"alternativeGroup", predicate.alternative_group}, {"controllingEdge", predicate.controlling_edge},
+                        {"operator", predicate_name(predicate.predicate)}, {"evidence", evidence_name(predicate.strength)},
+                        {"leftWidthBits", predicate.left_width_bits}, {"rightWidthBits", predicate.right_width_bits},
+                        {"leftMask", predicate.left_operand_mask
+                             ? Json{std::to_string(*predicate.left_operand_mask)} : Json{nullptr}},
+                        {"rightMask", predicate.right_operand_mask
+                             ? Json{std::to_string(*predicate.right_operand_mask)} : Json{nullptr}}};
+                };
+                constexpr std::size_t context_batch_size{128U};
+                std::vector<program_analysis::PsmContextIndexRow> context_batch;
+                context_batch.reserve(context_batch_size);
+                const auto flush_contexts = [&]() -> core::Result<void> {
+                    if (context_batch.empty())
+                        return {};
+                    const auto written = program_analysis_catalog_->write_psm_context_index_page(
+                        psm_generation_id, fence, task.lease_owner, context_batch);
+                    if (!written)
+                        return std::unexpected(written.error());
+                    context_batch.clear();
+                    return {};
+                };
+                for (std::size_t context_index{}; context_index < model.contexts.size(); ++context_index) {
+                    if ((context_index & 0xffU) == 0U && psm_build_should_cancel()) {
+                        const auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                            "PSM context-index materialization was cancelled by task stop or memory admission");
+                        index_span.fail(error, "cancel_during_context_projection");
+                        return std::unexpected(error);
+                    }
+                    if (context_index > std::numeric_limits<std::uint32_t>::max()) {
+                        const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                             "PSM context IDs exceed the durable index format");
+                        index_span.fail(error, "bound_context_id");
+                        return std::unexpected(error);
+                    }
+                    const auto context = model.contexts.view(context_index);
+                    Json context_json{{"contextId", context.id}, {"predicate", context.predicate},
+                        {"evidence", evidence_name(context.strength)}, {"functionKey", nullptr}, {"subject", nullptr},
+                        {"alternativeContexts", context.alternative_contexts},
+                        {"conjunctiveContexts", context.conjunctive_contexts},
+                        {"typedPredicates", Json::array()}, {"guardAlternatives", Json::array()}};
+                    if (context.function_index != std::numeric_limits<std::uint32_t>::max()) {
+                        auto function_key = function_key_for_index(context.function_index);
+                        if (!function_key) {
+                            index_span.fail(function_key.error(), "resolve_context_function");
+                            return std::unexpected(function_key.error());
+                        }
+                        context_json["functionKey"] = *function_key;
+                    }
+                    if (context.subject_occurrence) {
+                        auto subject = occurrence_reference(*context.subject_occurrence);
+                        if (!subject) {
+                            index_span.fail(subject.error(), "resolve_context_subject");
+                            return std::unexpected(subject.error());
+                        }
+                        context_json["subject"] = std::move(*subject);
+                    }
+                    for (const auto& typed_predicate : context.typed_predicates) {
+                        auto encoded = predicate_json(typed_predicate);
+                        if (!encoded) {
+                            index_span.fail(encoded.error(), "encode_typed_context_predicate");
+                            return std::unexpected(encoded.error());
+                        }
+                        context_json["typedPredicates"].push_back(std::move(*encoded));
+                    }
+                    try {
+                        for (std::size_t alternative_index{}; alternative_index < context.guard_routes.size();
+                             ++alternative_index) {
+                            const auto alternative = context.guard_alternative(alternative_index);
+                            Json predicates = Json::array();
+                            for (const auto& guard_predicate : alternative.predicates) {
+                                auto encoded = predicate_json(guard_predicate);
+                                if (!encoded) {
+                                    index_span.fail(encoded.error(), "encode_guard_route_predicate");
+                                    return std::unexpected(encoded.error());
+                                }
+                                predicates.push_back(std::move(*encoded));
+                            }
+                            context_json["guardAlternatives"].push_back(
+                                Json{{"complete", alternative.complete}, {"predicates", std::move(predicates)}});
+                        }
+                    } catch (const std::exception& exception) {
+                        const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                            std::string{"PSM context guard-route storage is corrupt: "} + exception.what());
+                        index_span.fail(error, "read_guard_route");
+                        return std::unexpected(error);
+                    }
+                    context_batch.push_back({context.id, context_json.dump()});
+                    if (context_batch.size() == context_batch_size) {
+                        if (const auto flushed = flush_contexts(); !flushed) {
+                            index_span.fail(flushed.error(), "write_context_index_page");
+                            return std::unexpected(flushed.error());
+                        }
+                    }
+                }
+                if (const auto flushed = flush_contexts(); !flushed) {
+                    index_span.fail(flushed.error(), "flush_context_index");
+                    return std::unexpected(flushed.error());
+                }
+
+                const auto relation_kind_name = [](core::contracts::SemanticRelationKind kind) {
+                    using Kind = core::contracts::SemanticRelationKind;
+                    switch (kind) {
+                    case Kind::exact_bits: return "exact_bits";
+                    case Kind::computed_dependency: return "computed_dependency";
+                    case Kind::same_object: return "same_object";
+                    case Kind::may_alias: return "may_alias";
+                    case Kind::subobject: return "subobject";
+                    case Kind::points_to: return "points_to";
+                    case Kind::same_type: return "same_type";
+                    case Kind::compatible_type: return "compatible_type";
+                    case Kind::semantic_tag: return "semantic_tag";
+                    case Kind::call_argument: return "call_argument";
+                    case Kind::call_return: return "call_return";
+                    case Kind::phi_alternative: return "phi_alternative";
+                    case Kind::memory_value: return "memory_value";
+                    case Kind::address_expression: return "address_expression";
+                    case Kind::semantic_quantity: return "semantic_quantity";
+                    case Kind::external_callback_capture: return "external_callback_capture";
+                    case Kind::external_callback_event: return "external_callback_event";
+                    case Kind::type_assignability: return "type_assignability";
+                    }
+                    return "unknown";
+                };
+                const auto semantic_transformation_name = [](core::contracts::SemanticTransformationKind kind) {
+                    using Kind = core::contracts::SemanticTransformationKind;
+                    switch (kind) {
+                    case Kind::unspecified: return "unspecified";
+                    case Kind::exact_identity: return "exact_identity";
+                    case Kind::extraction: return "extraction";
+                    case Kind::composition: return "composition";
+                    case Kind::inversion: return "inversion";
+                    case Kind::sign_extension: return "sign_extension";
+                    case Kind::zero_extension: return "zero_extension";
+                    case Kind::constant_fill: return "constant_fill";
+                    case Kind::mask: return "mask";
+                    case Kind::computed: return "computed";
+                    case Kind::memory_load: return "memory_load";
+                    case Kind::memory_store: return "memory_store";
+                    case Kind::call_argument: return "call_argument";
+                    case Kind::call_return: return "call_return";
+                    case Kind::phi_alternative: return "phi_alternative";
+                    case Kind::address_calculation: return "address_calculation";
+                    case Kind::unresolved: return "unresolved";
+                    }
+                    return "unknown";
+                };
+                constexpr std::size_t semantic_relation_batch_size{16U};
+                std::vector<program_analysis::PsmSemanticRelationIndexRow> semantic_relation_batch;
+                semantic_relation_batch.reserve(semantic_relation_batch_size);
+                constexpr std::size_t semantic_proof_batch_size{64U};
+                std::vector<program_analysis::PsmSemanticProofIndexRow> semantic_proof_batch;
+                semantic_proof_batch.reserve(semantic_proof_batch_size);
+                std::uint64_t semantic_relation_count{};
+                std::uint64_t semantic_relation_proof_count{};
+                const auto flush_semantic_relations = [&]() -> core::Result<void> {
+                    if (semantic_relation_batch.empty())
+                        return {};
+                    const auto written = program_analysis_catalog_->write_psm_semantic_relation_index_page(
+                        psm_generation_id, fence, task.lease_owner, semantic_relation_batch);
+                    if (!written)
+                        return std::unexpected(written.error());
+                    semantic_relation_batch.clear();
+                    return {};
+                };
+                const auto flush_semantic_proofs = [&]() -> core::Result<void> {
+                    if (semantic_proof_batch.empty())
+                        return {};
+                    const auto written = program_analysis_catalog_->write_psm_semantic_proof_index_page(
+                        psm_generation_id, fence, task.lease_owner, semantic_proof_batch);
+                    if (!written)
+                        return std::unexpected(written.error());
+                    semantic_proof_batch.clear();
+                    return {};
+                };
+                if (model.relations.size() > std::numeric_limits<std::uint32_t>::max()) {
+                    const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                        "PSM semantic relation identities exceed the durable relation-index format");
+                    index_span.fail(error, "bound_semantic_relation_index");
+                    return std::unexpected(error);
+                }
+                for (std::size_t relation_index{}; relation_index < model.relations.size(); ++relation_index) {
+                    if ((relation_index & 0xffU) == 0U && psm_build_should_cancel()) {
+                        const auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                            "PSM semantic-relation projection was cancelled by task stop or memory admission");
+                        index_span.fail(error, "cancel_during_semantic_relation_projection");
+                        return std::unexpected(error);
+                    }
+                    core::contracts::SemanticRelationFactView relation;
+                    try {
+                        relation = model.relations.view(relation_index);
+                    } catch (const std::exception& exception) {
+                        const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                            std::string{"PSM relation table is corrupt: "} + exception.what());
+                        index_span.fail(error, "read_semantic_relation_fact");
+                        return std::unexpected(error);
+                    }
+                    auto source_reference = occurrence_reference(relation.source_occurrence);
+                    auto destination_reference = occurrence_reference(relation.destination_occurrence);
+                    if (!source_reference || !destination_reference) {
+                        const auto error = !source_reference ? source_reference.error() : destination_reference.error();
+                        index_span.fail(error, "resolve_semantic_relation_endpoint");
+                        return std::unexpected(error);
+                    }
+                    const auto source_occurrence = model.occurrences[relation.source_occurrence];
+                    const auto destination_occurrence = model.occurrences[relation.destination_occurrence];
+                    auto source_function_key = function_key_for_index(source_occurrence.function_index);
+                    auto destination_function_key = function_key_for_index(destination_occurrence.function_index);
+                    if (!source_function_key || !destination_function_key) {
+                        const auto error = !source_function_key ? source_function_key.error()
+                                                                : destination_function_key.error();
+                        index_span.fail(error, "resolve_semantic_relation_function");
+                        return std::unexpected(error);
+                    }
+                    Json source_bits = nullptr;
+                    if (relation.source_bits)
+                        source_bits = Json{{"beginBit", relation.source_bits->begin_bit},
+                                           {"endBit", relation.source_bits->end_bit}};
+                    Json destination_bits = nullptr;
+                    if (relation.destination_bits)
+                        destination_bits = Json{{"beginBit", relation.destination_bits->begin_bit},
+                                               {"endBit", relation.destination_bits->end_bit}};
+                    Json boundary = nullptr;
+                    if (relation.boundary_occurrence) {
+                        auto resolved = occurrence_reference(*relation.boundary_occurrence);
+                        if (!resolved) {
+                            index_span.fail(resolved.error(), "resolve_semantic_relation_boundary");
+                            return std::unexpected(resolved.error());
+                        }
+                        boundary = std::move(*resolved);
+                    }
+                    std::uint64_t proof_index{};
+                    std::uint64_t proof_cancellation_poll_count{};
+                    const auto append_semantic_proof = [&](Json proof) -> core::Result<void> {
+                        if ((proof_cancellation_poll_count++ & 0xffU) == 0U &&
+                            psm_build_should_cancel())
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::cancelled,
+                                "PSM semantic-proof projection was cancelled by task stop or memory admission"));
+                        if (proof_index > std::numeric_limits<std::uint32_t>::max() ||
+                            semantic_relation_proof_count >= static_cast<std::uint64_t>(
+                                std::numeric_limits<std::int64_t>::max()))
+                            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                "PSM semantic proof identities exceed the durable proof-index format"));
+                        auto proof_json = proof.dump();
+                        if (proof_json.size() > program_analysis::maximum_psm_semantic_proof_payload_bytes)
+                            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                "A PSM semantic proof item exceeds the bounded proof-page contract"));
+                        semantic_proof_batch.push_back({static_cast<std::uint32_t>(relation_index),
+                            static_cast<std::uint32_t>(proof_index++), std::move(proof_json)});
+                        ++semantic_relation_proof_count;
+                        if (semantic_proof_batch.size() == semantic_proof_batch_size)
+                            return flush_semantic_proofs();
+                        return {};
+                    };
+                    for (const auto occurrence_index : relation.support_occurrences) {
+                        auto resolved = occurrence_reference(occurrence_index);
+                        if (!resolved) {
+                            index_span.fail(resolved.error(), "resolve_semantic_relation_support");
+                            return std::unexpected(resolved.error());
+                        }
+                        if (auto appended = append_semantic_proof(Json{{"kind", "support_occurrence"},
+                                {"occurrence", std::move(*resolved)}}); !appended) {
+                            index_span.fail(appended.error(), "write_semantic_relation_support_proof");
+                            return std::unexpected(appended.error());
+                        }
+                    }
+                    for (std::size_t bundle_index{}; bundle_index < relation.support_bundle_rows.size(); ++bundle_index) {
+                        const auto& bundle = relation.support_bundle_rows[bundle_index];
+                        if (auto appended = append_semantic_proof(Json{{"kind", "bundle"},
+                                {"bundleIndex", bundle_index}, {"ruleId", static_cast<std::uint32_t>(bundle.rule_id)},
+                                {"ruleVersion", bundle.rule_version}, {"premiseComposition",
+                                    static_cast<std::uint32_t>(bundle.premise_composition)}}); !appended) {
+                            index_span.fail(appended.error(), "write_semantic_relation_bundle_proof");
+                            return std::unexpected(appended.error());
+                        }
+                        std::uint32_t ordinal{};
+                        for (const auto occurrence_index : relation.support_bundle(bundle_index)) {
+                            auto resolved = occurrence_reference(occurrence_index);
+                            if (!resolved) {
+                                index_span.fail(resolved.error(), "resolve_semantic_relation_bundle_provenance");
+                                return std::unexpected(resolved.error());
+                            }
+                            if (auto appended = append_semantic_proof(Json{{"kind", "bundle_provenance"},
+                                    {"bundleIndex", bundle_index}, {"ordinal", ordinal++},
+                                    {"occurrence", std::move(*resolved)}}); !appended) {
+                                index_span.fail(appended.error(), "write_semantic_relation_bundle_provenance");
+                                return std::unexpected(appended.error());
+                            }
+                        }
+                        ordinal = 0U;
+                        for (const auto occurrence_index : relation.support_bundle_premises(bundle_index)) {
+                            auto resolved = occurrence_reference(occurrence_index);
+                            if (!resolved) {
+                                index_span.fail(resolved.error(), "resolve_semantic_relation_bundle_premise");
+                                return std::unexpected(resolved.error());
+                            }
+                            if (auto appended = append_semantic_proof(Json{{"kind", "bundle_premise"},
+                                    {"bundleIndex", bundle_index}, {"ordinal", ordinal++},
+                                    {"occurrence", std::move(*resolved)}}); !appended) {
+                                index_span.fail(appended.error(), "write_semantic_relation_bundle_premise");
+                                return std::unexpected(appended.error());
+                            }
+                        }
+                    }
+                    Json payload{{"relationIndex", relation_index},
+                        {"kind", relation_kind_name(relation.kind)},
+                        {"kindId", static_cast<std::uint32_t>(relation.kind)},
+                        {"source", std::move(*source_reference)},
+                        {"destination", std::move(*destination_reference)},
+                        {"sourceBits", std::move(source_bits)},
+                        {"destinationBits", std::move(destination_bits)},
+                        {"boundary", std::move(boundary)},
+                        {"contextId", relation.context_id == std::numeric_limits<std::uint32_t>::max()
+                            ? Json{nullptr} : Json{relation.context_id}},
+                        {"proofItemCount", proof_index},
+                        {"supportOccurrenceCount", relation.support_occurrences.size()},
+                        {"supportBundleCount", relation.support_bundle_rows.size()},
+                        {"supportBundlesComplete", relation.support_bundles_complete},
+                        {"certainty", evidence_name(relation.strength)},
+                        {"guard", relation.guard},
+                        {"transformation", semantic_transformation_name(relation.transformation)},
+                        {"transformationId", static_cast<std::uint32_t>(relation.transformation)},
+                        {"byteDisplacement", relation.byte_displacement
+                            ? Json{*relation.byte_displacement} : Json{nullptr}},
+                        {"environmentContractId", relation.environment_contract_id}};
+                    auto payload_json = payload.dump();
+                    if (payload_json.size() > program_analysis::maximum_psm_semantic_relation_payload_bytes) {
+                        const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                            "A PSM semantic relation summary exceeds the bounded query-index row size");
+                        index_span.fail(error, "bound_semantic_relation_summary");
+                        return std::unexpected(error);
+                    }
+                    semantic_relation_batch.push_back({static_cast<std::uint32_t>(relation_index),
+                        std::move(*source_function_key), node_kind_name(source_occurrence.kind),
+                        source_occurrence.local_id, std::move(*destination_function_key),
+                        node_kind_name(destination_occurrence.kind), destination_occurrence.local_id,
+                        static_cast<std::uint8_t>(relation.kind), std::move(payload_json)});
+                    ++semantic_relation_count;
+                    if (semantic_relation_batch.size() == semantic_relation_batch_size) {
+                        if (const auto flushed = flush_semantic_relations(); !flushed) {
+                            index_span.fail(flushed.error(), "write_semantic_relation_page");
+                            return std::unexpected(flushed.error());
+                        }
+                    }
+                }
+                if (const auto flushed = flush_semantic_relations(); !flushed) {
+                    index_span.fail(flushed.error(), "flush_semantic_relation_pages");
+                    return std::unexpected(flushed.error());
+                }
+                if (const auto flushed = flush_semantic_proofs(); !flushed) {
+                    index_span.fail(flushed.error(), "flush_semantic_proof_pages");
+                    return std::unexpected(flushed.error());
+                }
+                index_span.attribute("recode.program_analysis.psm_query_index.semantic_relation_count",
+                                     static_cast<std::int64_t>(semantic_relation_count));
+                index_span.attribute("recode.program_analysis.psm_query_index.semantic_proof_count",
+                                     static_cast<std::int64_t>(semantic_relation_proof_count));
+
+                constexpr std::size_t frontier_batch_size{128U};
+                std::vector<program_analysis::PsmFrontierIndexRow> frontier_batch;
+                frontier_batch.reserve(frontier_batch_size);
+                std::uint64_t frontier_count{};
+                const auto flush_frontiers = [&]() -> core::Result<void> {
+                    if (frontier_batch.empty())
+                        return {};
+                    const auto written = program_analysis_catalog_->write_psm_frontier_index_page(
+                        psm_generation_id, fence, task.lease_owner, frontier_batch);
+                    if (!written)
+                        return std::unexpected(written.error());
+                    frontier_batch.clear();
+                    return {};
+                };
+                if (model.frontiers.size() > std::numeric_limits<std::uint32_t>::max()) {
+                    const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                        "PSM frontier count exceeds the durable query-index identity range");
+                    index_span.fail(error, "bound_frontier_index");
+                    return std::unexpected(error);
+                }
+                for (std::size_t frontier_index{}; frontier_index < model.frontiers.size(); ++frontier_index) {
+                    if ((frontier_index & 0xffU) == 0U && psm_build_should_cancel()) {
+                        const auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                            "PSM frontier-index materialization was cancelled by task stop or memory admission");
+                        index_span.fail(error, "cancel_during_frontier_projection");
+                        return std::unexpected(error);
+                    }
+                    core::contracts::SemanticFrontier frontier;
+                    try {
+                        frontier = model.frontiers.get(frontier_index);
+                    } catch (const std::exception& exception) {
+                        const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                            std::string{"PSM frontier table is corrupt: "} + exception.what());
+                        index_span.fail(error, "read_frontier_fact");
+                        return std::unexpected(error);
+                    }
+                    if (frontier.reason.empty() || frontier.reason.size() > 1024U ||
+                        frontier.explanation.size() > 16U * 1024U ||
+                        (frontier.object_group && *frontier.object_group >= model.object_groups.size()) ||
+                        (frontier.context_id != std::numeric_limits<std::uint32_t>::max() &&
+                         frontier.context_id >= model.contexts.size())) {
+                        const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                            "PSM frontier has invalid text or references an absent group/context");
+                        index_span.fail(error, "validate_frontier_fact");
+                        return std::unexpected(error);
+                    }
+                    std::optional<std::string> function_key;
+                    Json occurrence = nullptr;
+                    if (frontier.occurrence) {
+                        auto resolved = occurrence_reference(*frontier.occurrence);
+                        if (!resolved) {
+                            index_span.fail(resolved.error(), "resolve_frontier_occurrence");
+                            return std::unexpected(resolved.error());
+                        }
+                        occurrence = *resolved;
+                        const auto source_occurrence = model.occurrences[*frontier.occurrence];
+                        auto owner_function = function_key_for_index(source_occurrence.function_index);
+                        if (!owner_function) {
+                            index_span.fail(owner_function.error(), "resolve_frontier_function");
+                            return std::unexpected(owner_function.error());
+                        }
+                        function_key = std::move(*owner_function);
+                    }
+                    Json bit_range = nullptr;
+                    if (frontier.bit_range)
+                        bit_range = Json{{"beginBit", frontier.bit_range->begin_bit},
+                                         {"endBit", frontier.bit_range->end_bit}};
+                    Json payload{{"frontierIndex", frontier_index}, {"reason", frontier.reason},
+                        {"explanation", frontier.explanation}, {"occurrence", std::move(occurrence)},
+                        {"objectGroup", frontier.object_group ? Json{*frontier.object_group} : Json{nullptr}},
+                        {"contextId", frontier.context_id == std::numeric_limits<std::uint32_t>::max()
+                            ? Json{nullptr} : Json{frontier.context_id}}, {"bitRange", std::move(bit_range)}};
+                    const auto payload_json = payload.dump();
+                    if (payload_json.size() > 64U * 1024U) {
+                        const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                            "A PSM frontier description exceeds the bounded query-index row size");
+                        index_span.fail(error, "bound_frontier_payload");
+                        return std::unexpected(error);
+                    }
+                    frontier_batch.push_back({static_cast<std::uint32_t>(frontier_index), std::move(function_key),
+                        frontier.object_group, frontier.reason, payload_json});
+                    ++frontier_count;
+                    if (frontier_batch.size() == frontier_batch_size) {
+                        if (const auto flushed = flush_frontiers(); !flushed) {
+                            index_span.fail(flushed.error(), "write_frontier_index_page");
+                            return std::unexpected(flushed.error());
+                        }
+                    }
+                }
+                if (const auto flushed = flush_frontiers(); !flushed) {
+                    index_span.fail(flushed.error(), "flush_frontier_index");
+                    return std::unexpected(flushed.error());
+                }
+
+                std::vector<program_analysis::PsmFieldIndexRow> field_batch;
+                field_batch.reserve(index_batch_size);
+                std::uint64_t field_anchor_count{};
+                const auto flush_fields = [&]() -> core::Result<void> {
+                    if (field_batch.empty())
+                        return {};
+                    const auto written = program_analysis_catalog_->write_psm_field_index_page(
+                        psm_generation_id, fence, task.lease_owner, field_batch);
+                    if (!written)
+                        return std::unexpected(written.error());
+                    field_batch.clear();
+                    return {};
+                };
+                for (std::size_t field_index{}; field_index < model.fields.size(); ++field_index) {
+                    if ((field_index & 0xffU) == 0U && psm_build_should_cancel()) {
+                        const auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                            "PSM field-index materialization was cancelled by task stop or memory admission");
+                        index_span.fail(error, "cancel_during_field_projection");
+                        return std::unexpected(error);
+                    }
+                    const auto field = model.fields.get(field_index);
+                    if (field.operation_occurrence >= model.occurrences.size()) {
+                        const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "PSM field observation references an absent operation");
+                        index_span.fail(error, "validate_field_operation_anchor");
+                        return std::unexpected(error);
+                    }
+                    const auto operation = model.occurrences[field.operation_occurrence];
+                    if (operation.kind != core::contracts::SemanticNodeKind::operation ||
+                        operation.function_index >= model.functions.size()) {
+                        const auto error = core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "PSM field observation operation has an invalid function-local identity");
+                        index_span.fail(error, "validate_field_operation_identity");
+                        return std::unexpected(error);
+                    }
+                    const auto mapping_json = [&] {
+                        Json mappings = Json::array();
+                        for (const auto& mapping : field.bit_mappings)
+                            mappings.push_back(Json{{"valueBeginBit", mapping.value_bits.begin_bit},
+                                {"valueEndBit", mapping.value_bits.end_bit},
+                                {"memoryBeginBit", mapping.memory_bits.begin_bit},
+                                {"memoryEndBit", mapping.memory_bits.end_bit}});
+                        return mappings.dump();
+                    }();
+                    const auto terms_json = [&] {
+                        Json terms = Json::array();
+                        for (const auto& term : field.address_terms)
+                            terms.push_back(Json{{"indexOccurrence", term.index_occurrence},
+                                                 {"strideBytes", term.stride_bytes}});
+                        return terms.dump();
+                    }();
+                    std::string content_anchor;
+                    std::optional<std::uint32_t> content_function_index;
+                    std::optional<std::uint8_t> content_node_kind;
+                    std::uint64_t content_local_id{};
+                    if (field.content_occurrence) {
+                        if (*field.content_occurrence >= model.occurrences.size()) {
+                            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                 "PSM field observation references an absent content value");
+                            index_span.fail(error, "validate_field_content_anchor");
+                            return std::unexpected(error);
+                        }
+                        const auto& content = model.occurrences[*field.content_occurrence];
+                        if (content.function_index >= model.functions.size()) {
+                            const auto error = core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "PSM field observation content has an invalid function-local identity");
+                            index_span.fail(error, "validate_field_content_identity");
+                            return std::unexpected(error);
+                        }
+                        content_anchor = content.stable_anchor;
+                        content_function_index = content.function_index;
+                        content_node_kind = std::to_underlying(content.kind);
+                        content_local_id = content.local_id;
+                    }
+                    field_batch.push_back(program_analysis::PsmFieldIndexRow{
+                        field.owner_group, static_cast<std::uint32_t>(field_index), field.byte_offset,
+                        field.access_width_bytes,
+                        field.logical_bits ? std::optional<std::uint32_t>{field.logical_bits->begin_bit} : std::nullopt,
+                        field.logical_bits ? std::optional<std::uint32_t>{field.logical_bits->end_bit} : std::nullopt,
+                        mapping_json, field.array_stride_bytes, terms_json, std::string{operation.stable_anchor},
+                        std::move(content_anchor), operation.function_index, operation.local_id,
+                        content_function_index, content_node_kind, content_local_id,
+                        {}, {},
+                        std::string{field.guard},
+                        std::to_underlying(field.strength), field.context_id, field.is_write});
+                    field_anchor_count += 1U + static_cast<std::uint64_t>(!field_batch.back().content_anchor.empty());
+                    if (field_batch.size() == index_batch_size) {
+                        if (const auto flushed = flush_fields(); !flushed) {
+                            index_span.fail(flushed.error(), "write_field_evidence_page");
+                            return std::unexpected(flushed.error());
+                        }
+                    }
+                }
+                if (const auto flushed = flush_fields(); !flushed) {
+                    index_span.fail(flushed.error(), "flush_field_evidence");
+                    return std::unexpected(flushed.error());
+                }
+
+                constexpr std::size_t dispatch_batch_size{64U};
+                std::vector<program_analysis::PsmDispatchIndexRow> dispatch_batch;
+                dispatch_batch.reserve(dispatch_batch_size);
+                std::uint64_t dispatch_count{};
+                const auto flow_kind_name = [](core::contracts::SemanticIndirectCallFlowKind kind) {
+                    using Kind = core::contracts::SemanticIndirectCallFlowKind;
+                    switch (kind) {
+                    case Kind::ssa_dependency: return "ssa_dependency";
+                    case Kind::memory_store_to_load: return "memory_store_to_load";
+                    case Kind::target_to_call: return "target_to_call";
+                    }
+                    return "unknown";
+                };
+                const auto relocation_kind_name = [](std::optional<core::contracts::GlobalDfgRelocationKind> kind) {
+                    using Kind = core::contracts::GlobalDfgRelocationKind;
+                    if (!kind)
+                        return "none";
+                    switch (*kind) {
+                    case Kind::absolute: return "absolute";
+                    case Kind::relative_to_place: return "relative_to_place";
+                    case Kind::image_relative: return "image_relative";
+                    case Kind::unknown: return "unknown";
+                    }
+                    return "unknown";
+                };
+                const auto machine_read_resolution_name =
+                    [](core::contracts::SemanticMachineDataReadResolution resolution) {
+                        using Resolution = core::contracts::SemanticMachineDataReadResolution;
+                        switch (resolution) {
+                        case Resolution::unresolved: return "unresolved";
+                        case Resolution::read_only_bytes: return "read_only_bytes";
+                        case Resolution::absolute_relocation: return "absolute_relocation";
+                        case Resolution::relative_to_place_relocation: return "relative_to_place_relocation";
+                        }
+                        return "unknown";
+                    };
+                const auto flush_dispatches = [&]() -> core::Result<void> {
+                    if (dispatch_batch.empty())
+                        return {};
+                    const auto written = program_analysis_catalog_->write_psm_dispatch_index_page(
+                        psm_generation_id, fence, task.lease_owner, dispatch_batch);
+                    if (!written)
+                        return std::unexpected(written.error());
+                    dispatch_batch.clear();
+                    return {};
+                };
+                if (model.indirect_call_targets.size() > std::numeric_limits<std::uint32_t>::max()) {
+                    const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                        "PSM indirect-call fact count exceeds the durable query-index range");
+                    index_span.fail(error, "bound_dispatch_index_count");
+                    return std::unexpected(error);
+                }
+                for (std::size_t target_index{}; target_index < model.indirect_call_targets.size(); ++target_index) {
+                    if ((target_index & 0xffU) == 0U && psm_build_should_cancel()) {
+                        const auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                            "PSM dispatch-index materialization was cancelled by task stop or memory admission");
+                        index_span.fail(error, "cancel_during_dispatch_projection");
+                        return std::unexpected(error);
+                    }
+                    const auto target = model.indirect_call_targets.view(target_index);
+                    auto callsite = occurrence_reference(target.call_occurrence);
+                    if (!callsite) {
+                        index_span.fail(callsite.error(), "resolve_dispatch_callsite");
+                        return std::unexpected(callsite.error());
+                    }
+                    const auto call_occurrence = model.occurrences[target.call_occurrence];
+                    auto function_key = function_key_for_index(call_occurrence.function_index);
+                    if (!function_key) {
+                        index_span.fail(function_key.error(), "resolve_dispatch_function");
+                        return std::unexpected(function_key.error());
+                    }
+                    const auto callsite_anchor = callsite->at("stableAnchor").get<std::string>();
+                    Json image_reads = Json::array();
+                    for (const auto read_index : target.image_read_indexes) {
+                        if (read_index >= model.machine_data_reads.size()) {
+                            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                "PSM dispatch fact references an absent machine-data read");
+                            index_span.fail(error, "validate_dispatch_image_read");
+                            return std::unexpected(error);
+                        }
+                        const auto read = model.machine_data_reads.view(read_index);
+                        auto load = occurrence_reference(read.load_occurrence);
+                        if (!load) {
+                            index_span.fail(load.error(), "resolve_dispatch_image_load");
+                            return std::unexpected(load.error());
+                        }
+                        image_reads.push_back(Json{{"load", std::move(*load)},
+                            {"address", Json{{"space", read.address_space}, {"offset", local_id_json(read.address_offset)}}},
+                            {"widthBytes", read.width_bytes}, {"mappedBytes", read.mapped_byte_count},
+                            {"readOnly", read.read_only}, {"executable", read.executable},
+                            {"relocationKind", relocation_kind_name(read.relocation_kind)},
+                            {"resolution", machine_read_resolution_name(read.resolution)},
+                            {"imageContentId", read.has_image_content ? Json{read.image_content_id} : Json{nullptr}}});
+                    }
+                    Json value_flow = Json::array();
+                    for (const auto& edge : target.value_flow_edges) {
+                        auto source = occurrence_reference(edge.source_occurrence);
+                        auto destination = occurrence_reference(edge.destination_occurrence);
+                        if (!source || !destination) {
+                            const auto error = !source ? source.error() : destination.error();
+                            index_span.fail(error, "resolve_dispatch_value_flow_edge");
+                            return std::unexpected(error);
+                        }
+                        value_flow.push_back(Json{{"source", std::move(*source)},
+                            {"destination", std::move(*destination)}, {"kind", flow_kind_name(edge.kind)},
+                            {"certainty", evidence_name(edge.strength)}});
+                    }
+                    Json candidate_functions = Json::array();
+                    for (const auto function_index : target.candidate_function_indexes) {
+                        auto candidate_key = function_key_for_index(function_index);
+                        if (!candidate_key) {
+                            index_span.fail(candidate_key.error(), "resolve_dispatch_candidate_function");
+                            return std::unexpected(candidate_key.error());
+                        }
+                        const auto candidate_manifest = model.functions.get(function_index);
+                        candidate_functions.push_back(Json{{"functionKey", std::move(*candidate_key)},
+                            {"entry", Json{{"space", candidate_manifest.function.entry.space.name()},
+                                           {"offset", local_id_json(candidate_manifest.function.entry.offset)}}}});
+                    }
+                    Json candidate_entries = Json::array();
+                    for (std::size_t candidate_index{}; candidate_index < target.candidate_entries.size();
+                         ++candidate_index) {
+                        const auto entry = target.candidate_entry_at(candidate_index);
+                        candidate_entries.push_back(Json{{"space", entry.space.name()},
+                                                          {"offset", local_id_json(entry.offset)}});
+                    }
+                    Json payload{{"callsite", std::move(*callsite)}, {"candidateFunctions", std::move(candidate_functions)},
+                        {"candidateEntries", std::move(candidate_entries)}, {"imageReads", std::move(image_reads)},
+                        {"valueFlow", std::move(value_flow)}, {"residualUnknown", target.residual_unknown},
+                        {"expressionResolutionComplete", target.expression_resolution_complete}};
+                    const auto payload_json = payload.dump();
+                    if (payload_json.size() > 64U * 1024U) {
+                        const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                            "One PSM dispatch proof exceeds the bounded SQLite index row size");
+                        index_span.fail(error, "bound_dispatch_payload");
+                        return std::unexpected(error);
+                    }
+                    dispatch_batch.push_back({std::move(*function_key), callsite_anchor,
+                                              call_occurrence.local_id, payload_json});
+                    ++dispatch_count;
+                    if (dispatch_batch.size() == dispatch_batch_size) {
+                        if (const auto flushed = flush_dispatches(); !flushed) {
+                            index_span.fail(flushed.error(), "write_dispatch_index_page");
+                            return std::unexpected(flushed.error());
+                        }
+                    }
+                }
+                if (const auto flushed = flush_dispatches(); !flushed) {
+                    index_span.fail(flushed.error(), "flush_dispatch_index");
+                    return std::unexpected(flushed.error());
+                }
+                std::vector<program_analysis::PsmTagAssignmentIndexRow> tag_assignment_batch;
+                tag_assignment_batch.reserve(index_batch_size);
+                const auto flush_tag_assignments = [&]() -> core::Result<void> {
+                    if (tag_assignment_batch.empty())
+                        return {};
+                    const auto written = program_analysis_catalog_->write_psm_tag_assignment_index_page(
+                        psm_generation_id, fence, task.lease_owner, tag_assignment_batch);
+                    if (!written)
+                        return std::unexpected(written.error());
+                    tag_assignment_batch.clear();
+                    return {};
+                };
+                for (std::size_t assignment_index{}; assignment_index < model.tag_assignments.size();
+                     ++assignment_index) {
+                    if ((assignment_index & 0xffU) == 0U && psm_build_should_cancel()) {
+                        const auto error = core::Error::make(
+                            core::DiagnosticCode::cancelled,
+                            "PSM tag-index materialization was cancelled by task stop or memory admission");
+                        index_span.fail(error, "cancel_during_tag_projection");
+                        return std::unexpected(error);
+                    }
+                    const auto assignment = model.tag_assignments.view(assignment_index);
+                    tag_assignment_batch.push_back({static_cast<std::uint64_t>(assignment_index),
+                        std::string{assignment.tag}, assignment.semantic_domain, assignment.context_id,
+                        static_cast<std::uint8_t>(assignment.strength)});
+                    if (tag_assignment_batch.size() == index_batch_size) {
+                        if (const auto flushed = flush_tag_assignments(); !flushed) {
+                            index_span.fail(flushed.error(), "write_tag_assignment_index_page");
+                            return std::unexpected(flushed.error());
+                        }
+                    }
+                }
+                if (const auto flushed = flush_tag_assignments(); !flushed) {
+                    index_span.fail(flushed.error(), "flush_tag_assignment_index");
+                    return std::unexpected(flushed.error());
+                }
+                if (psm_build_should_cancel()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::cancelled,
+                        "PSM query index was cancelled before sealing by task stop or memory admission");
+                    index_span.fail(error, "cancel_before_query_index_seal");
+                    return std::unexpected(error);
+                }
+                const auto completed = program_analysis_catalog_->complete_psm_query_index(
+                    psm_generation_id, fence, task.lease_owner, model.object_groups.size(), model.fields.size(),
+                    field_anchor_count, relation_count, model.contexts.size(), frontier_count, dispatch_count,
+                    node_view_count, semantic_relation_count, semantic_relation_proof_count,
+                    model.tag_assignments.size(), model.functions.size());
+                if (!completed) {
+                    index_span.fail(completed.error(), "seal_query_index");
+                    return std::unexpected(completed.error());
+                }
+                index_span.attribute("recode.program_analysis.psm_query_index.group_count",
+                                     static_cast<std::int64_t>(model.object_groups.size()));
+                index_span.attribute("recode.program_analysis.psm_query_index.field_count",
+                                     static_cast<std::int64_t>(model.fields.size()));
+                index_span.attribute("recode.program_analysis.psm_query_index.node_view_count",
+                                     static_cast<std::int64_t>(node_view_count));
+                index_span.attribute("recode.program_analysis.psm_query_index.relation_count",
+                                     static_cast<std::int64_t>(relation_count));
+                index_span.attribute("recode.program_analysis.psm_query_index.semantic_proof_count",
+                                     static_cast<std::int64_t>(semantic_relation_proof_count));
+                index_span.attribute("recode.program_analysis.psm_query_index.context_count",
+                                     static_cast<std::int64_t>(model.contexts.size()));
+                index_span.attribute("recode.program_analysis.psm_query_index.dispatch_count",
+                                     static_cast<std::int64_t>(dispatch_count));
+                index_span.attribute("recode.program_analysis.psm_query_index.semantic_relation_count",
+                                     static_cast<std::int64_t>(semantic_relation_count));
+                index_span.attribute("recode.program_analysis.psm_query_index.tag_assignment_count",
+                                     static_cast<std::int64_t>(model.tag_assignments.size()));
+                index_span.result("complete");
+                // Snapshot encoding continues after this callback, so attribute that work to the outer build phase.
+                process_memory_sampler.set_stage(program_analysis::ProcessPsmMemoryStage::semantic_build_and_snapshot);
+                return {};
+            };
+            process_memory_sampler.set_stage(program_analysis::ProcessPsmMemoryStage::semantic_build_and_snapshot);
+            const auto published_snapshot = semantic_service->build_and_publish_snapshot(
+                **service, config_.id.value(), snapshot_store, policy, source_manifest, before_snapshot_publication);
+            process_memory_sampler.set_stage(program_analysis::ProcessPsmMemoryStage::bundle_publication);
+            if (!published_snapshot) {
+                if (process_memory_sampler.memory_budget_exceeded()) {
+                    if (stop.stop_requested()) {
+                        psm_span.fail(published_snapshot.error(), "stop_during_psm_build");
+                        return std::unexpected(published_snapshot.error());
+                    }
+                    const auto deferred = yield_for_memory_headroom("during_psm_build");
+                    if (!deferred)
+                        return std::unexpected(deferred.error());
+                    return *deferred;
+                }
+                psm_span.fail(published_snapshot.error(), "build_and_store_psm_snapshot");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis", "psm_build_failed",
+                                          published_snapshot.error());
+                return std::unexpected(published_snapshot.error());
+            }
+            if (process_memory_sampler.memory_budget_exceeded()) {
+                if (stop.stop_requested()) {
+                    const auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                        "PSM build was stopped before publishing its immutable snapshot");
+                    psm_span.fail(error, "stop_before_psm_snapshot_publication");
+                    return std::unexpected(error);
+                }
+                const auto deferred = yield_for_memory_headroom("before_psm_generation_publication");
+                if (!deferred)
+                    return std::unexpected(deferred.error());
+                return *deferred;
+            }
+            if (projection_->checkpoint().value != state.project_revision) {
+                const auto error = core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Project source changed before PSM snapshot publication");
+                psm_span.fail(error, "validate_psm_source_revision");
+                return std::unexpected(error);
+            }
+            // Sample at the last practical point before the catalog swaps the active PSM generation.
+            // The periodic sampler is cooperative; this narrows the publication race without claiming
+            // allocator-level enforcement or excluding unrelated process allocations.
+            process_memory_sampler.sample_now();
+            if (process_memory_sampler.memory_budget_exceeded()) {
+                if (stop.stop_requested()) {
+                    const auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                        "PSM build was stopped before its final publication check");
+                    psm_span.fail(error, "stop_before_psm_final_publication_check");
+                    return std::unexpected(error);
+                }
+                const auto deferred = yield_for_memory_headroom("before_active_bundle_swap");
+                if (!deferred)
+                    return std::unexpected(deferred.error());
+                return *deferred;
+            }
+            const auto psm_id_material = generation_id + ":" + published_snapshot->model_id + ":psm-query-index-v6";
+            program_analysis::PsmGeneration generation{
+                "psm-" + core::sha256_digest_hex(psm_id_material), generation_id, state.project_revision,
+                published_snapshot->locator, published_snapshot->model_id, published_snapshot->encoded_byte_count,
+                published_snapshot->function_count, published_snapshot->occurrence_count,
+                published_snapshot->complete && !active_before->value().partial};
+            const auto activated = program_analysis_catalog_->publish_psm_generation(
+                generation, fence, task.lease_owner);
+            if (!activated) {
+                psm_span.fail(activated.error(), "activate_psm_snapshot");
+                return std::unexpected(activated.error());
+            }
+            psm_span.attribute("recode.program_analysis.psm_generation.id", generation.generation_id);
+            psm_span.attribute("recode.program_analysis.psm_generation.encoded_bytes",
+                               static_cast<std::int64_t>(generation.encoded_byte_count));
+            psm_span.attribute("recode.program_analysis.psm_generation.function_count",
+                               static_cast<std::int64_t>(generation.function_count));
+            psm_span.attribute("recode.program_analysis.psm_generation.occurrence_count",
+                               static_cast<std::int64_t>(generation.occurrence_count));
+            psm_span.attribute("recode.program_analysis.psm_generation.complete", generation.complete);
+            psm_span.result("published");
+            span.result("psm_published");
+            return task_queue::TaskHandlerResult{"psm_generation_published", false};
+        }
+
+        constexpr std::size_t reconciliation_page_size = 128U;
+        const auto page = program_analysis_catalog_->staging_dfg_function_page(
+            generation_id, fence, task.lease_owner,
+            state.membership_cursor ? std::optional<std::string_view>{*state.membership_cursor} : std::nullopt,
+            reconciliation_page_size);
+        if (!page) {
+            span.fail(page.error(), "read_staging_reconciliation_page");
+            return std::unexpected(page.error());
+        }
+        std::string last_key;
+        for (const auto& membership : page->functions) {
+            if (stop.stop_requested()) {
+                auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                                               "Program semantic task was stopped during revision reconciliation");
+                span.fail(error, "stop_during_graph_reconciliation");
+                return std::unexpected(std::move(error));
+            }
+            if (membership.availability == program_analysis::DfgFunctionAvailability::built) {
+                const auto body = global_dfg_body_store_->latest_function_body_record_by_stable_key(
+                    membership.function_key);
+                if (!body || !body->has_value()) {
+                    const auto error = body ? core::Error::make(
+                                                 core::DiagnosticCode::resource_unavailable,
+                                                 "Staged function has no latest durable Global DFG body")
+                                           : body.error();
+                    span.fail(error, "resolve_final_function_body");
+                    return std::unexpected(error);
+                }
+                if (body->value().source_body_revision != membership.source_body_revision) {
+                    auto error = core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "Function source-body revision changed while sealing the DFG generation");
+                    span.fail(error, "validate_final_source_body_revision");
+                    return std::unexpected(std::move(error));
+                }
+                if (body->value().body_revision != membership.graph_revision ||
+                    body->value().locator != membership.body_locator) {
+                    if (const auto refreshed = program_analysis_catalog_->refresh_staging_dfg_function(
+                            generation_id, fence, task.lease_owner, membership.function_key,
+                            membership.source_body_revision, body->value().locator, body->value().body_revision);
+                        !refreshed) {
+                        span.fail(refreshed.error(), "refresh_final_function_revision");
+                        return std::unexpected(refreshed.error());
+                    }
+                }
+            }
+            last_key = membership.function_key;
+        }
+        if (projection_->checkpoint().value != state.project_revision) {
+            auto error = core::Error::make(core::DiagnosticCode::conflict,
+                                           "Project source changed before DFG generation publication");
+            span.fail(error, "source_epoch_changed_before_publish");
+            return std::unexpected(std::move(error));
+        }
+        if (page->has_more) {
+            next.membership_cursor = last_key;
+            const auto coverage = program_analysis_catalog_->staging_dfg_coverage(
+                generation_id, fence, task.lease_owner);
+            if (!coverage) {
+                span.fail(coverage.error(), "count_reconciled_membership");
+                return std::unexpected(coverage.error());
+            }
+            const auto yielded = task_queue_->yield_task(
+                task.task_id, task.active_run_id, task.lease_owner,
+                project_session_detail::serialize_program_semantics_build_task(next), coverage->functions_seen, 0U);
+            if (!yielded) {
+                span.fail(yielded.error(), "yield_graph_revision_reconciliation");
+                return std::unexpected(yielded.error());
+            }
+            span.attribute("recode.program_analysis.dfg_generation.reconciled_page_count",
+                           static_cast<std::int64_t>(page->functions.size()));
+            span.result("yielded_after_reconciliation_page");
+            return task_queue::TaskHandlerResult{"dfg_generation_reconcile", false, true};
+        }
+        const auto coverage = program_analysis_catalog_->staging_dfg_coverage(
+            generation_id, fence, task.lease_owner);
+        if (!coverage) {
+            span.fail(coverage.error(), "count_final_membership");
+            return std::unexpected(coverage.error());
+        }
+        const auto published = program_analysis_catalog_->publish_dfg_generation(
+            generation_id, fence, task.lease_owner, state.project_revision, *coverage);
+        if (!published) {
+            span.fail(published.error(), "publish_dfg_generation");
+            return std::unexpected(published.error());
+        }
+        span.attribute("recode.program_analysis.dfg_generation.function_count",
+                       static_cast<std::int64_t>(coverage->functions_seen));
+        span.attribute("recode.program_analysis.dfg_generation.built_count",
+                       static_cast<std::int64_t>(coverage->graphs_built));
+        span.attribute("recode.program_analysis.dfg_generation.unavailable_count",
+                       static_cast<std::int64_t>(coverage->unavailable_functions));
+        span.result(published->partial ? "published_partial" : "published");
+        if (state.include_psm) {
+            next.stage = "restore_dfg_for_psm";
+            next.generation_id = generation_id;
+            next.cursor.reset();
+            next.membership_cursor.reset();
+            const auto yielded = task_queue_->yield_task(
+                task.task_id, task.active_run_id, task.lease_owner,
+                project_session_detail::serialize_program_semantics_build_task(next),
+                0U, coverage->graphs_built);
+            if (!yielded) {
+                span.fail(yielded.error(), "yield_for_psm_dfg_restore");
+                return std::unexpected(yielded.error());
+            }
+            return task_queue::TaskHandlerResult{"dfg_generation_published", false, true};
+        }
+        return task_queue::TaskHandlerResult{"dfg_generation_published", false};
+    }
+
+    /// Executes one keyset-bounded cleanup unit and persists both catalog and queue progress for restart recovery.
+    [[nodiscard]] core::Result<task_queue::TaskHandlerResult> execute_program_analysis_gc_task(
+        const task_queue::TaskRecord& task, std::stop_token stop) {
+        telemetry::Span span{"program_analysis.task.gc_step", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "program_analysis"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.task.id", task.task_id);
+        span.attribute("recode.task.run_id", task.active_run_id);
+        const auto parsed = project_session_detail::parse_program_analysis_gc_task(task.payload_json);
+        if (!parsed || task.task_kind != "reclaim_program_analysis" || !task.persistent || task.task_id <= 0 ||
+            task.active_run_id <= 0 || task.attempt_count == 0U || task.lease_owner.empty() ||
+            task.parameters_json != R"({"schemaVersion":1,"scope":"retired_analysis_artifacts"})") {
+            auto error = core::Error::make(core::DiagnosticCode::unsupported,
+                                           "Program-analysis cleanup task claim is invalid");
+            span.fail(error, "validate_gc_task_claim");
+            return std::unexpected(std::move(error));
+        }
+        if (!program_analysis_catalog_) {
+            auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                           "Program-analysis cleanup catalog is unavailable");
+            span.fail(error, "resolve_gc_catalog");
+            return std::unexpected(std::move(error));
+        }
+        if (stop.stop_requested()) {
+            auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                                           "Program-analysis cleanup stopped before its bounded work unit");
+            span.fail(error, "stop_before_gc_batch");
+            return std::unexpected(std::move(error));
+        }
+        auto state = *parsed;
+        span.attribute("recode.program_analysis.gc.after_retirement_id",
+                       static_cast<std::int64_t>(state.after_retirement_id));
+        span.attribute("recode.program_analysis.gc.after_publication_order",
+                       static_cast<std::int64_t>(state.after_publication_order));
+        span.attribute("recode.program_analysis.gc.snapshot_cursor_present",
+                       !state.after_snapshot_locator.empty());
+        const auto yield = [&](std::chrono::milliseconds delay, std::string_view result_key)
+            -> core::Result<task_queue::TaskHandlerResult> {
+            const auto yielded = task_queue_->yield_task(
+                task.task_id, task.active_run_id, task.lease_owner,
+                project_session_detail::serialize_program_analysis_gc_task(state),
+                state.after_retirement_id + state.after_publication_order, 0U, delay);
+            if (!yielded)
+                return std::unexpected(yielded.error());
+            span.attribute("recode.program_analysis.gc.retry_delay_ms", delay.count());
+            span.result(result_key);
+            return task_queue::TaskHandlerResult{std::string{result_key}, true, true};
+        };
+        const auto erase_dfg_object = [&](std::string_view object_namespace, std::string_view object_id,
+                                          std::uint64_t byte_length) -> core::Result<bool> {
+            const storage_objects::ObjectReference reference{
+                storage_objects::ObjectId{std::string{object_id}}, std::string{object_namespace}, 1U, byte_length};
+            return object_store_->erase_reclaimed_analysis_object(reference);
+        };
+        const auto record_dfg_step = [&](std::uint64_t retirement_id,
+                                         const program_analysis::AnalysisBundleSnapshotGcStep& snapshot_step)
+            -> core::Result<task_queue::TaskHandlerResult> {
+            if (!snapshot_step.phase_complete) {
+                span.attribute("recode.program_analysis.gc.snapshot_state", snapshot_step.state);
+                span.attribute("recode.program_analysis.gc.snapshot_fence_pending", true);
+                return yield(std::chrono::milliseconds{0}, "snapshot_gc_fenced");
+            }
+            constexpr std::uint32_t maximum_psm_batches_per_claim = 8U;
+            std::optional<program_analysis::AnalysisBundlePsmIndexGcStep> psm_index_step;
+            std::uint64_t psm_rows_removed{};
+            std::uint32_t psm_batches{};
+            for (std::uint32_t batch_index{}; batch_index < maximum_psm_batches_per_claim; ++batch_index) {
+                ++psm_batches;
+                const auto step = program_analysis_catalog_->reclaim_retired_psm_index_step(retirement_id);
+                if (!step) {
+                    if (step.error().code == core::DiagnosticCode::conflict ||
+                        step.error().code == core::DiagnosticCode::io_failure ||
+                        step.error().code == core::DiagnosticCode::resource_unavailable) {
+                        span.attribute("recode.program_analysis.gc.deferred_or_retryable", true);
+                        telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                                  "psm_index_gc_retry", step.error());
+                        return yield(std::chrono::seconds{10}, "psm_index_gc_retry_wait");
+                    }
+                    span.fail(step.error(), "reclaim_retired_psm_index_step");
+                    return std::unexpected(step.error());
+                }
+                psm_rows_removed += step->rows_removed;
+                psm_index_step = *step;
+                if (step->phase_complete)
+                    break;
+            }
+            if (!psm_index_step)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "PSM index cleanup batch loop made no progress"));
+            span.attribute("recode.program_analysis.gc.psm_index_state", psm_index_step->state);
+            span.attribute("recode.program_analysis.gc.psm_index_rows_removed", static_cast<std::int64_t>(psm_rows_removed));
+            span.attribute("recode.program_analysis.gc.psm_index_batches", static_cast<std::int64_t>(psm_batches));
+            if (!psm_index_step->phase_complete)
+                return yield(std::chrono::milliseconds{0}, "psm_index_batch_group_complete");
+
+            const auto dfg_step = program_analysis_catalog_->reclaim_retired_dfg_artifact_step(
+                retirement_id, erase_dfg_object);
+            if (!dfg_step) {
+                if (dfg_step.error().code == core::DiagnosticCode::conflict ||
+                    dfg_step.error().code == core::DiagnosticCode::io_failure ||
+                    dfg_step.error().code == core::DiagnosticCode::resource_unavailable) {
+                    span.attribute("recode.program_analysis.gc.deferred_or_retryable", true);
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                              "dfg_artifact_gc_retry", dfg_step.error());
+                    return yield(std::chrono::seconds{10}, "dfg_artifact_gc_retry_wait");
+                }
+                span.fail(dfg_step.error(), "reclaim_retired_dfg_artifact_step");
+                return std::unexpected(dfg_step.error());
+            }
+            span.attribute("recode.program_analysis.gc.snapshot_state", snapshot_step.state);
+            span.attribute("recode.program_analysis.gc.snapshot_removed", snapshot_step.snapshot_removed);
+            span.attribute("recode.program_analysis.gc.snapshot_shared", snapshot_step.snapshot_shared);
+            span.attribute("recode.program_analysis.gc.dfg_state", dfg_step->state);
+            span.attribute("recode.program_analysis.gc.dfg_object_removed", dfg_step->object_removed);
+            span.attribute("recode.program_analysis.gc.dfg_object_shared", dfg_step->object_shared);
+            if (dfg_step->phase_complete) {
+                state.after_retirement_id = retirement_id;
+                return yield(std::chrono::milliseconds{0}, "retirement_gc_complete");
+            }
+            return yield(std::chrono::milliseconds{0}, "dfg_artifact_page_complete");
+        };
+
+        // Finish interrupted PSM snapshot phases before selecting new bundles; a journal row is the recovery source.
+        const auto pending = program_analysis_catalog_->pending_analysis_bundle_retirements(
+            state.after_retirement_id, 1U);
+        if (!pending) {
+            span.fail(pending.error(), "read_pending_gc_retirement");
+            return std::unexpected(pending.error());
+        }
+        span.attribute("recode.program_analysis.gc.pending_retirement_count",
+                       static_cast<std::int64_t>(pending->retirements.size()));
+        if (!pending->retirements.empty()) {
+            const auto& retirement = pending->retirements.front();
+            if (stop.stop_requested()) {
+                auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                                               "Program-analysis cleanup stopped before snapshot erasure");
+                span.fail(error, "stop_before_snapshot_erasure");
+                return std::unexpected(std::move(error));
+            }
+            recode::core::contracts::SemanticSnapshotStoreLimits store_limits;
+            store_limits.maximum_snapshot_bytes = 256U * 1024U * 1024U;
+            store_limits.maximum_store_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+            recode::services::class_recovery::FileSemanticSnapshotStore snapshot_store{
+                config_.directory / "program-analysis" / "psm-snapshots", store_limits};
+            const auto reclaimed = program_analysis_catalog_->reclaim_retired_psm_snapshot(
+                retirement.retirement_id,
+                [&](std::string_view locator) { return snapshot_store.erase_snapshot(locator); });
+            if (!reclaimed) {
+                if (reclaimed.error().code == core::DiagnosticCode::conflict ||
+                    reclaimed.error().code == core::DiagnosticCode::io_failure ||
+                    reclaimed.error().code == core::DiagnosticCode::resource_unavailable) {
+                    span.attribute("recode.program_analysis.gc.deferred_or_retryable", true);
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                              "psm_snapshot_gc_retry", reclaimed.error());
+                    return yield(std::chrono::seconds{10}, "snapshot_gc_retry_wait");
+                }
+                span.fail(reclaimed.error(), "reclaim_retired_psm_snapshot");
+                return std::unexpected(reclaimed.error());
+            }
+            return record_dfg_step(retirement.retirement_id, *reclaimed);
+        }
+        if (pending->has_more && pending->next_retirement_id) {
+            state.after_retirement_id = *pending->next_retirement_id;
+            return yield(std::chrono::milliseconds{0}, "retirement_scan_page_complete");
+        }
+
+        const auto candidates = program_analysis_catalog_->analysis_bundle_gc_candidate_page(
+            state.after_publication_order, 2U, 1U);
+        if (!candidates) {
+            span.fail(candidates.error(), "read_gc_candidates");
+            return std::unexpected(candidates.error());
+        }
+        span.attribute("recode.program_analysis.gc.scanned_bundle_count",
+                       static_cast<std::int64_t>(candidates->scanned_bundle_count));
+        span.attribute("recode.program_analysis.gc.candidate_count",
+                       static_cast<std::int64_t>(candidates->candidates.size()));
+        if (!candidates->candidates.empty()) {
+            const auto& candidate = candidates->candidates.front();
+            const auto retired = program_analysis_catalog_->retire_analysis_bundle_candidate(candidate, 2U);
+            if (!retired) {
+                if (retired.error().code == core::DiagnosticCode::conflict) {
+                    state.after_publication_order = candidate.publication_order;
+                    telemetry::log_diagnostic(telemetry::Severity::info, "program_analysis",
+                                              "analysis_bundle_gc_candidate_changed", retired.error());
+                    return yield(std::chrono::milliseconds{0}, "candidate_revalidated_changed");
+                }
+                span.fail(retired.error(), "retire_gc_candidate");
+                return std::unexpected(retired.error());
+            }
+            recode::core::contracts::SemanticSnapshotStoreLimits store_limits;
+            store_limits.maximum_snapshot_bytes = 256U * 1024U * 1024U;
+            store_limits.maximum_store_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+            recode::services::class_recovery::FileSemanticSnapshotStore snapshot_store{
+                config_.directory / "program-analysis" / "psm-snapshots", store_limits};
+            const auto reclaimed = program_analysis_catalog_->reclaim_retired_psm_snapshot(
+                retired->retirement_id,
+                [&](std::string_view locator) { return snapshot_store.erase_snapshot(locator); });
+            if (!reclaimed) {
+                if (reclaimed.error().code == core::DiagnosticCode::conflict ||
+                    reclaimed.error().code == core::DiagnosticCode::io_failure ||
+                    reclaimed.error().code == core::DiagnosticCode::resource_unavailable) {
+                    span.attribute("recode.program_analysis.gc.deferred_or_retryable", true);
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                              "psm_snapshot_gc_retry", reclaimed.error());
+                    return yield(std::chrono::seconds{10}, "snapshot_gc_retry_wait");
+                }
+                span.fail(reclaimed.error(), "reclaim_newly_retired_psm_snapshot");
+                return std::unexpected(reclaimed.error());
+            }
+            state.after_publication_order = candidate.publication_order;
+            span.attribute("recode.program_analysis.gc.retirement_id",
+                           static_cast<std::int64_t>(retired->retirement_id));
+            return record_dfg_step(retired->retirement_id, *reclaimed);
+        }
+        if (candidates->has_more && candidates->next_publication_order) {
+            state.after_publication_order = *candidates->next_publication_order;
+            return yield(std::chrono::milliseconds{0}, "candidate_scan_page_complete");
+        }
+        if (candidates->deferred_by_staging || candidates->deferred_by_reader_grace) {
+            const auto retry_delay = candidates->deferred_by_reader_grace ? std::chrono::minutes{15}
+                                                                          : std::chrono::seconds{2};
+            span.attribute("recode.program_analysis.gc.deferred_by_staging", candidates->deferred_by_staging);
+            span.attribute("recode.program_analysis.gc.deferred_by_reader_grace",
+                           candidates->deferred_by_reader_grace);
+            return yield(retry_delay, "protected_candidate_retry_wait");
+        }
+
+        // Snapshot-store publication and catalog publication are separate durable operations. A process can exit
+        // between them, so sweep the quota ledger in one locator-sized background work unit after retired bundles.
+        recode::core::contracts::SemanticSnapshotStoreLimits store_limits;
+        store_limits.maximum_snapshot_bytes = 256U * 1024U * 1024U;
+        store_limits.maximum_store_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+        recode::services::class_recovery::FileSemanticSnapshotStore snapshot_store{
+            config_.directory / "program-analysis" / "psm-snapshots", store_limits};
+        const auto snapshot_page = snapshot_store.snapshot_generation_page(state.after_snapshot_locator, 1U);
+        if (!snapshot_page) {
+            if (snapshot_page.error().code == core::DiagnosticCode::conflict ||
+                snapshot_page.error().code == core::DiagnosticCode::io_failure ||
+                snapshot_page.error().code == core::DiagnosticCode::resource_unavailable) {
+                span.attribute("recode.program_analysis.gc.deferred_or_retryable", true);
+                telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                          "psm_snapshot_orphan_page_retry", snapshot_page.error());
+                return yield(std::chrono::seconds{10}, "psm_snapshot_orphan_page_retry_wait");
+            }
+            span.fail(snapshot_page.error(), "read_psm_snapshot_orphan_page");
+            return std::unexpected(snapshot_page.error());
+        }
+        if (!snapshot_page->entries.empty()) {
+            const auto& [locator, indexed_generation] = snapshot_page->entries.front();
+            if (indexed_generation.state != recode::services::class_recovery::SnapshotQuotaGenerationState::committed) {
+                auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                               "Snapshot orphan sweep received an unsettled quota generation");
+                span.fail(error, "validate_snapshot_generation_state");
+                return std::unexpected(std::move(error));
+            }
+            const auto reclaimed = program_analysis_catalog_->reclaim_unreferenced_psm_snapshot(
+                locator, [&](std::string_view candidate) { return snapshot_store.erase_snapshot(candidate); });
+            if (!reclaimed) {
+                if (reclaimed.error().code == core::DiagnosticCode::conflict ||
+                    reclaimed.error().code == core::DiagnosticCode::io_failure ||
+                    reclaimed.error().code == core::DiagnosticCode::resource_unavailable) {
+                    span.attribute("recode.program_analysis.gc.deferred_or_retryable", true);
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                              "psm_snapshot_orphan_reclaim_retry", reclaimed.error());
+                    return yield(std::chrono::seconds{10}, "psm_snapshot_orphan_reclaim_retry_wait");
+                }
+                span.fail(reclaimed.error(), "reclaim_unreferenced_psm_snapshot");
+                return std::unexpected(reclaimed.error());
+            }
+            state.after_snapshot_locator = locator;
+            span.attribute("recode.program_analysis.gc.snapshot_reachable", reclaimed->snapshot_shared);
+            span.attribute("recode.program_analysis.gc.snapshot_removed", reclaimed->snapshot_removed);
+            return yield(std::chrono::milliseconds{0}, "psm_snapshot_orphan_page_complete");
+        }
+        if (snapshot_page->has_more) {
+            auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                           "Empty PSM snapshot locator page unexpectedly has a continuation");
+            span.fail(error, "validate_snapshot_page");
+            return std::unexpected(std::move(error));
+        }
+        span.result("analysis_gc_pass_complete");
+        return task_queue::TaskHandlerResult{"analysis_gc_pass_complete", false};
+    }
+
     /// Runs one revision-pinned decompilation and keeps configured tasks leased through function-file publication.
     /// @param task Durable row whose function identity and generation were claimed by the queue.
     /// @param stop Cooperative dispatcher shutdown signal checked before and after the synchronous native call.
     /// @return Compact task result, including whether artifact/file publication already recorded terminal queue state.
     [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
     execute_durable_task(const task_queue::TaskRecord& task, std::stop_token stop) {
+        if (task.task_kind == "build_program_semantics") {
+            auto result = execute_program_semantics_dfg_task(task, stop);
+            if (result && !result->yielded &&
+                (result->result_key == "dfg_generation_published" ||
+                 result->result_key == "psm_generation_published")) {
+                const auto scheduled = enqueue_program_analysis_gc_if_needed();
+                if (!scheduled)
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                              "schedule_post_publication_analysis_cleanup", scheduled.error());
+            }
+            return result;
+        }
+        if (task.task_kind == "reclaim_program_analysis")
+            return execute_program_analysis_gc_task(task, stop);
         if (task.task_kind == "source_refresh") {
             if (task.parameters_json == project_session_detail::serialize_decompile_all_parameters())
                 return execute_decompile_all_task(task, stop);
@@ -6032,6 +9532,60 @@ private:
             });
             function.variables.push_back(std::move(override));
         }
+    }
+
+    /// Captures every runtime dependency that can change a local Global DFG's interpretation.
+    /// The exact resolved ABI register map is hashed alongside artifact, language, compiler, and codec identities so
+    /// changing processor-register storage cannot silently reuse graphs that were built under older call effects.
+    [[nodiscard]] core::Result<project_session_detail::GlobalDfgRuntimeSourceProfile>
+    capture_global_dfg_runtime_source_profile(const std::shared_ptr<sleigh_service::SleighService>& decoder) const {
+        telemetry::Span span{"program_analysis.source_profile.capture", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "program_analysis"};
+        project_session_detail::GlobalDfgRuntimeSourceProfile profile;
+        profile.identity.artifact_format = config_.primary_artifact.format;
+        profile.identity.architecture_hint = config_.primary_artifact.architecture_hint;
+        profile.identity.artifact_sha256 = config_.primary_artifact.sha256;
+        {
+            std::scoped_lock session_lock{mutex_};
+            if (state_.status == ProjectStatus::closed || state_.status == ProjectStatus::closing) {
+                const auto error = core::Error::make(core::DiagnosticCode::project_closed,
+                                                     "Project closed while capturing Global DFG source identity");
+                span.fail(error, "project_closed");
+                return std::unexpected(error);
+            }
+            profile.language_id = architecture_ ? architecture_->language_id : config_.primary_artifact.architecture_hint;
+            profile.artifact_format = config_.primary_artifact.format;
+            profile.compiler_spec_id = architecture_ ? architecture_->compiler_spec_id : config_.compiler_spec_hint;
+        }
+        profile.identity.language_id = profile.language_id;
+        profile.identity.compiler_spec_id = profile.compiler_spec_id;
+
+        const bool windows_x64 = profile.artifact_format == "PE" && profile.language_id.starts_with("x86:LE:64:") &&
+                                 (profile.compiler_spec_id.empty() || profile.compiler_spec_id == "windows");
+        if (windows_x64 && decoder) {
+            const auto resolved = core::make_microsoft_x64_abi_profile(
+                [decoder](std::string_view name) { return decoder->register_storage(name); });
+            if (!resolved) {
+                span.fail(resolved.error(), "resolve_windows_x64_effect_profile");
+                return std::unexpected(resolved.error());
+            }
+            profile.default_calling_convention_profile = *resolved;
+        }
+
+        const auto effect_identity =
+            program_analysis::make_global_dfg_effect_profile_fingerprint(profile.default_calling_convention_profile);
+        if (!effect_identity) {
+            span.fail(effect_identity.error(), "fingerprint_effect_profile");
+            return std::unexpected(effect_identity.error());
+        }
+        profile.identity.effect_profile_fingerprint = *effect_identity;
+        span.attribute("recode.program_analysis.source_profile.language_id", profile.language_id);
+        span.attribute("recode.program_analysis.source_profile.compiler_spec_id", profile.compiler_spec_id);
+        span.attribute("recode.program_analysis.source_profile.effect_profile_fingerprint", *effect_identity);
+        span.attribute("recode.program_analysis.source_profile.abi_profile_resolved",
+                       profile.default_calling_convention_profile.has_value());
+        span.result("captured");
+        return profile;
     }
 
     /// Returns the immutable project decoder for read-only operations that may run beside a pinned SQLite query.
@@ -6782,8 +10336,12 @@ public:
             config_, state_, next_operation_, loader_, image_, decoder_, decompiler_, architecture_, projection_, span,
             object_store_, commit_callback, decode_entry_callback);
         // Publish a separate reader handle only after loading has fully installed the decoder used by RPC lookups.
-        if (loaded)
+        if (loaded) {
             decoder_read_handle_.store(decoder_, std::memory_order_release);
+            // Initial PE mapping events are sourced from this exact parsed image. Later memory edits revoke this
+            // assertion through mark_machine_data_provider_dirty until the next successful source reload.
+            global_dfg_relocation_inventory_current_.store(true, std::memory_order_release);
+        }
         return loaded;
     }
 
@@ -7343,11 +10901,16 @@ private:
                    std::shared_ptr<storage::SqliteProjectionStore> projection_store,
                    std::shared_ptr<projections::SoftwareModelProjection> projection,
                    std::shared_ptr<task_queue::SqliteTaskQueue> task_queue,
-                   std::shared_ptr<decompilation_index::SqliteDependencyIndex> dependency_index)
+                   std::shared_ptr<decompilation_index::SqliteDependencyIndex> dependency_index,
+                   std::shared_ptr<program_analysis::ObjectStoreGlobalDfgFunctionBodyStore> global_dfg_body_store,
+                   std::shared_ptr<program_analysis::ProgramAnalysisCatalog> program_analysis_catalog,
+                   std::shared_ptr<program_analysis::ObjectStoreDfgGraphPageStore> global_dfg_graph_page_store)
         : config_(std::move(config)), workers_(std::move(workers)), bus_(std::move(bus)), log_(std::move(log)),
           object_store_(std::move(object_store)), projection_store_(std::move(projection_store)),
           projection_(std::move(projection)), task_queue_(std::move(task_queue)),
-          dependency_index_(std::move(dependency_index)),
+          dependency_index_(std::move(dependency_index)), global_dfg_body_store_(std::move(global_dfg_body_store)),
+          program_analysis_catalog_(std::move(program_analysis_catalog)),
+          global_dfg_graph_page_store_(std::move(global_dfg_graph_page_store)),
           runtime_session_id_(project_session_detail::make_runtime_session_id()),
           coordinator_(log_, projection_, projection_store_, bus_),
           analyzer_registry_(std::make_shared<recode::runtime::analysis::AnalyzerRegistry>()),
@@ -7378,12 +10941,162 @@ private:
         const std::weak_ptr<ProjectSession> weak_session = weak_from_this();
         automatic_analysis_subscription_ = bus_->subscribe(
             config_.id, [weak_session](const core::events::EventEnvelope& event) {
-                if (const auto session = weak_session.lock())
+                if (const auto session = weak_session.lock()) {
+                    session->accept_program_analysis_source_event(event);
                     session->accept_automatic_analysis_event(event);
+                }
             });
+        // Reopen must resume maintenance only for a previously requested or already published analysis. This is an
+        // indexed task/catalog lookup, not a project-wide inventory walk.
+        const auto persisted_task = runtime_program_semantics_task();
+        if (!persisted_task)
+            return std::unexpected(persisted_task.error());
+        const auto persisted_psm_task = runtime_program_semantics_task(true);
+        if (!persisted_psm_task)
+            return std::unexpected(persisted_psm_task.error());
+        const auto active_generation = program_analysis_catalog_->active_dfg_generation();
+        if (!active_generation)
+            return std::unexpected(active_generation.error());
+        const auto active_psm = program_analysis_catalog_->active_psm_generation();
+        if (!active_psm)
+            return std::unexpected(active_psm.error());
+        if (persisted_task->has_value() || active_generation->has_value() || persisted_psm_task->has_value() ||
+            active_psm->has_value())
+            program_analysis_requested_.store(true, std::memory_order_release);
+        if (persisted_psm_task->has_value() || active_psm->has_value())
+            program_analysis_psm_requested_.store(true, std::memory_order_release);
+        const auto current_revision = projection_->checkpoint().value;
+        const bool stale_task = (persisted_task->has_value() &&
+                                 persisted_task->value().requested_revision != current_revision) ||
+                                (persisted_psm_task->has_value() &&
+                                 persisted_psm_task->value().requested_revision != current_revision);
+        const bool stale_generation = active_generation->has_value() &&
+                                     active_generation->value().source_revision != current_revision;
+        const bool stale_psm = active_psm->has_value() &&
+                               (!active_psm->value().fresh ||
+                                active_psm->value().generation.source_revision != current_revision);
+        if (stale_task || stale_generation || stale_psm) {
+            {
+                std::scoped_lock refresh_lock(program_analysis_refresh_mutex_);
+                program_analysis_refresh_pending_ = true;
+            }
+            schedule_program_analysis_source_refresh();
+        }
         span.attribute("recode.analysis.automatic_scheduler.enabled", automatic_analysis_enabled_);
         span.result(automatic_analysis_enabled_ ? "enabled" : "deferred_until_explicit_analysis");
         return {};
+    }
+
+    /// Retains one project-revision refresh request after an explicit or previously published DFG request.
+    /// The callback is intentionally constant-time; it never queries the project or walks a graph on the commit lane.
+    void accept_program_analysis_source_event(const core::events::EventEnvelope& event) {
+        if (!program_analysis_requested_.load(std::memory_order_acquire))
+            return;
+        {
+            std::scoped_lock refresh_lock(program_analysis_refresh_mutex_);
+            if (program_analysis_source_stopping_ || event.global_sequence <= program_analysis_latest_event_sequence_)
+                return;
+            program_analysis_latest_event_sequence_ = event.global_sequence;
+            program_analysis_refresh_pending_ = true;
+        }
+        schedule_program_analysis_source_refresh();
+    }
+
+    /// Submits one bounded background coalescer for the latest desired project revision.
+    void schedule_program_analysis_source_refresh() {
+        {
+            std::scoped_lock refresh_lock(program_analysis_refresh_mutex_);
+            if (program_analysis_source_stopping_ || program_analysis_refresh_worker_scheduled_ ||
+                !program_analysis_refresh_pending_)
+                return;
+            program_analysis_refresh_worker_scheduled_ = true;
+        }
+        const std::weak_ptr<ProjectSession> weak_session = weak_from_this();
+        const auto submitted = workers_->submit(
+            config_.id, workers::WorkPriority::background,
+            [weak_session](workers::CancellationToken cancellation) {
+                if (const auto session = weak_session.lock())
+                    session->run_program_analysis_source_refresh(cancellation);
+            },
+            telemetry::capture_context(), false, true);
+        if (submitted)
+            return;
+
+        {
+            std::scoped_lock refresh_lock(program_analysis_refresh_mutex_);
+            program_analysis_refresh_worker_scheduled_ = false;
+        }
+        telemetry::log(telemetry::Severity::warning, "program_analysis",
+                       "DFG source refresh was retained after worker queue backpressure",
+                       std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                                  telemetry::Field{"recode.error.code",
+                                                   static_cast<std::int64_t>(submitted.error().code)}});
+    }
+
+    /// Debounces committed revisions, then replaces the stable durable task input with the newest revision.
+    void run_program_analysis_source_refresh(workers::CancellationToken cancellation) {
+        telemetry::Span span{"program_analysis.source_refresh_coalescer", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "program_analysis"};
+        span.attribute("recode.program.id", config_.id.value());
+        constexpr auto debounce{std::chrono::milliseconds{75}};
+        std::uint64_t coalesced_events{};
+        for (;;) {
+            std::this_thread::sleep_for(debounce);
+            if (cancellation.stop_requested()) {
+                std::scoped_lock refresh_lock(program_analysis_refresh_mutex_);
+                program_analysis_refresh_worker_scheduled_ = false;
+                span.result("cancelled");
+                return;
+            }
+
+            std::uint64_t through_sequence{};
+            {
+                std::scoped_lock refresh_lock(program_analysis_refresh_mutex_);
+                if (program_analysis_source_stopping_) {
+                    program_analysis_refresh_pending_ = false;
+                    program_analysis_refresh_worker_scheduled_ = false;
+                    span.result("session_stopping");
+                    return;
+                }
+                if (!program_analysis_refresh_pending_) {
+                    program_analysis_refresh_worker_scheduled_ = false;
+                    span.attribute("recode.program_analysis.source_refresh.coalesced_events",
+                                   static_cast<std::int64_t>(coalesced_events));
+                    span.result("no_pending_revision");
+                    return;
+                }
+                program_analysis_refresh_pending_ = false;
+                through_sequence = program_analysis_latest_event_sequence_;
+            }
+
+            if (program_analysis_requested_.load(std::memory_order_acquire)) {
+                const bool include_psm = program_analysis_psm_requested_.load(std::memory_order_acquire);
+                const auto queued = start_program_semantics_build(include_psm);
+                if (!queued) {
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "program_analysis",
+                                              include_psm ? "psm_source_refresh_enqueue_failed"
+                                                          : "dfg_source_refresh_enqueue_failed",
+                                              queued.error());
+                    span.fail(queued.error(), "enqueue_latest_revision");
+                    std::scoped_lock refresh_lock(program_analysis_refresh_mutex_);
+                    program_analysis_refresh_worker_scheduled_ = false;
+                    return;
+                }
+                ++coalesced_events;
+                span.attribute("recode.program_analysis.source_refresh.latest_event_sequence",
+                               static_cast<std::int64_t>(through_sequence));
+                span.attribute("recode.program_analysis.source_refresh.task_id", queued->task_id);
+            }
+
+            std::scoped_lock refresh_lock(program_analysis_refresh_mutex_);
+            if (!program_analysis_refresh_pending_) {
+                program_analysis_refresh_worker_scheduled_ = false;
+                span.attribute("recode.program_analysis.source_refresh.coalesced_events",
+                               static_cast<std::int64_t>(coalesced_events));
+                span.result("latest_revision_enqueued");
+                return;
+            }
+        }
     }
 
     /// Coalesces a newly committed envelope into the bounded automatic-analysis mailbox.
@@ -9263,9 +12976,13 @@ private:
                 task_dispatcher_->wake();
             return {};
         };
+        // Invalidate before projection visibility and again after success. A concurrent DFG reader that races through
+        // the commit boundary can therefore never cache a pre-commit provider under the post-commit epoch.
+        mark_machine_data_provider_dirty(drafts);
         auto committed = coordinator_.commit(config_.id, drafts, expected, std::move(hooks));
         if (committed) {
             state_.revision = committed->committed_revision;
+            mark_machine_data_provider_dirty(drafts);
             if (name_refresh->function_registry_unchanged)
                 advance_dependency_index_across_non_function_revision(committed->previous_revision.value,
                                                                       committed->committed_revision.value);
@@ -9392,10 +13109,13 @@ private:
                 task_dispatcher_->wake();
             return {};
         };
+        mark_machine_data_provider_dirty(drafts);
         auto committed = coordinator_.commit_chunked(config_.id, drafts, expected, std::move(hooks));
         // A later frame can fail after earlier frames became visible; read the actual projection checkpoint so the
         // lifecycle state keeps the successfully published prefix instead of reporting its pre-operation revision.
         state_.revision = projection_->checkpoint();
+        if (std::ranges::any_of(drafts, [](const auto& draft) { return draft.event_type == "MemoryStateChanged"; }))
+            mark_machine_data_provider_dirty(drafts);
         if (!committed) {
             span.attribute("recode.project.revision.visible", static_cast<std::int64_t>(state_.revision.value));
             span.fail(committed.error(), "chunked_commit");
@@ -9410,6 +13130,15 @@ private:
                        static_cast<std::int64_t>(committed->committed_event_count));
         span.result("published");
         return committed;
+    }
+
+    /// Advances the image-catalog epoch when a committed batch can change mapped memory bytes or permissions.
+    /// @param drafts Event records in the committed or potentially partially committed batch.
+    void mark_machine_data_provider_dirty(std::span<const core::events::EventDraft> drafts) noexcept {
+        if (std::ranges::any_of(drafts, [](const auto& draft) { return draft.event_type == "MemoryStateChanged"; })) {
+            global_dfg_relocation_inventory_current_.store(false, std::memory_order_release);
+            global_dfg_machine_data_source_epoch_.fetch_add(1U, std::memory_order_release);
+        }
     }
 
     /// Decodes a bounded entry-point window using the canonical Sleigh service.
@@ -10159,6 +13888,20 @@ private:
     std::shared_ptr<event_bus::EventBus> bus_;
     /// Project-scoped observer identity removed when this session closes or is destroyed.
     std::optional<core::contracts::SubscriptionId> automatic_analysis_subscription_;
+    /// Set after a DFG build is explicitly requested or a durable DFG generation/task is found on reopen.
+    std::atomic_bool program_analysis_requested_{false};
+    /// Set after a PSM build is explicitly requested or a durable PSM generation/task is found on reopen.
+    std::atomic_bool program_analysis_psm_requested_{false};
+    /// Protects the latest-revision DFG refresh mailbox and its bounded background worker lifecycle.
+    mutable std::mutex program_analysis_refresh_mutex_;
+    /// Latest committed event sequence observed after the DFG product was requested.
+    std::uint64_t program_analysis_latest_event_sequence_{};
+    /// True when a new project revision still needs to replace the stable DFG task input.
+    bool program_analysis_refresh_pending_{};
+    /// Prevents one worker-pool submission per commit while a refresh is pending or running.
+    bool program_analysis_refresh_worker_scheduled_{};
+    /// Prevents copied EventBus callbacks and delayed refresh workers from starting new task work during close.
+    bool program_analysis_source_stopping_{};
     /// Maps committed event types to registered native analyzers that should run after a commit.
     recode::runtime::analysis::TriggerIndex automatic_analysis_trigger_index_;
     /// Mutex that protects the bounded pending-trigger mailbox and its scheduling lifecycle.
@@ -10192,6 +13935,26 @@ private:
     std::shared_ptr<task_queue::SqliteTaskQueue> task_queue_;
     /// Durable artifacts and indexed dependency relationships for decompiled functions.
     std::shared_ptr<decompilation_index::SqliteDependencyIndex> dependency_index_;
+    /// ObjectStore-backed canonical Low P-code bodies with an indexed reference table in projection.sqlite.
+    std::shared_ptr<program_analysis::ObjectStoreGlobalDfgFunctionBodyStore> global_dfg_body_store_;
+    /// Indexed staged and published Global DFG generation membership stored in projection.sqlite.
+    std::shared_ptr<program_analysis::ProgramAnalysisCatalog> program_analysis_catalog_;
+    /// Immutable bounded per-section Global DFG pages backed by ObjectStore and projection.sqlite.
+    std::shared_ptr<program_analysis::ObjectStoreDfgGraphPageStore> global_dfg_graph_page_store_;
+    /// Lazily constructed project-local Global DFG instance, created only after the native decoder is available.
+    mutable std::shared_ptr<core::contracts::IGlobalDataFlowService> global_dfg_service_;
+    /// Prevents reuse when resolved ABI/call-effect semantics change within an otherwise unchanged project.
+    mutable std::string global_dfg_service_effect_profile_fingerprint_;
+    /// Protects service creation separately from bounded local graph builds.
+    mutable std::mutex global_dfg_service_mutex_;
+    /// Changes only when mapped-memory events are committed, avoiding image-catalog refresh on ordinary code edits.
+    std::atomic_uint64_t global_dfg_machine_data_source_epoch_{};
+    /// True only while project memory still matches the PE relocation inventory from the loaded source image.
+    std::atomic_bool global_dfg_relocation_inventory_current_{};
+    /// Source epoch represented by the machine-data provider currently installed in Global DFG.
+    mutable std::uint64_t global_dfg_machine_data_provider_epoch_{};
+    /// Serializes runtime local graph publication so stale-build cleanup cannot remove a concurrent newer graph.
+    std::mutex global_dfg_build_mutex_;
     /// Per-project enum spelling index, bounded to 32 MiB and invalidated only by type-family events.
     decompilation_index::EnumValueNameIndexCache enum_value_name_index_cache_;
     /// Protects replacement of the optional source-layer callback used by file-publishing queue tasks.

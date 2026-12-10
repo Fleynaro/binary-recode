@@ -3922,6 +3922,8 @@ TEST(ClassRecoveryMutationTest, GraphHandoffCancellationReportsProjectionFamilyB
     const auto memory = read_integer("class_recovery.graph_handoff.cancelled.projection_memory_access_bytes");
     const auto calls = read_integer("class_recovery.graph_handoff.cancelled.projection_call_and_local_input_bytes");
     const auto profiles = read_integer("class_recovery.graph_handoff.cancelled.projection_profile_and_guard_bytes");
+    const auto typed_guard_payload =
+        read_integer("class_recovery.graph_handoff.cancelled.projection_typed_guard_payload_bytes");
     const auto strings = read_integer("class_recovery.graph_handoff.cancelled.projection_string_payload_bytes");
     ASSERT_TRUE(functions_completed.has_value());
     ASSERT_TRUE(local_input_read_count.has_value());
@@ -3940,6 +3942,7 @@ TEST(ClassRecoveryMutationTest, GraphHandoffCancellationReportsProjectionFamilyB
     ASSERT_TRUE(memory.has_value());
     ASSERT_TRUE(calls.has_value());
     ASSERT_TRUE(profiles.has_value());
+    ASSERT_TRUE(typed_guard_payload.has_value());
     ASSERT_TRUE(strings.has_value());
     EXPECT_EQ(*functions_completed, 1);
     EXPECT_EQ(*local_input_read_count, 1);
@@ -3953,6 +3956,8 @@ TEST(ClassRecoveryMutationTest, GraphHandoffCancellationReportsProjectionFamilyB
     EXPECT_GT(*values, 0);
     EXPECT_EQ(*total, *manifest + *control_flow + *operations + *values + *memory + *calls + *profiles + *strings)
         << "Cancellation telemetry must reconcile to the exact tracked projection estimate.";
+    EXPECT_GE(*profiles, *typed_guard_payload)
+        << "Typed guard route storage is a subfamily of the profile-and-guard projection estimate.";
 
     const auto cancellation_log = std::ranges::find_if(logs.logs(), [](const auto& log) {
         return log.message == "Cancelled compact graph handoff at the system-commit safety floor";
@@ -15711,7 +15716,8 @@ representative_density_projection_budget_bytes(const std::size_t function_count)
 void run_representative_density_inventory(const std::size_t function_count, const std::string_view fixture_prefix,
                                           const std::string_view program_identity,
                                           const std::string_view report_name,
-                                          const std::string_view performance_name) {
+                                          const std::string_view performance_name,
+                                          const bool measure_compact_snapshot = false) {
     constexpr std::size_t operations_per_function = 50U;
     constexpr std::size_t memory_address_operations_per_function = 2U;
     constexpr std::size_t memory_access_operations_per_function = 2U;
@@ -16398,6 +16404,48 @@ void run_representative_density_inventory(const std::size_t function_count, cons
             return *value;
         return std::nullopt;
     };
+    const auto span_string = [&](std::string_view name) -> std::optional<std::string> {
+        const auto attribute = std::ranges::find(graph_handoff_span->attributes, name,
+                                                 &telemetry::Field::key);
+        if (attribute == graph_handoff_span->attributes.end())
+            return std::nullopt;
+        if (const auto* value = std::get_if<std::string>(&attribute->value))
+            return *value;
+        return std::nullopt;
+    };
+    const auto projection_scratch_strategy =
+        span_string("class_recovery.graph_handoff.projection_scratch.storage_strategy");
+    const auto projection_scratch_maximum_bytes =
+        span_integer("class_recovery.graph_handoff.projection_scratch.maximum_bytes");
+    const auto projection_scratch_allocated_bytes =
+        span_integer("class_recovery.graph_handoff.projection_scratch.allocated_bytes");
+    const auto projection_scratch_mapped_bytes =
+        span_integer("class_recovery.graph_handoff.projection_scratch.mapped_bytes");
+    const auto projection_scratch_extent_count =
+        span_integer("class_recovery.graph_handoff.projection_scratch.extent_count");
+    ASSERT_TRUE(projection_scratch_strategy.has_value());
+    ASSERT_TRUE(projection_scratch_maximum_bytes.has_value());
+    ASSERT_TRUE(projection_scratch_allocated_bytes.has_value());
+    ASSERT_TRUE(projection_scratch_mapped_bytes.has_value());
+    ASSERT_TRUE(projection_scratch_extent_count.has_value());
+    EXPECT_EQ(*projection_scratch_strategy, "file_backed_pmr_graph_projection_arenas");
+    EXPECT_EQ(*projection_scratch_maximum_bytes,
+              static_cast<std::int64_t>(policy.maximum_estimated_graph_projection_bytes));
+    EXPECT_GT(*projection_scratch_allocated_bytes, 0);
+    EXPECT_GE(*projection_scratch_mapped_bytes, *projection_scratch_allocated_bytes);
+    EXPECT_GT(*projection_scratch_extent_count, 0);
+    const auto projection_scratch_release_spans = handoff_spans.spans();
+    const auto projection_scratch_release_span = std::ranges::find_if(
+        projection_scratch_release_spans, [](const auto& captured) {
+            return captured.name == "class_recovery.release_consumed_graph_projections";
+        });
+    ASSERT_NE(projection_scratch_release_span, projection_scratch_release_spans.end());
+    const auto scratch_released = std::ranges::find(
+        projection_scratch_release_span->attributes,
+        "class_recovery.graph_projection_release.projection_scratch.released", &telemetry::Field::key);
+    ASSERT_NE(scratch_released, projection_scratch_release_span->attributes.end());
+    ASSERT_NE(std::get_if<bool>(&scratch_released->value), nullptr);
+    EXPECT_TRUE(std::get<bool>(scratch_released->value));
     const auto model_build_span = std::ranges::find_if(
         handoff_spans.spans(), [](const auto& captured) {
         return captured.name == "class_recovery.build";
@@ -16550,21 +16598,24 @@ void run_representative_density_inventory(const std::size_t function_count, cons
     ASSERT_TRUE(model_occurrence_text_capacity_bytes.has_value());
     ASSERT_TRUE(model_occurrence_index_capacity_bytes.has_value());
     ASSERT_TRUE(model_occurrence_backed_bytes.has_value());
-    ASSERT_GT(fact_page_file_copy_span_count, 0U)
-        << "The density build must expose page-store compression metrics in aggregate spans.";
-    EXPECT_GT(fact_page_logical_payload_bytes, 0U);
-    EXPECT_GT(fact_page_physical_payload_bytes, 0U);
-    EXPECT_LT(fact_page_physical_payload_bytes, fact_page_logical_payload_bytes)
-        << "The representative density fixture must demonstrate actual lossless page-payload savings.";
-    EXPECT_GT(fact_page_compressed_extent_count, 0U);
-    EXPECT_GT(fact_page_directory_bytes, 0U);
+    if (function_count >= 10000U) {
+        ASSERT_GT(fact_page_file_copy_span_count, 0U)
+            << "The dense inventory must expose page-store compression metrics in aggregate spans.";
+        EXPECT_GT(fact_page_logical_payload_bytes, 0U);
+        EXPECT_GT(fact_page_physical_payload_bytes, 0U);
+        EXPECT_LT(fact_page_physical_payload_bytes, fact_page_logical_payload_bytes)
+            << "The representative density fixture must demonstrate actual lossless page-payload savings.";
+        EXPECT_GT(fact_page_compressed_extent_count, 0U);
+        EXPECT_GT(fact_page_directory_bytes, 0U);
+    }
     EXPECT_EQ(*model_field_fact_row_count, static_cast<std::int64_t>(expected_memory_access_count));
     EXPECT_GT(*model_field_fact_fixed_row_bytes, 0);
     EXPECT_GE(*model_outer_capacity_bytes, 0);
     EXPECT_GE(*model_query_index_capacity_bytes, 0);
     EXPECT_GE(*model_fixed_table_spill_bytes, 0);
-    EXPECT_GT(*model_early_occurrence_spill_bytes, 0)
-        << "The dense fixture must spill its immutable occurrence directory before whole-model analysis continues.";
+    if (function_count >= 10000U)
+        EXPECT_GT(*model_early_occurrence_spill_bytes, 0)
+            << "The dense fixture must spill its immutable occurrence directory before whole-model analysis continues.";
     EXPECT_GT(*model_identity_text_intern_hits, 0)
         << "Repeated function bodies should reuse byte-identical node collision descriptors across functions.";
     EXPECT_GT(*model_identity_text_bytes_saved, 0);
@@ -16577,9 +16628,11 @@ void run_representative_density_inventory(const std::size_t function_count, cons
     EXPECT_GE(*model_occurrence_text_capacity_bytes, 0);
     EXPECT_GE(*model_occurrence_index_capacity_bytes, 0);
     EXPECT_GE(*model_occurrence_backed_bytes, 0);
-    EXPECT_TRUE(model.occurrences.is_backed());
-    EXPECT_FALSE(model.occurrences.is_paged_backed())
-        << "The build keeps identity lookups as contiguous file-backed views to avoid a per-read text allocation.";
+    if (function_count >= 10000U) {
+        EXPECT_TRUE(model.occurrences.is_backed());
+        EXPECT_FALSE(model.occurrences.is_paged_backed())
+            << "The build keeps identity lookups as contiguous file-backed views to avoid a per-read text allocation.";
+    }
     const auto memory_state_span = std::ranges::find_if(handoff_spans.spans(), [](const auto& captured) {
         return captured.name == "class_recovery.memory_state_projection";
     });
@@ -16691,6 +16744,8 @@ void run_representative_density_inventory(const std::size_t function_count, cons
         span_integer("class_recovery.graph_handoff.projection_call_and_local_input_bytes");
     const auto projection_profile_and_guard_bytes =
         span_integer("class_recovery.graph_handoff.projection_profile_and_guard_bytes");
+    const auto projection_typed_guard_payload_bytes =
+        span_integer("class_recovery.graph_handoff.projection_typed_guard_payload_bytes");
     const auto projection_string_payload_bytes =
         span_integer("class_recovery.graph_handoff.projection_string_payload_bytes");
     const auto local_input_read_count = span_integer("class_recovery.graph_handoff.local_input_read_count");
@@ -16719,6 +16774,7 @@ void run_representative_density_inventory(const std::size_t function_count, cons
     ASSERT_TRUE(memory_predecessor_arena_capacity_bytes.has_value());
     ASSERT_TRUE(projection_call_and_local_input_bytes.has_value());
     ASSERT_TRUE(projection_profile_and_guard_bytes.has_value());
+    ASSERT_TRUE(projection_typed_guard_payload_bytes.has_value());
     ASSERT_TRUE(projection_string_payload_bytes.has_value());
     ASSERT_TRUE(local_input_read_count.has_value());
     ASSERT_TRUE(local_input_read_row_fixed_bytes_reduced.has_value());
@@ -16734,6 +16790,7 @@ void run_representative_density_inventory(const std::size_t function_count, cons
                   *projection_value_bytes + *projection_memory_access_bytes +
                   *projection_call_and_local_input_bytes + *projection_profile_and_guard_bytes +
                   *projection_string_payload_bytes);
+    EXPECT_GE(*projection_profile_and_guard_bytes, *projection_typed_guard_payload_bytes);
     EXPECT_EQ(*memory_access_count, static_cast<std::int64_t>(expected_memory_access_count));
     EXPECT_GT(*memory_access_row_source_bytes, *memory_access_row_projection_bytes);
     EXPECT_EQ(*memory_access_row_fixed_bytes_reduced,
@@ -17030,6 +17087,47 @@ void run_representative_density_inventory(const std::size_t function_count, cons
     ASSERT_GE(model_query_phase_peak.private_bytes, model_query_phase_before->private_bytes);
     ASSERT_GE(model_query_phase_peak.working_set_bytes, model_query_phase_before->working_set_bytes);
 
+    std::uint64_t compact_snapshot_bytes{};
+    std::uint64_t compact_snapshot_duration_ms{};
+    std::optional<double> compact_node_anchor_validation_duration_ms;
+    std::optional<std::uint64_t> compact_snapshot_private_growth;
+    std::optional<std::uint64_t> compact_snapshot_working_set_growth;
+    if (measure_compact_snapshot) {
+        // Runtime publication serializes this model as a compact snapshot. Keep the codec size measurement in a
+        // smaller opt-in density tier: the full 10k table walk exceeded its 20-minute diagnostic bound on this host.
+        const auto compact_snapshot_phase_before = read_process_memory_sample();
+        ASSERT_TRUE(compact_snapshot_phase_before);
+        ProcessMemoryPeakSampler compact_snapshot_phase_sampler{*compact_snapshot_phase_before};
+        const auto compact_snapshot_started = std::chrono::steady_clock::now();
+        telemetry::SpanCaptureScope compact_snapshot_spans{
+            "class_recovery.snapshot_codec.validate_node_anchors"};
+        {
+            const auto encoded_snapshot = semantic_service->encode_compact_snapshot(model);
+            ASSERT_TRUE(encoded_snapshot) << encoded_snapshot.error().message;
+            ASSERT_FALSE(encoded_snapshot->empty());
+            compact_snapshot_bytes = static_cast<std::uint64_t>(encoded_snapshot->size());
+        }
+        const auto node_anchor_span = std::ranges::find(compact_snapshot_spans.spans(),
+            "class_recovery.snapshot_codec.validate_node_anchors", &telemetry::CapturedSpanRecord::name);
+        ASSERT_NE(node_anchor_span, compact_snapshot_spans.spans().end())
+            << "Snapshot encoding must expose the measured node-anchor validation phase.";
+        ASSERT_EQ(node_anchor_span->outcome, "ok");
+        compact_node_anchor_validation_duration_ms = node_anchor_span->duration_ms;
+        const auto compact_snapshot_finished = std::chrono::steady_clock::now();
+        const auto compact_snapshot_phase_peak = compact_snapshot_phase_sampler.stop_and_snapshot();
+        const auto compact_snapshot_phase_samples = compact_snapshot_phase_sampler.sample_count();
+        ASSERT_GT(compact_snapshot_phase_samples, 0U);
+        ASSERT_GE(compact_snapshot_phase_peak.private_bytes, compact_snapshot_phase_before->private_bytes);
+        ASSERT_GE(compact_snapshot_phase_peak.working_set_bytes, compact_snapshot_phase_before->working_set_bytes);
+        compact_snapshot_duration_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                compact_snapshot_finished - compact_snapshot_started).count());
+        compact_snapshot_private_growth = compact_snapshot_phase_peak.private_bytes -
+                                         compact_snapshot_phase_before->private_bytes;
+        compact_snapshot_working_set_growth = compact_snapshot_phase_peak.working_set_bytes -
+                                              compact_snapshot_phase_before->working_set_bytes;
+    }
+
     // Environment-dependent high-water values stay in the build tree and are not compared as golden snapshots.
     const auto performance_directory = std::filesystem::path{RECODE_CLASS_RECOVERY_REPORT_PATH} / "performance";
     std::filesystem::create_directories(performance_directory);
@@ -17057,6 +17155,11 @@ void run_representative_density_inventory(const std::size_t function_count, cons
                        << " |\n"
                        << "| Maximum estimated graph-projection bytes | "
                        << policy.maximum_estimated_graph_projection_bytes << " |\n"
+                       << "| Projection scratch arena strategy | " << *projection_scratch_strategy << " |\n"
+                       << "| Projection scratch allocated / mapped bytes | " << *projection_scratch_allocated_bytes
+                       << " / " << *projection_scratch_mapped_bytes << " |\n"
+                       << "| Projection scratch extents / released after consumers | "
+                       << *projection_scratch_extent_count << " / true |\n"
                        << "| Accepted detached graph-projection payload estimate (bytes) | "
                        << *estimated_projection_bytes << " |\n"
                        << "| Projection graph identity and source manifest (bytes) | "
@@ -17073,6 +17176,8 @@ void run_representative_density_inventory(const std::size_t function_count, cons
                        << *projection_call_and_local_input_bytes << " |\n"
                        << "| Projection machine profiles and guards (bytes) | "
                        << *projection_profile_and_guard_bytes << " |\n"
+                       << "| Of which retained typed guard route vectors (bytes) | "
+                       << *projection_typed_guard_payload_bytes << " |\n"
                        << "| Projection copied string payload (bytes) | "
                        << *projection_string_payload_bytes << " |\n"
                        << "| Detached local input-read rows | " << *local_input_read_count << " |\n"
@@ -17084,6 +17189,23 @@ void run_representative_density_inventory(const std::size_t function_count, cons
                        << "| Compressed body-store spool bytes | " << scale_body_store->stored_byte_count() << " |\n"
                        << "| Semantic model occurrences | " << model.occurrences.size() << " |\n"
                        << "| Semantic relations | " << model.relations.size() << " |\n"
+                       << "| Compact durable snapshot encoded bytes | "
+                       << (measure_compact_snapshot ? std::to_string(compact_snapshot_bytes) : "not measured")
+                       << " |\n"
+                       << "| Node-anchor validation span duration (ms) | "
+                       << (compact_node_anchor_validation_duration_ms
+                               ? std::to_string(*compact_node_anchor_validation_duration_ms) : "not measured")
+                       << " |\n"
+                       << "| Compact snapshot encoding duration (ms) | "
+                       << (measure_compact_snapshot ? std::to_string(compact_snapshot_duration_ms) : "not measured")
+                       << " |\n"
+                       << "| Compact snapshot encoding sampled private / working-set growth (bytes) | "
+                       << (compact_snapshot_private_growth ? std::to_string(*compact_snapshot_private_growth) :
+                                                              "not measured")
+                       << " / "
+                       << (compact_snapshot_working_set_growth ?
+                               std::to_string(*compact_snapshot_working_set_growth) : "not measured")
+                       << " |\n"
                        << "| Final semantic outer-vector and fixed-table capacity (bytes) | "
                        << *model_outer_capacity_bytes << " |\n"
                        << "| Final semantic query-index capacity (bytes) | "
@@ -17289,11 +17411,17 @@ TEST(ClassRecoveryScale, RepresentativeDensityProjectionBudgetMatchesScaleTier) 
         << "The dense projection cap must leave the 4 GiB process-commit reserve required by the stress preflight.";
 }
 
-/// Keeps the ordinary suite's density sample bounded while exposing the full L11 workload to explicit scale runs.
+/// Runs the 10,000-function representative-density sample only in explicit scale/stress test runs.
 TEST(ClassRecoveryScale, TenThousandFunctionInventoryKeepsRepresentativeOperationDensity) {
     run_representative_density_inventory(10000U, "dense-10k", "dense-ten-thousand-function-inventory-v1",
         "TenThousandFunctionInventoryKeepsRepresentativeOperationDensity",
         "TenThousandFunctionInventoryRepresentativeDensity");
+}
+
+/// Measures durable compact-snapshot size and encoder cost on a bounded 1,000-function density tier.
+TEST(ClassRecoveryScale, ThousandFunctionInventoryEncodesCompactSnapshot) {
+    run_representative_density_inventory(1000U, "dense-1k", "dense-one-thousand-function-inventory-v1",
+        "ThousandFunctionInventoryEncodesCompactSnapshot", "ThousandFunctionInventoryCompactSnapshot", true);
 }
 
 /// The 10-million-operation tier is intentionally opt-in because its measured linear estimate is about 20 GiB.
@@ -17528,6 +17656,9 @@ TEST(ClassRecoveryScale, TwoHundredThousandFunctionInventoryKeepsPerCallContexts
 
     ClassRecoveryBuildPolicy policy;
     policy.maximum_functions = function_count;
+    // Mirror the Runtime PSM projection admission envelope so this sparse planning-scale case verifies that its
+    // full 200k inventory fits instead of relying on the Class Recovery service's much larger library default.
+    policy.maximum_estimated_graph_projection_bytes = 1536ULL * 1024ULL * 1024ULL;
     policy.query.maximum_visited_states = 1000000U;
     // Emit completed aggregate stages while the scale test is running so a slow whole-model phase is diagnosable.
     std::mutex stage_memory_samples_mutex;
@@ -17771,6 +17902,8 @@ TEST(ClassRecoveryScale, TwoHundredThousandFunctionInventoryKeepsPerCallContexts
         *graph_handoff_span, "class_recovery.graph_handoff.projection_call_and_local_input_bytes");
     const auto projection_profile_and_guard_bytes = read_integer_span_attribute(
         *graph_handoff_span, "class_recovery.graph_handoff.projection_profile_and_guard_bytes");
+    const auto projection_typed_guard_payload_bytes = read_integer_span_attribute(
+        *graph_handoff_span, "class_recovery.graph_handoff.projection_typed_guard_payload_bytes");
     const auto projection_string_payload_bytes = read_integer_span_attribute(
         *graph_handoff_span, "class_recovery.graph_handoff.projection_string_payload_bytes");
     const auto pcode_storage_elided_operation_count = read_integer_span_attribute(
@@ -17827,6 +17960,7 @@ TEST(ClassRecoveryScale, TwoHundredThousandFunctionInventoryKeepsPerCallContexts
     ASSERT_TRUE(projection_memory_access_bytes.has_value());
     ASSERT_TRUE(projection_call_and_local_input_bytes.has_value());
     ASSERT_TRUE(projection_profile_and_guard_bytes.has_value());
+    ASSERT_TRUE(projection_typed_guard_payload_bytes.has_value());
     ASSERT_TRUE(projection_string_payload_bytes.has_value());
     EXPECT_EQ(*projection_string_payload_bytes, *estimated_projection_string_bytes);
     EXPECT_EQ(*projection_graph_manifest_bytes + *projection_control_flow_bytes + *projection_operation_bytes +
@@ -17834,6 +17968,7 @@ TEST(ClassRecoveryScale, TwoHundredThousandFunctionInventoryKeepsPerCallContexts
                   *projection_call_and_local_input_bytes + *projection_profile_and_guard_bytes +
                   *projection_string_payload_bytes,
               *estimated_projection_bytes);
+    EXPECT_GE(*projection_profile_and_guard_bytes, *projection_typed_guard_payload_bytes);
     EXPECT_EQ(*operation_input_ids_flattened, *projection_operation_count)
         << "This fixture gives every operation exactly one ordered SSA input.";
     EXPECT_EQ(*operation_input_heap_allocations_avoided, *projection_operation_count)
@@ -18135,6 +18270,8 @@ TEST(ClassRecoveryScale, TwoHundredThousandFunctionInventoryKeepsPerCallContexts
                        << "| Calls and local input reads | " << *projection_call_and_local_input_bytes << " |\n"
                        << "| Per-function effect/ABI profile upper bound and guard-map rows | "
                        << *projection_profile_and_guard_bytes << " |\n"
+                       << "| Of which retained typed guard route vectors | "
+                       << *projection_typed_guard_payload_bytes << " |\n"
                        << "| Copied string contents | " << *projection_string_payload_bytes << " |\n\n"
                        << "| Detached operation input representation | Result |\n|---|---:|\n"
                        << "| SSA input IDs flattened into graph-owned arenas | "
@@ -18191,7 +18328,8 @@ TEST(ClassRecoveryScale, TwoHundredThousandFunctionInventoryKeepsPerCallContexts
                         << "| Unique ABI profiles | " << model.functions.calling_convention_profile_count() << " |\n"
                         << "| Unique machine-effect profiles | " << model.functions.machine_effect_profile_count()
                         << " |\n\n"
-                       << "The graph-projection estimate excludes allocator slack and shared typed-guard payload; it is "
+                       << "The graph-projection estimate includes typed guard route and atom-vector capacities, "
+                          "charges each retained guard row conservatively, and excludes allocator slack; it is "
                           "a tracked payload estimate, not an RSS attribution.\n\n"
                        << "Test-only telemetry capture is independently capped at 4,096 rows per family; omitted "
                           "counts are shown explicitly.\n\n"

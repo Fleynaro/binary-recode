@@ -1442,6 +1442,7 @@ void retain_captured_span_attribute(SpanState& span, Field field) noexcept {
           field.key.starts_with("recode.listing.") || field.key.starts_with("recode.projection.") ||
           field.key.starts_with("recode.migration.") || field.key.starts_with("recode.project.migration.") ||
           field.key.starts_with("recode.decompiler.") ||
+          field.key.starts_with("recode.program_analysis.") ||
           field.key.starts_with("recode.global_dfg.") || field.key.starts_with("class_recovery.") ||
           field.key.starts_with("recode.function.") ||
           field.key.starts_with("recode.result") || field.key.starts_with("recode.error.")))

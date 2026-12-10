@@ -159,28 +159,15 @@ public:
                 return result;
             }
             if (target_kind == "return-type") {
-                auto function = load_function_snapshot(owner_type_id);
-                const auto artifact = context.generated_function_artifact(function);
-                if (!artifact || !artifact->signature)
-                    throw RpcError{-32602, "Function return type has no recoverable signature: " + owner_type_id};
-                auto signature = *artifact->signature;
-                signature.return_type = core::DataTypeId{target};
-                const core::contracts::CommandRequest request{
-                    core::CommandId{"rpc-set-return-type-" + id + "-" + std::to_string(context.source_version())},
-                    core::ProjectId{context.project_id},
-                    core::CorrelationId{"rpc-set-return-type-correlation-" + id},
-                    std::nullopt,
-                    context.facade->query()->current_revision(),
-                    core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
-                const auto committed = context.facade->execute(request);
-                if (!committed)
-                    throw RpcError{-32602, committed.error().message};
-                if (committed->status != core::contracts::CommandStatus::completed)
-                    throw RpcError{-32001, "Function return type assignment did not complete"};
+                const auto committed = persist_function_signature(
+                    context, owner_type_id, id, "rpc-set-return-type-", "rpc-set-return-type-correlation-",
+                    [&](const core::FunctionSnapshot&, core::FunctionSignature& signature) {
+                        signature.return_type = core::DataTypeId{target};
+                    });
                 context.refresh_function_snapshot(owner_type_id);
                 context.invalidate_function_source_artifacts(owner_type_id);
                 ++context.source_revision;
-                const auto revision = committed->committed_revision.value_or(core::Revision{context.source_version()});
+                const auto revision = committed.committed_revision.value_or(core::Revision{context.source_version()});
                 return type_mutation_result(context, id, revision.value, owner_type_id);
             }
             if (target_kind == "parameter") {
@@ -195,37 +182,18 @@ public:
                 } catch (const std::exception&) {
                     throw RpcError{-32602, "Parameter symbol ID has an invalid ordinal: " + id};
                 }
-                auto function = load_function_snapshot(function_id);
-                std::optional<core::FunctionSignature> recovered_signature = function.signature;
-                if (!recovered_signature) {
-                    const auto artifact = context.generated_function_artifact(function);
-                    if (!artifact || artifact->source.empty())
-                        throw RpcError{-32602, "Function parameter has no recoverable signature: " + id};
-                    recovered_signature = context.function_signature_for_source(function, artifact->source);
-                    if (!recovered_signature)
-                        throw RpcError{-32602, "Function parameter signature could not be recovered: " + id};
-                }
-                if (index >= recovered_signature->parameters.size())
-                    throw RpcError{-32602, "Function parameter ordinal is outside the recovered signature: " + id};
-                auto signature = *recovered_signature;
-                signature.parameters[index].type = core::DataTypeId{target};
-                const core::contracts::CommandRequest request{
-                    core::CommandId{"rpc-set-parameter-type-" + id + "-" +
-                                    std::to_string(context.source_version())},
-                    core::ProjectId{context.project_id},
-                    core::CorrelationId{"rpc-set-parameter-type-correlation-" + id},
-                    std::nullopt,
-                    context.facade->query()->current_revision(),
-                    core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
-                const auto committed = context.facade->execute(request);
-                if (!committed)
-                    throw RpcError{-32602, committed.error().message};
-                if (committed->status != core::contracts::CommandStatus::completed)
-                    throw RpcError{-32001, "Function parameter type assignment did not complete"};
+                const auto committed = persist_function_signature(
+                    context, function_id, id, "rpc-set-parameter-type-", "rpc-set-parameter-type-correlation-",
+                    [&](const core::FunctionSnapshot&, core::FunctionSignature& signature) {
+                        if (index >= signature.parameters.size())
+                            throw RpcError{-32602,
+                                           "Function parameter ordinal is outside the recovered signature: " + id};
+                        signature.parameters[index].type = core::DataTypeId{target};
+                    });
                 context.refresh_function_snapshot(function_id);
                 context.invalidate_function_source_artifacts(function_id);
                 ++context.source_revision;
-                const auto revision = committed->committed_revision.value_or(core::Revision{context.source_version()});
+                const auto revision = committed.committed_revision.value_or(core::Revision{context.source_version()});
                 return type_mutation_result(context, id, revision.value, function_id);
             }
             if (target_kind == "local") {
@@ -1341,6 +1309,93 @@ private:
             throw RpcError{-32001, "The committed local-variable edit did not complete"};
     }
 
+    /// Commits a focused signature edit from a fresh pinned function snapshot, rebasing it if unrelated project work
+    /// advances the optimistic project revision before the command reaches the commit lane.
+    ///
+    /// A signature mutation must not replay a stale whole-signature snapshot after a revision conflict: another
+    /// source edit may have changed a different parameter while this request was waiting. The callback therefore
+    /// applies only the requested field to a newly queried signature on every retry.
+    /// @param context Synchronous project mutation context.
+    /// @param function_id Stable owning function identity.
+    /// @param mutation_id Stable symbol identity that distinguishes edits to separate signature fields.
+    /// @param command_prefix Durable command ID prefix describing the specific signature edit.
+    /// @param correlation_prefix Trace correlation prefix for the edit family.
+    /// @param update Applies exactly the requested signature field and validates its current prerequisites.
+    /// @return The completed command response carrying the committed revision.
+    /// @throws RpcError If the function/signature cannot be resolved or a non-conflict command failure occurs.
+    template <typename Update>
+    [[nodiscard]] static core::contracts::CommandResponse
+    persist_function_signature(const SourceMutationContext& context, std::string_view function_id,
+                               std::string_view mutation_id, std::string_view command_prefix,
+                               std::string_view correlation_prefix, Update&& update) {
+        if (!context.facade)
+            throw RpcError{-32001, "No project is open"};
+
+        telemetry::Span span{"source.signature.optimistic_commit", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.function.id", std::string{function_id});
+        constexpr std::size_t maximum_revision_conflict_retries = 40U;
+        std::size_t revision_conflict_retries{};
+        while (true) {
+            const auto live_query = context.facade->query();
+            const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+            if (!query)
+                throw RpcError{-32001, "The project query is unavailable while updating a function signature"};
+            const auto projected = query->function_by_identity(function_id);
+            if (!projected)
+                throw RpcError{-32001, "Function identity lookup failed: " + projected.error().message};
+            if (!projected->has_value())
+                throw RpcError{-32602, "Unknown function: " + std::string{function_id}};
+            auto function = projected->value();
+
+            auto signature = function.signature;
+            if (!signature) {
+                const auto artifact = context.generated_function_artifact(function);
+                if (artifact) {
+                    signature = artifact->signature;
+                    if (!signature && context.function_signature_for_source)
+                        signature = context.function_signature_for_source(function, artifact->source);
+                }
+            }
+            if (!signature)
+                throw RpcError{-32602, "Function has no recoverable signature: " + std::string{function_id}};
+
+            update(function, *signature);
+            signature->source = "user";
+            const core::contracts::CommandRequest request{
+                core::CommandId{std::string{command_prefix} + std::string{mutation_id} + "-" +
+                                std::to_string(context.source_version())},
+                core::ProjectId{context.project_id},
+                core::CorrelationId{std::string{correlation_prefix} + std::string{mutation_id}},
+                std::nullopt,
+                query->current_revision(),
+                core::contracts::AssignFunctionSignature{function.key, std::move(*signature)}};
+            auto committed = context.facade->execute(request);
+            if (committed) {
+                if (committed->status != core::contracts::CommandStatus::completed)
+                    throw RpcError{-32001, "Function signature assignment did not complete"};
+                span.attribute("recode.signature.revision_conflict_retries",
+                               static_cast<std::int64_t>(revision_conflict_retries));
+                span.attribute("recode.signature.commit_succeeded", true);
+                return std::move(*committed);
+            }
+
+            if (committed.error().message.find("Project revision changed before commit") == std::string::npos)
+                throw RpcError{-32602, committed.error().message};
+            if (revision_conflict_retries >= maximum_revision_conflict_retries) {
+                span.attribute("recode.signature.revision_conflict_retries",
+                               static_cast<std::int64_t>(revision_conflict_retries));
+                span.attribute("recode.signature.commit_succeeded", false);
+                throw RpcError{-32001, "Function signature update could not commit because project activity kept "
+                                       "advancing its revision"};
+            }
+            ++revision_conflict_retries;
+            span.attribute("recode.signature.revision_conflict_retries",
+                           static_cast<std::int64_t>(revision_conflict_retries));
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+    }
+
     /// Renames one signature parameter by stable function-scoped ordinal and commits the complete resulting ABI.
     /// @param context Synchronous mutation context with project commands and current generated artifacts.
     /// @param parameter_id Stable identity in the form `<function-id>.parameter.<ordinal>`.
@@ -1359,44 +1414,18 @@ private:
         const auto [end, error] = std::from_chars(ordinal_text.data(), ordinal_text.data() + ordinal_text.size(), ordinal);
         if (ordinal_text.empty() || error != std::errc{} || end != ordinal_text.data() + ordinal_text.size())
             throw RpcError{-32602, "Function parameter symbol ID has an invalid ordinal: " + std::string{parameter_id}};
-        const auto function = std::ranges::find_if(context.functions, [&](const auto& candidate) {
-            return candidate.key.entity.value() == function_id;
-        });
-        if (function == context.functions.end())
-            throw RpcError{-32602, "Parameter owner function is unavailable: " + function_id};
-        if (!context.facade)
-            throw RpcError{-32001, "No project is open"};
-        auto signature = function->signature;
-        if (!signature) {
-            const auto artifact = context.generated_function_artifact(*function);
-            if (artifact) {
-                signature = artifact->signature;
-                if (!signature && context.function_signature_for_source)
-                    signature = context.function_signature_for_source(*function, artifact->source);
-            }
-        }
-        if (!signature || ordinal >= signature->parameters.size())
-            throw RpcError{-32602, "Function parameter has no complete recoverable signature: " +
-                                       std::string{parameter_id}};
-        for (std::size_t index{}; index < signature->parameters.size(); ++index)
-            if (index != ordinal && signature->parameters[index].name == name)
-                throw RpcError{-32602, "A parameter with that name already exists in the function"};
-        signature->parameters[ordinal].name = name;
-        signature->source = "user";
-        const auto revision = context.facade->query()->current_revision();
-        const core::contracts::CommandRequest request{
-            core::CommandId{"rpc-source-parameter-rename-" + std::string{parameter_id} + "-" +
-                            std::to_string(context.source_version())},
-            core::ProjectId{context.project_id},
-            core::CorrelationId{"rpc-source-parameter-rename-correlation-" + std::string{parameter_id}},
-            std::nullopt,
-            revision,
-            core::contracts::AssignFunctionSignature{function->key, std::move(*signature)}};
-        const auto committed = context.facade->execute(request);
-        if (!committed)
-            throw RpcError{-32602, committed.error().message};
-        if (committed->status != core::contracts::CommandStatus::completed)
-            throw RpcError{-32001, "The committed parameter rename did not complete"};
+        static_cast<void>(persist_function_signature(
+            context, function_id, parameter_id, "rpc-source-parameter-rename-",
+            "rpc-source-parameter-rename-correlation-",
+            [&](const core::FunctionSnapshot&, core::FunctionSignature& signature) {
+                if (ordinal >= signature.parameters.size())
+                    throw RpcError{-32602, "Function parameter has no complete recoverable signature: " +
+                                               std::string{parameter_id}};
+                for (std::size_t index{}; index < signature.parameters.size(); ++index)
+                    if (index != ordinal && signature.parameters[index].name == name)
+                        throw RpcError{-32602, "A parameter with that name already exists in the function"};
+                signature.parameters[ordinal].name = name;
+            }));
         return function_id;
     }
 

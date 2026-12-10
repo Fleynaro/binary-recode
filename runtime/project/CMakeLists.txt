@@ -1,9 +1,20 @@
 add_library(recode_runtime_project STATIC)
 target_sources(recode_runtime_project PUBLIC
     FILE_SET cxx_modules TYPE CXX_MODULES
-    BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../api" "${CMAKE_CURRENT_SOURCE_DIR}/../dispatcher"
+    BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../api"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../dispatcher" "${CMAKE_CURRENT_SOURCE_DIR}/../program_analysis"
     FILES
         project_config.cppm
+        ../program_analysis/source_provider.cppm
+        ../program_analysis/object_body_store.cppm
+        ../program_analysis/analysis_catalog.cppm
+        ../program_analysis/graph_page_codec.cppm
+        ../program_analysis/graph_page_store.cppm
+        ../program_analysis/graph_repository.cppm
+        ../program_analysis/machine_data_provider.cppm
+        ../program_analysis/process_memory_sampler.cppm
+        ../program_analysis/psm_build_admission.cppm
+        ../program_analysis/source_identity.cppm
         input_manifest.cppm
         project_state.cppm
         loading/primary_binary_loader.cppm
@@ -28,7 +39,12 @@ target_link_libraries(recode_runtime_project PUBLIC
     ReCode::FunctionIdService
     ReCode::AnalyzerServices
     ReCode::Analyzer
+    ReCode::GlobalDfg
+    ReCode::ClassRecovery
 )
+if(WIN32)
+    target_link_libraries(recode_runtime_project PRIVATE Psapi)
+endif()
 target_compile_features(recode_runtime_project PUBLIC cxx_std_23)
 if(MSVC)
     # The project session owns a large inline module interface; this format limit is required for its generated object.

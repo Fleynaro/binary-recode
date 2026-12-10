@@ -77,7 +77,7 @@ class CfgGetResultEdgesItem(WireModel):
     """Typed DTO for the `cfg_get_result_edges_item` wire shape."""
     from_: str = Field(alias='from', description='Wire value `from`.')
     id: str = Field(alias='id', description='Wire value `id`.')
-    kind: Literal['call', 'unconditional', 'return', 'conditional-true', 'conditional-false'] = Field(alias='kind', description='Wire value `kind`.')
+    kind: Literal['unconditional', 'call', 'return', 'conditional-true', 'conditional-false'] = Field(alias='kind', description='Wire value `kind`.')
     label: str | None = Field(default=None, alias='label', description='Wire value `label`.')
     to: str = Field(alias='to', description='Wire value `to`.')
 
@@ -381,9 +381,9 @@ class DebugSessionStepLineResult(WireModel):
 
 class DebugSessionStepParams(WireModel):
     """Typed DTO for the `debug_session_step_params` wire shape."""
-    action: Literal['into', 'over', 'out', 'forward', 'back'] | None = Field(default=None, alias='action', description='Wire value `action`.')
+    action: Literal['forward', 'into', 'over', 'out', 'back'] | None = Field(default=None, alias='action', description='Wire value `action`.')
     count: int | None = Field(default=None, alias='count', description='Wire value `count`.')
-    granularity: Literal['instruction', 'operation', 'sourceLine'] | None = Field(default=None, alias='granularity', description='Generic virtual-machine stop boundary for P-Code snapshot sessions.')
+    granularity: Literal['operation', 'instruction', 'sourceLine'] | None = Field(default=None, alias='granularity', description='Generic virtual-machine stop boundary for P-Code snapshot sessions.')
     session_id: str = Field(alias='sessionId', description='Wire value `sessionId`.')
     source_level: Literal[False, True] | None = Field(default=None, alias='sourceLevel', description="Uses DbgEng's PDB source-line stepping for native frames when true.")
 
@@ -392,7 +392,7 @@ class DebugSessionStepResultVariant2(WireModel):
     instructions_executed: int = Field(alias='instructionsExecuted', description='Wire value `instructionsExecuted`.')
     position: DebugTraceOpenResultTraceFirstPosition = Field(alias='position', description='Wire value `position`.')
     previous_position: DebugTraceOpenResultTraceFirstPosition = Field(alias='previousPosition', description='Wire value `previousPosition`.')
-    reason: Literal['unknown', 'error', 'completed', 'watchpoint', 'exception', 'threadEvent', 'boundary'] = Field(alias='reason', description='Wire value `reason`.')
+    reason: Literal['unknown', 'boundary', 'error', 'completed', 'watchpoint', 'exception', 'threadEvent'] = Field(alias='reason', description='Wire value `reason`.')
     steps_executed: int = Field(alias='stepsExecuted', description='Wire value `stepsExecuted`.')
 
 class DebugSessionSymbolResolveParams(WireModel):
@@ -564,7 +564,7 @@ class EventsGetResultVariant2(WireModel):
     causation_id: None | str = Field(alias='causationId', description='Earlier command/event identity that caused this event, when recorded.')
     checksum: int = Field(alias='checksum', description='Unsigned payload checksum represented as a JSON integer.')
     correlation_id: str = Field(alias='correlationId', description='Request/event correlation identity, explicitly separate from a logical operation.')
-    details_availability: Literal['unsupported', 'available', 'partial'] = Field(alias='detailsAvailability', description='Whether all fields decoded, only a bounded prefix decoded, or no known decoder was available.')
+    details_availability: Literal['partial', 'unsupported', 'available'] = Field(alias='detailsAvailability', description='Whether all fields decoded, only a bounded prefix decoded, or no known decoder was available.')
     event_id: str = Field(alias='eventId', description='Opaque event identity.')
     event_type: str = Field(alias='eventType', description='Exact versioned event kind.')
     fields: list[EventsGetResultVariant2FieldsItem] = Field(alias='fields', description='Decoded key/value fields available to the presentation renderer.')
@@ -760,6 +760,7 @@ class FunctionPrototypeSetResult(WireModel):
     changed_files: list[str] = Field(alias='changedFiles', description='Wire value `changedFiles`.')
     entity_id: str = Field(alias='entityId', description='Wire value `entityId`.')
     invalidated_files: list[str] = Field(alias='invalidatedFiles', description='Wire value `invalidatedFiles`.')
+    publication_pending: Literal[False, True] | None = Field(default=None, alias='publicationPending', description='True when the exact generated file invalidation is queued for background publication.')
     removed_files: list[str] = Field(alias='removedFiles', description='Wire value `removedFiles`.')
     source_version: int = Field(alias='sourceVersion', description='Wire value `sourceVersion`.')
 
@@ -927,7 +928,7 @@ class HighPcodeGetResultValuesItem(WireModel):
     first_use_address: str | None = Field(default=None, alias='firstUseAddress', description='First mapped-symbol use address, used to distinguish locals that reuse the same storage.')
     high_variable: str | None = Field(default=None, alias='highVariable', description='Wire value `highVariable`.')
     id: str = Field(alias='id', description='Wire value `id`.')
-    kind: Literal['unknown', 'parameter', 'register', 'constant', 'memory', 'stack', 'temporary'] = Field(alias='kind', description='Wire value `kind`.')
+    kind: Literal['unknown', 'constant', 'parameter', 'register', 'memory', 'stack', 'temporary'] = Field(alias='kind', description='Wire value `kind`.')
     label: str = Field(alias='label', description='Wire value `label`.')
     offset: str = Field(alias='offset', description='Wire value `offset`.')
     provenance: HighPcodeGetResultOperationsItemProvenance | None = Field(default=None, alias='provenance', description='Original SSA values and bypassed COPY operations represented by this simplified value.')
@@ -1018,7 +1019,7 @@ class InstructionsGetResultInstructionsItemPcodeItemRegistersItem(WireModel):
 
 class InstructionsGetResultInstructionsItemPcodeItemVarnodesItem(WireModel):
     """Typed DTO for the `instructions_get_result_instructions_item_pcode_item_varnodes_item` wire shape."""
-    kind: Literal['register', 'unique', 'constant', 'memory', 'stack', 'other'] = Field(alias='kind', description='Wire value `kind`.')
+    kind: Literal['constant', 'register', 'unique', 'memory', 'stack', 'other'] = Field(alias='kind', description='Wire value `kind`.')
     offset: str = Field(alias='offset', description='Wire value `offset`.')
     size: int = Field(alias='size', description='Wire value `size`.')
     space: str = Field(alias='space', description='Wire value `space`.')
@@ -1094,7 +1095,7 @@ class ListingEdgesResult(WireModel):
 class ListingEdgesResultEdgesItem(WireModel):
     """Typed DTO for the `listing_edges_result_edges_item` wire shape."""
     id: str = Field(alias='id', description='Wire value `id`.')
-    kind: Literal['call', 'fallthrough', 'conditional', 'unconditional', 'return'] = Field(alias='kind', description='Wire value `kind`.')
+    kind: Literal['unconditional', 'call', 'fallthrough', 'conditional', 'return'] = Field(alias='kind', description='Wire value `kind`.')
     label: str | None = Field(default=None, alias='label', description='Wire value `label`.')
     reference_type: Literal['call', 'fallthrough', 'return', 'jump'] = Field(alias='referenceType', description='Wire value `referenceType`.')
     source_address: str = Field(alias='sourceAddress', description='Wire value `sourceAddress`.')
@@ -1243,14 +1244,14 @@ class ListingRangeResultEntriesItemVariant1FunctionXrefsItem(WireModel):
     """Typed DTO for the `listing_range_result_entries_item_variant_1_function_xrefs_item` wire shape."""
     access: Literal['read', 'write', 'read_write', 'unspecified'] | None = Field(default=None, alias='access', description='Read/write meaning retained by the reference producer.')
     id: str = Field(alias='id', description='Wire value `id`.')
-    kind: Literal['parameter', 'data', 'stack', 'call', 'read', 'write', 'branch', 'read_write', 'scalar', 'external', 'indirection'] = Field(alias='kind', description='Compact Listing category retained for filtering and narrow display contexts.')
+    kind: Literal['external', 'parameter', 'data', 'stack', 'call', 'read', 'write', 'branch', 'read_write', 'scalar', 'indirection'] = Field(alias='kind', description='Compact Listing category retained for filtering and narrow display contexts.')
     label: str = Field(alias='label', description='Wire value `label`.')
-    location_kind: Literal['register', 'memory', 'stack', 'external', 'offset_memory', 'shifted_memory'] | None = Field(default=None, alias='locationKind', description='Interpretation of the referenced location.')
+    location_kind: Literal['external', 'register', 'memory', 'stack', 'offset_memory', 'shifted_memory'] | None = Field(default=None, alias='locationKind', description='Interpretation of the referenced location.')
     location_name: str | None = Field(default=None, alias='locationName', description='Register or external location name when address alone is insufficient.')
     offset: str | None = Field(default=None, alias='offset', description='Signed offset used by stack or offset-memory relations.')
     operand_index: int | None = Field(default=None, alias='operandIndex', description='Zero-based instruction operand index when the reference belongs to one operand.')
     primary: Literal[False, True] | None = Field(default=None, alias='primary', description='True when this is the preferred relation for its operand.')
-    reference_kind: Literal['parameter', 'data', 'stack', 'read', 'write', 'read_write', 'scalar', 'external', 'indirection', 'fallthrough', 'conditional_jump', 'unconditional_jump', 'conditional_call', 'unconditional_call', 'computed_jump', 'computed_call', 'read_indirect', 'write_indirect', 'read_write_indirect', 'call_override_unconditional', 'jump_override_unconditional', 'callother_override_call', 'callother_override_jump', 'thunk', 'external_reference', 'conditional_computed_jump', 'conditional_computed_call', 'data_indirect'] | None = Field(default=None, alias='referenceKind', description='Full relationship kind used for exact filtering and a type badge.')
+    reference_kind: Literal['external', 'parameter', 'data', 'stack', 'read', 'write', 'read_write', 'scalar', 'indirection', 'fallthrough', 'conditional_jump', 'unconditional_jump', 'conditional_call', 'unconditional_call', 'computed_jump', 'computed_call', 'read_indirect', 'write_indirect', 'read_write_indirect', 'call_override_unconditional', 'jump_override_unconditional', 'callother_override_call', 'callother_override_jump', 'thunk', 'external_reference', 'conditional_computed_jump', 'conditional_computed_call', 'data_indirect'] | None = Field(default=None, alias='referenceKind', description='Full relationship kind used for exact filtering and a type badge.')
     shift: int | None = Field(default=None, alias='shift', description='Shift amount used by shifted-memory references.')
     source_address: str = Field(alias='sourceAddress', description='Wire value `sourceAddress`.')
     source_id: str = Field(alias='sourceId', description='Wire value `sourceId`.')
@@ -1286,7 +1287,7 @@ class ListingRangeResultEntriesItemVariant3(WireModel):
     address: str = Field(alias='address', description='Wire value `address`.')
     block_id: str = Field(alias='blockId', description='Wire value `blockId`.')
     bookmark: ListingRangeResultEntriesItemVariant1Bookmark | None = Field(default=None, alias='bookmark', description='Wire value `bookmark`.')
-    branch_kind: Literal['call', 'fallthrough', 'conditional', 'unconditional', 'return'] | None = Field(default=None, alias='branchKind', description='Wire value `branchKind`.')
+    branch_kind: Literal['unconditional', 'call', 'fallthrough', 'conditional', 'return'] | None = Field(default=None, alias='branchKind', description='Wire value `branchKind`.')
     branch_target: str | None = Field(default=None, alias='branchTarget', description='Wire value `branchTarget`.')
     breakpoint: ListingRangeResultEntriesItemVariant1Breakpoint | None = Field(default=None, alias='breakpoint', description='Wire value `breakpoint`.')
     byte_length: int = Field(alias='byteLength', description='Wire value `byteLength`.')
@@ -1445,6 +1446,7 @@ class NotificationsNextResultEventsItemVariant1Params(WireModel):
     """Typed DTO for the `notifications_next_result_events_item_variant_1_params` wire shape."""
     changed_files: list[str] = Field(alias='changedFiles', description='Wire value `changedFiles`.')
     invalidated_files: list[str] = Field(alias='invalidatedFiles', description='Wire value `invalidatedFiles`.')
+    publication_pending: Literal[False, True] | None = Field(default=None, alias='publicationPending', description='True when the exact generated file invalidation is queued for background publication.')
     removed_files: list[str] = Field(alias='removedFiles', description='Wire value `removedFiles`.')
     source_version: int = Field(alias='sourceVersion', description='Wire value `sourceVersion`.')
 
@@ -1456,7 +1458,7 @@ class NotificationsNextResultEventsItemVariant2(WireModel):
 
 class NotificationsNextResultEventsItemVariant2Params(WireModel):
     """Typed DTO for the `notifications_next_result_events_item_variant_2_params` wire shape."""
-    method: Literal['notifications/next', 'debug/capabilities', 'debug/processes', 'debug/sessions', 'debug/launch', 'debug/pcodeSnapshot/launch', 'pcodeSnapshot/test', 'debug/attach', 'debug/trace/open', 'debug/session/close', 'debug/session/library/load', 'debug/session/state', 'debug/session/threads', 'debug/session/thread/select', 'debug/session/registers', 'debug/session/stackTrace', 'debug/session/source/resolve', 'debug/session/frame/variables', 'debug/session/frame/evaluate', 'debug/session/memory/regions', 'debug/session/memory/read', 'debug/session/memory/write', 'debug/session/modules', 'debug/session/symbol/resolve', 'debug/session/events', 'debug/session/continue', 'debug/session/pause', 'debug/session/step', 'debug/session/stepLine', 'debug/session/breakpoints', 'debug/session/breakpoints/set', 'debug/session/breakpoint/enable', 'debug/session/breakpoint/remove', 'debug/session/watchpoints', 'debug/session/watchpoint/add', 'debug/session/watchpoint/enable', 'debug/session/watchpoint/remove', 'debug/session/trace/info', 'debug/session/trace/position', 'debug/session/trace/seek', 'debug/session/trace/step', 'debug/session/trace/continue', 'debug/session/trace/watchpoint', 'workspace/initialize', 'workspace/load', 'project/status', 'project/create', 'project/migrationFormats', 'project/migrate', 'project/close', 'analysis/catalog', 'analysis/start', 'events/facets', 'events/list', 'events/get', 'function/get', 'function/reports/generate', 'function/prototype/set', 'function/prototype/search', 'function/resolveAddress', 'cfg/get', 'highPcode/get', 'instructions/get', 'decompiler/get', 'instruction/delete', 'instruction/override', 'listing/info', 'listing/range', 'listing/data/setType', 'listing/resolvePosition', 'listing/resolvePositions', 'listing/edges', 'listing/xrefs', 'listing/bookmarks', 'listing/bookmark/get', 'listing/bookmark/create', 'listing/bookmark/update', 'listing/bookmark/delete', 'listing/breakpoints', 'listing/breakpoint/set', 'listing/settings/get', 'listing/settings/set', 'source/tree', 'source/tree/status', 'source/file/search', 'source/file/get', 'source/file/layout/set', 'source/entity/location/set', 'source/collectStructureMethods', 'global/get', 'source/map', 'source/resolveAddress', 'source/resolveSymbol', 'source/renameSymbol', 'source/renameNamespace', 'source/setSymbolType', 'source/setEnumValue', 'source/setBitFieldSize', 'source/setComment', 'source/refreshEntity', 'types/get', 'types/reports/generate', 'type/get', 'type/create', 'type/update', 'type/delete', 'type/impact', 'search/global', 'search/delete', 'function/dependencies', 'function/dependents', 'source/dependents', 'taskQueue/status', 'taskQueue/startDecompileAll', 'taskQueue/control', 'taskQueue/runs', 'taskQueue/enqueueFunctions', 'taskQueue/list', 'symbol/references', 'traceRecorder/providers', 'traceRecorder/targets', 'traceRecorder/processes', 'traceRecorder/validate', 'traceRecorder/start', 'traceRecorder/stop', 'traceRecorder/status', 'traceAnalysis/collect', 'traceAnalysis/executePlan', 'traceAnalysis/task', 'traceTestSnapshot/create', 'traceTestSnapshot/createAll', 'runtimePatch/editFunction', 'runtimePatch/createTests'] = Field(alias='method', description='Wire value `method`.')
+    method: Literal['programAnalysis/build', 'programAnalysis/status', 'programAnalysis/dfg/functions', 'programAnalysis/dfg/functionForId', 'programAnalysis/dfg/functionSummary', 'programAnalysis/dfg/functionPage', 'programAnalysis/dfg/valueFlowPage', 'programAnalysis/dfg/valueFlowReleaseCursor', 'programSemantics/functionGroups', 'programSemantics/nodeViews', 'programSemantics/group', 'programSemantics/context', 'programSemantics/frontiers', 'programSemantics/groupFields', 'programSemantics/fieldEvidence', 'programSemantics/groupRelations', 'programSemantics/relations', 'programSemantics/proofs', 'programSemantics/explain', 'programSemantics/dispatch', 'programSemantics/tags', 'notifications/next', 'debug/capabilities', 'debug/processes', 'debug/sessions', 'debug/launch', 'debug/pcodeSnapshot/launch', 'pcodeSnapshot/test', 'debug/attach', 'debug/trace/open', 'debug/session/close', 'debug/session/library/load', 'debug/session/state', 'debug/session/threads', 'debug/session/thread/select', 'debug/session/registers', 'debug/session/stackTrace', 'debug/session/source/resolve', 'debug/session/frame/variables', 'debug/session/frame/evaluate', 'debug/session/memory/regions', 'debug/session/memory/read', 'debug/session/memory/write', 'debug/session/modules', 'debug/session/symbol/resolve', 'debug/session/events', 'debug/session/continue', 'debug/session/pause', 'debug/session/step', 'debug/session/stepLine', 'debug/session/breakpoints', 'debug/session/breakpoints/set', 'debug/session/breakpoint/enable', 'debug/session/breakpoint/remove', 'debug/session/watchpoints', 'debug/session/watchpoint/add', 'debug/session/watchpoint/enable', 'debug/session/watchpoint/remove', 'debug/session/trace/info', 'debug/session/trace/position', 'debug/session/trace/seek', 'debug/session/trace/step', 'debug/session/trace/continue', 'debug/session/trace/watchpoint', 'workspace/initialize', 'workspace/load', 'project/status', 'project/create', 'project/migrationFormats', 'project/migrate', 'project/close', 'analysis/catalog', 'analysis/start', 'events/facets', 'events/list', 'events/get', 'function/get', 'function/reports/generate', 'function/prototype/set', 'function/prototype/search', 'function/resolveAddress', 'cfg/get', 'highPcode/get', 'instructions/get', 'decompiler/get', 'instruction/delete', 'instruction/override', 'listing/info', 'listing/range', 'listing/data/setType', 'listing/resolvePosition', 'listing/resolvePositions', 'listing/edges', 'listing/xrefs', 'listing/bookmarks', 'listing/bookmark/get', 'listing/bookmark/create', 'listing/bookmark/update', 'listing/bookmark/delete', 'listing/breakpoints', 'listing/breakpoint/set', 'listing/settings/get', 'listing/settings/set', 'source/tree', 'source/tree/status', 'source/file/search', 'source/file/get', 'source/file/layout/set', 'source/entity/location/set', 'source/collectStructureMethods', 'global/get', 'source/map', 'source/resolveAddress', 'source/resolveSymbol', 'source/renameSymbol', 'source/renameNamespace', 'source/setSymbolType', 'source/setEnumValue', 'source/setBitFieldSize', 'source/setComment', 'source/refreshEntity', 'types/get', 'types/reports/generate', 'type/get', 'type/create', 'type/update', 'type/delete', 'type/impact', 'search/global', 'search/delete', 'function/dependencies', 'function/dependents', 'source/dependents', 'taskQueue/status', 'taskQueue/startDecompileAll', 'taskQueue/control', 'taskQueue/runs', 'taskQueue/enqueueFunctions', 'taskQueue/list', 'symbol/references', 'traceRecorder/providers', 'traceRecorder/targets', 'traceRecorder/processes', 'traceRecorder/validate', 'traceRecorder/start', 'traceRecorder/stop', 'traceRecorder/status', 'traceAnalysis/collect', 'traceAnalysis/executePlan', 'traceAnalysis/task', 'traceTestSnapshot/create', 'traceTestSnapshot/createAll', 'runtimePatch/editFunction', 'runtimePatch/createTests'] = Field(alias='method', description='Wire value `method`.')
     operation_id: str = Field(alias='operationId', description='Wire value `operationId`.')
     trace_id: str | None = Field(default=None, alias='traceId', description='Wire value `traceId`.')
 
@@ -1601,6 +1603,891 @@ class PcodeSnapshotTestResult2(WireModel):
     passed: Literal[False, True] = Field(alias='passed', description='Whether all supported register and captured-memory expectations matched.')
     warning_count: int = Field(alias='warningCount', description='Undefined guest-memory read warnings produced while executing.')
 
+class ProgramAnalysisBuildParams(WireModel):
+    """Typed DTO for the `program_analysis_build_params` wire shape."""
+    products: list[Literal['global_dfg', 'program_semantic_model']] | None = Field(default=None, alias='products', description='Wire value `products`.')
+
+class ProgramAnalysisBuildResult(WireModel):
+    """Typed DTO for the `program_analysis_build_result` wire shape."""
+    coalesced: Literal[False, True] = Field(alias='coalesced', description='Wire value `coalesced`.')
+    new_run: Literal[False, True] = Field(alias='newRun', description='Wire value `newRun`.')
+    products: list[Literal['global_dfg', 'program_semantic_model']] = Field(alias='products', description='Wire value `products`.')
+    task_id: int = Field(alias='taskId', description='Wire value `taskId`.')
+
+class ProgramAnalysisDfgFunctionForIdParams(WireModel):
+    """Typed DTO for the `program_analysis_dfg_function_for_id_params` wire shape."""
+    function_id: str = Field(alias='functionId', description='Wire value `functionId`.')
+    generation_id: str = Field(alias='generationId', description='Wire value `generationId`.')
+
+class ProgramAnalysisDfgFunctionForIdResult(WireModel):
+    """Typed DTO for the `program_analysis_dfg_function_for_id_result` wire shape."""
+    availability: Literal['built', 'external', 'unavailable'] = Field(alias='availability', description='Whether the local body has a graph, is external, or is unavailable.')
+    entry_address: str = Field(alias='entryAddress', description='Canonical entry address for display.')
+    frontier_reason: str = Field(alias='frontierReason', description='Explicit reason when no local graph body was produced.')
+    function_id: str = Field(alias='functionId', description='Project function ID used to request the indexed point lookup.')
+    function_key: str = Field(alias='functionKey', description='Stable project function identity plus its address-space entry point.')
+    graph_revision: int = Field(alias='graphRevision', description='Immutable graph-body revision, zero for functions without a local graph.')
+    name: str = Field(alias='name', description='Human-readable function name from the current project identity row.')
+    source_body_revision: int = Field(alias='sourceBodyRevision', description='Revision of the durable Low P-code body used to build the graph.')
+
+class ProgramAnalysisDfgFunctionPageParams(WireModel):
+    """Typed DTO for the `program_analysis_dfg_function_page_params` wire shape."""
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+    generation_id: str = Field(alias='generationId', description='Wire value `generationId`.')
+    offset: int | None = Field(default=None, alias='offset', description='Wire value `offset`.')
+    page_size: int | None = Field(default=None, alias='pageSize', description='Wire value `pageSize`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+    section: Literal['values', 'blocks', 'cfgEdges', 'operations', 'memoryAccesses', 'callBoundaries'] = Field(alias='section', description='Wire value `section`.')
+
+class ProgramAnalysisDfgFunctionPageResult(WireModel):
+    """Typed DTO for the `program_analysis_dfg_function_page_result` wire shape."""
+    function_key: str = Field(alias='functionKey', description='Stable function identity within that generation.')
+    generation_id: str = Field(alias='generationId', description='Selected immutable DFG generation.')
+    graph_revision: int = Field(alias='graphRevision', description='Revision of the exact local graph body.')
+    has_more: Literal[False, True] = Field(alias='hasMore', description='True when another page remains.')
+    next_offset: None | int = Field(alias='nextOffset', description='Next inclusive row index, or null when exhausted.')
+    offset: int = Field(alias='offset', description='Inclusive index of the first row in this response.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+    rows: list[ProgramAnalysisDfgFunctionPageResultRowsItemVariant1 | ProgramAnalysisDfgFunctionPageResultRowsItemVariant2 | ProgramAnalysisDfgFunctionPageResultRowsItemVariant3 | ProgramAnalysisDfgFunctionPageResultRowsItemVariant4 | ProgramAnalysisDfgFunctionPageResultRowsItemVariant5 | ProgramAnalysisDfgFunctionPageResultRowsItemVariant6] = Field(alias='rows', description='Bounded row slice in canonical order.')
+    section: Literal['values', 'blocks', 'cfgEdges', 'operations', 'memoryAccesses', 'callBoundaries'] = Field(alias='section', description='Section selected by the request.')
+    total: int = Field(alias='total', description='Total row count in the selected graph section.')
+
+class ProgramAnalysisDfgFunctionPageResultRowsItemVariant1(WireModel):
+    """Typed DTO for the `program_analysis_dfg_function_page_result_rows_item_variant_1` wire shape."""
+    id: int = Field(alias='id', description='Stable basic block identity within the selected function revision.')
+    instruction_count: int = Field(alias='instructionCount', description='Number of original machine instructions in this block.')
+    loop_header: Literal[False, True] = Field(alias='loopHeader', description='True when the block is a loop header.')
+    operation_ids: list[int] = Field(alias='operationIds', description='Ordered Low P-code operation IDs owned by this block.')
+    predecessor_edge_ids: list[int] = Field(alias='predecessorEdgeIds', description='Exact incoming CFG edge IDs, preserving parallel routes.')
+    successor_edge_ids: list[int] = Field(alias='successorEdgeIds', description='Exact outgoing CFG edge IDs.')
+
+class ProgramAnalysisDfgFunctionPageResultRowsItemVariant2(WireModel):
+    """Typed DTO for the `program_analysis_dfg_function_page_result_rows_item_variant_2` wire shape."""
+    back_edge: Literal[False, True] = Field(alias='backEdge', description='True when the destination is earlier in canonical block order.')
+    case_value: None | int = Field(alias='caseValue', description='Switch case value, when known.')
+    destination_block: None | int = Field(alias='destinationBlock', description='Known destination block, or null for an unresolved/out-of-function target.')
+    external_target: None | str = Field(alias='externalTarget', description='Known external address for an edge with no local destination.')
+    guard: str = Field(alias='guard', description='Bounded readable edge guard or unknown marker.')
+    id: int = Field(alias='id', description='Stable edge occurrence ID.')
+    incoming_ordinal: None | int = Field(alias='incomingOrdinal', description='Incoming edge slot on a local destination.')
+    outgoing_ordinal: int = Field(alias='outgoingOrdinal', description='Outgoing edge slot within the source block.')
+    predicate: Literal['unknown', 'unconditional', 'branch_taken', 'branch_not_taken', 'switch_case', 'switch_default'] = Field(alias='predicate', description='Branch/switch interpretation retained by the decoder.')
+    source_block: int = Field(alias='sourceBlock', description='Source block identity.')
+    transfer_kind: Literal['normal', 'exceptional', 'non_returning'] = Field(alias='transferKind', description='Exceptional, non-returning, or normal control transfer semantics.')
+
+class ProgramAnalysisDfgFunctionPageResultRowsItemVariant3(WireModel):
+    """Typed DTO for the `program_analysis_dfg_function_page_result_rows_item_variant_3` wire shape."""
+    address: str = Field(alias='address', description='Machine instruction address that emitted this operation.')
+    block_id: int = Field(alias='blockId', description='Owning basic block ID.')
+    id: int = Field(alias='id', description='Stable operation identity.')
+    inputs: list[int] = Field(alias='inputs', description='Ordered consumed SSA value IDs.')
+    memory_access_id: None | int = Field(alias='memoryAccessId', description='Linked LOAD/STORE memory access ID, if present.')
+    opcode: str = Field(alias='opcode', description='Readable Low P-code mnemonic.')
+    output: None | int = Field(alias='output', description='Output SSA value ID, if present.')
+    pcode_ordinal: int = Field(alias='pcodeOrdinal', description="Position within the instruction's Low P-code sequence.")
+    synthetic: Literal[False, True] = Field(alias='synthetic', description='True for a synthetic operation preserving an architectural effect.')
+
+class ProgramAnalysisDfgFunctionPageResultRowsItemVariant4(WireModel):
+    """Typed DTO for the `program_analysis_dfg_function_page_result_rows_item_variant_4` wire shape."""
+    call_site_id: None | str = Field(alias='callSiteId', description='Call-site identity for a symbolic call effect.')
+    constant_value: None | int = Field(alias='constantValue', description='Unsigned decimal constant bit-vector, when this is a literal.')
+    defining_operation: None | int = Field(alias='definingOperation', description='Defining operation ID, absent for constants and implicit entry values.')
+    id: int = Field(alias='id', description='Stable value identity.')
+    inputs: list[int] = Field(alias='inputs', description='Ordered SSA source values.')
+    kind: Literal['unknown', 'constant', 'operation_output', 'local_entry', 'phi', 'call_effect', 'register_composition', 'memory_result'] = Field(alias='kind', description='Semantic value category.')
+    persistent: Literal[False, True] = Field(alias='persistent', description='False for ephemeral analysis query values.')
+    phi_incoming_edge_ids: list[int] = Field(alias='phiIncomingEdgeIds', description='Incoming CFG edge IDs paired with PHI inputs.')
+    register_composition: None | ProgramAnalysisDfgFunctionPageResultRowsItemVariant4RegisterCompositionVariant2 = Field(alias='registerComposition', description='Processor rule for a narrow write composed into a wider register.')
+    storage: None | ProgramAnalysisDfgFunctionPageResultRowsItemVariant4StorageVariant2 = Field(alias='storage', description='Physical storage slice, when the value represents machine state.')
+    uses: list[ProgramAnalysisDfgFunctionPageResultRowsItemVariant4UsesItem] = Field(alias='uses', description='Ordered consumers and operand slots.')
+
+class ProgramAnalysisDfgFunctionPageResultRowsItemVariant4RegisterCompositionVariant2(WireModel):
+    """Typed DTO for the `program_analysis_dfg_function_page_result_rows_item_variant_4_register_composition_variant_2` wire shape."""
+    mode: Literal['preserve_unwritten_bits', 'zero_extend_high_bits'] = Field(alias='mode', description='Architectural handling of untouched high bits.')
+    written_storage: ProgramAnalysisDfgFunctionPageResultRowsItemVariant4StorageVariant2 = Field(alias='writtenStorage', description='Exact byte slice written by the defining operation.')
+
+class ProgramAnalysisDfgFunctionPageResultRowsItemVariant4StorageVariant2(WireModel):
+    """Typed DTO for the `program_analysis_dfg_function_page_result_rows_item_variant_4_storage_variant_2` wire shape."""
+    offset: int = Field(alias='offset', description='Byte offset within the address space.')
+    size_bytes: int = Field(alias='sizeBytes', description='Width of the represented storage in bytes.')
+    space: str = Field(alias='space', description='Processor or memory address-space name.')
+
+class ProgramAnalysisDfgFunctionPageResultRowsItemVariant4UsesItem(WireModel):
+    """Typed DTO for the `program_analysis_dfg_function_page_result_rows_item_variant_4_uses_item` wire shape."""
+    consumer: int = Field(alias='consumer', description='Consuming operation or analysis-created value ID.')
+    consumer_is_value: Literal[False, True] = Field(alias='consumerIsValue', description='True when the consumer field names an analysis-created value.')
+    input_ordinal: int = Field(alias='inputOrdinal', description='Zero-based operand slot, retaining duplicate input occurrences.')
+
+class ProgramAnalysisDfgFunctionPageResultRowsItemVariant5(WireModel):
+    """Typed DTO for the `program_analysis_dfg_function_page_result_rows_item_variant_5` wire shape."""
+    address_value: None | int = Field(alias='addressValue', description='SSA address expression ID.')
+    atomic: Literal[False, True] = Field(alias='atomic', description='True for atomic access without a modeled memory order.')
+    content_value: None | int = Field(alias='contentValue', description='SSA value loaded or stored.')
+    id: int = Field(alias='id', description='Stable access identity.')
+    is_write: Literal[False, True] = Field(alias='isWrite', description='True for a write.')
+    may_reach_access_ids: list[int] = Field(alias='mayReachAccessIds', description='Immediate prior accesses that may supply this access.')
+    memory_space: None | str = Field(alias='memorySpace', description='Memory address space, when known.')
+    normalized_base: None | ProgramAnalysisDfgFunctionPageResultRowsItemVariant4StorageVariant2 = Field(alias='normalizedBase', description='Recognized symbolic base storage, when present.')
+    normalized_offset: None | int = Field(alias='normalizedOffset', description='Signed byte displacement from the normalized base.')
+    operation_id: int = Field(alias='operationId', description='Owning Low P-code operation ID.')
+    size_bytes: int = Field(alias='sizeBytes', description='Physical access width in bytes.')
+    unknown_effect: Literal[False, True] = Field(alias='unknownEffect', description='True when an unknown effect may alter this access.')
+    volatile: Literal[False, True] = Field(alias='volatile', description='True for volatile access semantics.')
+
+class ProgramAnalysisDfgFunctionPageResultRowsItemVariant6(WireModel):
+    """Typed DTO for the `program_analysis_dfg_function_page_result_rows_item_variant_6` wire shape."""
+    after_operation: int = Field(alias='afterOperation', description='Program point after executing the call.')
+    before_operation: int = Field(alias='beforeOperation', description='Program point before executing the call.')
+    block_id: int = Field(alias='blockId', description='Owning basic block ID.')
+    call_site_id: str = Field(alias='callSiteId', description='Stable call-site identity.')
+    direct_target: None | int = Field(alias='directTarget', description='Constant direct address value, when statically present.')
+    kind: Literal['unknown', 'direct', 'indirect', 'tail'] = Field(alias='kind', description='Call-transfer class.')
+    operation_id: int = Field(alias='operationId', description='Low P-code call operation ID.')
+    residual_unknown_target: Literal[False, True] = Field(alias='residualUnknownTarget', description='True while an unknown target/effect alternative remains possible.')
+    target_set_version: int = Field(alias='targetSetVersion', description='Call-target overlay revision captured by the graph.')
+    target_value: None | int = Field(alias='targetValue', description='Target expression value ID.')
+
+class ProgramAnalysisDfgFunctionSummaryParams(WireModel):
+    """Typed DTO for the `program_analysis_dfg_function_summary_params` wire shape."""
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+    generation_id: str = Field(alias='generationId', description='Wire value `generationId`.')
+
+class ProgramAnalysisDfgFunctionSummaryResult(WireModel):
+    """Typed DTO for the `program_analysis_dfg_function_summary_result` wire shape."""
+    cfg_incomplete: Literal[False, True] = Field(alias='cfgIncomplete', description='True when some CFG successors are unresolved.')
+    counts: ProgramAnalysisDfgFunctionSummaryResultCounts = Field(alias='counts', description='Counts for each graph section, without materializing its rows.')
+    function_key: str = Field(alias='functionKey', description='Stable graph identity in the generation.')
+    generation_id: str = Field(alias='generationId', description='Immutable DFG generation pin.')
+    graph_revision: int = Field(alias='graphRevision', description='Graph body revision.')
+    has_unmodeled_control_flow: Literal[False, True] = Field(alias='hasUnmodeledControlFlow', description='True when the source has a control transfer the graph model does not represent.')
+    schema_version: int = Field(alias='schemaVersion', description='Stable local graph wire schema revision.')
+
+class ProgramAnalysisDfgFunctionSummaryResultCounts(WireModel):
+    """Typed DTO for the `program_analysis_dfg_function_summary_result_counts` wire shape."""
+    blocks: int = Field(alias='blocks', description='Basic blocks.')
+    call_boundaries: int = Field(alias='callBoundaries', description='Call-site boundaries.')
+    cfg_edges: int = Field(alias='cfgEdges', description='Individual CFG edge occurrences.')
+    memory_accesses: int = Field(alias='memoryAccesses', description='LOAD/STORE access facts.')
+    operations: int = Field(alias='operations', description='Machine-derived and synthetic Low P-code operations.')
+    values: int = Field(alias='values', description='Constants, entries, SSA outputs, joins, and effect values.')
+
+class ProgramAnalysisDfgFunctionsParams(WireModel):
+    """Typed DTO for the `program_analysis_dfg_functions_params` wire shape."""
+    after_function_key: str | None = Field(default=None, alias='afterFunctionKey', description='Wire value `afterFunctionKey`.')
+    generation_id: str = Field(alias='generationId', description='Wire value `generationId`.')
+    page_size: int | None = Field(default=None, alias='pageSize', description='Wire value `pageSize`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+
+class ProgramAnalysisDfgFunctionsParamsReaderPinVariant2(WireModel):
+    """Typed DTO for the `program_analysis_dfg_functions_params_reader_pin_variant_2` wire shape."""
+    bundle_id: str = Field(alias='bundleId', description='Immutable bundle identity pinned by this capability.')
+    owner_id: str = Field(alias='ownerId', description='Per-reader ownership token required to renew or release the pin.')
+    pin_id: str | int = Field(alias='pinId', description='Durable catalog pin identity; large values use canonical decimal text.')
+
+class ProgramAnalysisDfgFunctionsResult(WireModel):
+    """Typed DTO for the `program_analysis_dfg_functions_result` wire shape."""
+    functions: list[ProgramAnalysisDfgFunctionsResultFunctionsItem] = Field(alias='functions', description='Bounded coverage rows in stable function-key order.')
+    generation_id: str = Field(alias='generationId', description='Generation identity that pins the membership rows.')
+    has_more: Literal[False, True] = Field(alias='hasMore', description='True when another membership page exists.')
+    next_function_key: None | str = Field(alias='nextFunctionKey', description='Exclusive keyset continuation, null when the inventory is exhausted.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+
+class ProgramAnalysisDfgFunctionsResultFunctionsItem(WireModel):
+    """Typed DTO for the `program_analysis_dfg_functions_result_functions_item` wire shape."""
+    availability: Literal['built', 'external', 'unavailable'] = Field(alias='availability', description='Whether the local body has a graph, is external, or is unavailable.')
+    frontier_reason: str = Field(alias='frontierReason', description='Explicit reason when no local graph body was produced.')
+    function_key: str = Field(alias='functionKey', description='Stable project function identity plus its address-space entry point.')
+    graph_revision: int = Field(alias='graphRevision', description='Immutable graph-body revision, zero for functions without a local graph.')
+    source_body_revision: int = Field(alias='sourceBodyRevision', description='Revision of the durable Low P-code body used to build the graph.')
+
+class ProgramAnalysisDfgValueFlowPageParams(WireModel):
+    """Typed DTO for the `program_analysis_dfg_value_flow_page_params` wire shape."""
+    cursor: ProgramAnalysisDfgValueFlowPageParamsCursor | None = Field(default=None, alias='cursor', description='Wire value `cursor`.')
+    direction: Literal['forward', 'backward'] | None = Field(default=None, alias='direction', description='Wire value `direction`.')
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+    generation_id: str = Field(alias='generationId', description='Wire value `generationId`.')
+    limit: int | None = Field(default=None, alias='limit', description='Wire value `limit`.')
+    ranges: list[ProgramAnalysisDfgValueFlowPageParamsRangesItem] | None = Field(default=None, alias='ranges', description='Wire value `ranges`.')
+    value_id: int | None = Field(default=None, alias='valueId', description='Wire value `valueId`.')
+    work_items: int | None = Field(default=None, alias='workItems', description='Wire value `workItems`.')
+
+class ProgramAnalysisDfgValueFlowPageParamsCursor(WireModel):
+    """Typed DTO for the `program_analysis_dfg_value_flow_page_params_cursor` wire shape."""
+    forward: Literal[False, True] = Field(alias='forward', description='Direction captured by the traversal.')
+    function_key: str = Field(alias='functionKey', description='Root function identity wrapping the service cursor.')
+    generation_id: str = Field(alias='generationId', description='Generation pin wrapping the service cursor.')
+    next_frontier_index: str = Field(alias='nextFrontierIndex', description='Decimal continuation offset for structured frontiers.')
+    next_node_index: str = Field(alias='nextNodeIndex', description='Decimal continuation offset for canonical node records.')
+    next_transition_index: str = Field(alias='nextTransitionIndex', description='Decimal continuation offset for semantic transitions.')
+    page_sequence: str = Field(alias='pageSequence', description='Decimal one-time page sequence.')
+    service_instance: str = Field(alias='serviceInstance', description='Decimal service identity to preserve the full unsigned 64-bit token.')
+    session_identity: str = Field(alias='sessionIdentity', description='Decimal retained traversal identity.')
+    target_snapshot_version: str = Field(alias='targetSnapshotVersion', description='Target-link snapshot revision captured by the traversal.')
+
+class ProgramAnalysisDfgValueFlowPageParamsRangesItem(WireModel):
+    """Typed DTO for the `program_analysis_dfg_value_flow_page_params_ranges_item` wire shape."""
+    begin_bit: int = Field(alias='beginBit', description='Inclusive first selected bit.')
+    end_bit: int = Field(alias='endBit', description='Exclusive bit immediately after the selected range.')
+
+class ProgramAnalysisDfgValueFlowPageResult(WireModel):
+    """Typed DTO for the `program_analysis_dfg_value_flow_page_result` wire shape."""
+    continuation_unavailable_reason: str = Field(alias='continuationUnavailableReason', description='Reason a cursor is unavailable despite pending work.')
+    direction: Literal['forward', 'backward'] = Field(alias='direction', description='Direction requested for this page sequence.')
+    frontiers: list[ProgramAnalysisDfgValueFlowPageResultFrontiersItem] = Field(alias='frontiers', description='Newly discovered bounded stopping points.')
+    frontiers_truncated: Literal[False, True] = Field(alias='frontiersTruncated', description='True when more unique frontiers existed than the service returned.')
+    function_key: str = Field(alias='functionKey', description='Root function identity.')
+    generation_id: str = Field(alias='generationId', description='Generation and function that anchor the initial traversal.')
+    has_more: Literal[False, True] = Field(alias='hasMore', description='True while exact pending states remain.')
+    incomplete: Literal[False, True] = Field(alias='incomplete', description='True when a semantic/resource boundary limited the traversal.')
+    incomplete_reason: str = Field(alias='incompleteReason', description='Stable reason for incompleteness, empty for a complete traversal.')
+    next_cursor: None | ProgramAnalysisDfgValueFlowPageParamsCursor = Field(alias='nextCursor', description='Opaque next page cursor, or null when traversal work is exhausted.')
+    nodes: list[ProgramAnalysisDfgValueFlowPageResultNodesItem] = Field(alias='nodes', description='Newly discovered graph values.')
+    target_snapshot_version: int = Field(alias='targetSnapshotVersion', description='Coherent call-target snapshot used by this page sequence.')
+    total_frontier_count: int = Field(alias='totalFrontierCount', description='Cumulative number of frontiers discovered.')
+    total_node_count: int = Field(alias='totalNodeCount', description='Cumulative number of nodes discovered.')
+    total_transition_count: int = Field(alias='totalTransitionCount', description='Cumulative number of transitions discovered.')
+    transitions: list[ProgramAnalysisDfgValueFlowPageResultTransitionsItem] = Field(alias='transitions', description='Newly discovered source-to-destination range transitions.')
+    visited_states: int = Field(alias='visitedStates', description='Cumulative normalized traversal states examined.')
+    work_items_processed: int = Field(alias='workItemsProcessed', description='Unique states expanded in the current RPC request.')
+
+class ProgramAnalysisDfgValueFlowPageResultFrontiersItem(WireModel):
+    """Typed DTO for the `program_analysis_dfg_value_flow_page_result_frontiers_item` wire shape."""
+    call_chain: list[str] = Field(alias='callChain', description='Matched outer-to-inner call route.')
+    call_chain_truncated: Literal[False, True] = Field(alias='callChainTruncated', description='True when the callChain field was intentionally truncated.')
+    call_context_id: int = Field(alias='callContextId', description='Result-local interned route identity, or zero when absent.')
+    certainty: Literal['unknown', 'proven_no', 'may', 'must'] = Field(alias='certainty', description='Certainty that this stopping route is reachable.')
+    guard: str = Field(alias='guard', description='Guard accumulated along this route.')
+    node: None | ProgramAnalysisDfgValueFlowPageResultNodesItem = Field(alias='node', description='Nearest known graph node, or null when no node identity can be retained.')
+    ranges: list[ProgramAnalysisDfgValueFlowPageParamsRangesItem] = Field(alias='ranges', description='Selected bit ranges affected by the frontier.')
+    reason: str = Field(alias='reason', description='Stable reason code.')
+
+class ProgramAnalysisDfgValueFlowPageResultNodesItem(WireModel):
+    """Typed DTO for the `program_analysis_dfg_value_flow_page_result_nodes_item` wire shape."""
+    function_key: None | str = Field(alias='functionKey', description='Local graph identity, or null for an absolute shared-memory node.')
+    global_memory: None | ProgramAnalysisDfgValueFlowPageResultNodesItemGlobalMemoryVariant2 = Field(alias='globalMemory', description='Absolute shared-memory range for global-memory nodes.')
+    graph_revision: int = Field(alias='graphRevision', description='Local graph revision, zero for an absolute shared-memory node.')
+    id: int = Field(alias='id', description='Local operation/value identity, zero for an absolute shared-memory node.')
+    is_operation: Literal[False, True] = Field(alias='isOperation', description='True when id names a Low P-code operation.')
+
+class ProgramAnalysisDfgValueFlowPageResultNodesItemGlobalMemoryVariant2(WireModel):
+    """Typed DTO for the `program_analysis_dfg_value_flow_page_result_nodes_item_global_memory_variant_2` wire shape."""
+    size_bytes: int = Field(alias='sizeBytes', description='Wire value `sizeBytes`.')
+    space: str = Field(alias='space', description='Wire value `space`.')
+    start_address: int = Field(alias='startAddress', description='Wire value `startAddress`.')
+
+class ProgramAnalysisDfgValueFlowPageResultTransitionsItem(WireModel):
+    """Typed DTO for the `program_analysis_dfg_value_flow_page_result_transitions_item` wire shape."""
+    call_chain: list[str] = Field(alias='callChain', description='Static call sites crossed by this transition.')
+    certainty: Literal['unknown', 'proven_no', 'may', 'must'] = Field(alias='certainty', description='Route certainty.')
+    constant_bit_value: None | bool = Field(alias='constantBitValue', description='Repeated fill bit for a constant-fill mapping.')
+    destination: ProgramAnalysisDfgValueFlowPageResultNodesItem = Field(alias='destination', description='Destination SSA node or terminal memory operation.')
+    destination_ranges: list[ProgramAnalysisDfgValueFlowPageParamsRangesItem] = Field(alias='destinationRanges', description='Destination bit intervals in LSB coordinates.')
+    detail: str = Field(alias='detail', description='Human-readable transformation or frontier detail.')
+    guard: str = Field(alias='guard', description='Guard under which this transition is possible.')
+    input_ordinal: None | int = Field(alias='inputOrdinal', description='Consumed input slot, when present.')
+    operation: str = Field(alias='operation', description='Original Low P-code opcode responsible for the transformation.')
+    precision: Literal['exact_mapping', 'conservative_support', 'unresolved'] = Field(alias='precision', description='Precision of the source-to-destination mapping.')
+    role: Literal['unknown', 'payload', 'address', 'selector', 'control'] = Field(alias='role', description='Payload, address, selector, control, or unknown dependency role.')
+    semantics: Literal['exact_identity', 'extraction_or_composition', 'inversion', 'sign_replication', 'constant_fill', 'computed_dependency', 'unresolved_dependency'] = Field(alias='semantics', description='Transformation semantics; computed influence is never an exact-copy claim.')
+    source: None | ProgramAnalysisDfgValueFlowPageResultNodesItem = Field(alias='source', description='Source SSA node, null only for literal/external-memory sources.')
+    source_ranges: list[ProgramAnalysisDfgValueFlowPageParamsRangesItem] = Field(alias='sourceRanges', description='Source bit intervals in LSB coordinates.')
+    witnesses: list[ProgramAnalysisDfgValueFlowPageResultNodesItem] = Field(alias='witnesses', description='Canonical graph nodes that explain hidden transparent operations.')
+
+class ProgramAnalysisDfgValueFlowReleaseCursorParams(WireModel):
+    """Typed DTO for the `program_analysis_dfg_value_flow_release_cursor_params` wire shape."""
+    cursor: ProgramAnalysisDfgValueFlowPageParamsCursor = Field(alias='cursor', description='Wire value `cursor`.')
+
+class ProgramAnalysisDfgValueFlowReleaseCursorResult(WireModel):
+    """Typed DTO for the `program_analysis_dfg_value_flow_release_cursor_result` wire shape."""
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+    generation_id: str = Field(alias='generationId', description='Wire value `generationId`.')
+    released_or_already_expired: bool = Field(alias='releasedOrAlreadyExpired', description='Wire value `releasedOrAlreadyExpired`.')
+
+class ProgramAnalysisStatusResult(WireModel):
+    """Typed DTO for the `program_analysis_status_result` wire shape."""
+    attempt: ProgramAnalysisStatusResultAttempt = Field(alias='attempt', description='Durable attempt state independent of last-good publication.')
+    current_project_revision: int = Field(alias='currentProjectRevision', description='Current project revision used to evaluate product freshness.')
+    published: ProgramAnalysisStatusResultPublished = Field(alias='published', description='Currently published products and their shared atomic bundle.')
+
+class ProgramAnalysisStatusResultAttempt(WireModel):
+    """Typed DTO for the `program_analysis_status_result_attempt` wire shape."""
+    active_run_id: str | None = Field(default=None, alias='activeRunId', description='Active worker run identity, omitted before a run exists.')
+    current_run_id: str | None = Field(default=None, alias='currentRunId', description='Most recently admitted run identity, omitted before a run exists.')
+    last_error: str = Field(alias='lastError', description='Sanitized error from the latest unsuccessful attempt.')
+    paused: Literal[False, True] = Field(alias='paused', description='Whether the worker is paused or has a pause request in flight.')
+    phase: None | str = Field(alias='phase', description='Current task checkpoint stage, null when no task exists.')
+    progress_completed: int = Field(alias='progressCompleted', description='Completed durable work units for the current task.')
+    progress_total: int = Field(alias='progressTotal', description='Total known work units for the current task.')
+    state: str = Field(alias='state', description='Durable task state such as completed, running, failed, or not_requested.')
+    task_id: None | int = Field(alias='taskId', description='Stable task identity, null before a build is requested.')
+
+class ProgramAnalysisStatusResultPublished(WireModel):
+    """Typed DTO for the `program_analysis_status_result_published` wire shape."""
+    bundle: None | ProgramAnalysisStatusResultPublishedBundleVariant2 = Field(alias='bundle', description='Shared publication manifest, or null before the first successful product.')
+    freshness: Literal['not_built', 'current', 'stale'] = Field(alias='freshness', description='Freshness of the current DFG product against project revision.')
+    global_dfg: None | ProgramAnalysisStatusResultPublishedGlobalDfgVariant2 = Field(alias='globalDfg', description='Active Global DFG generation, or null before a successful build.')
+    program_semantic_model: None | ProgramAnalysisStatusResultPublishedProgramSemanticModelVariant2 = Field(alias='programSemanticModel', description='Active PSM generation, or null when only DFG has been built.')
+    psm_freshness: Literal['not_built', 'current', 'stale'] = Field(alias='psmFreshness', description='Freshness of the PSM product against project revision.')
+
+class ProgramAnalysisStatusResultPublishedBundleVariant2(WireModel):
+    """Typed DTO for the `program_analysis_status_result_published_bundle_variant_2` wire shape."""
+    bundle_id: str = Field(alias='bundleId', description='Immutable bundle identity.')
+    global_dfg_generation_id: str = Field(alias='globalDfgGenerationId', description='DFG generation selected by the bundle.')
+    program_semantic_model_generation_id: None | str = Field(alias='programSemanticModelGenerationId', description='PSM generation selected by the bundle, or null for DFG-only publication.')
+    publication_revision: int = Field(alias='publicationRevision', description='Project revision when the bundle became visible.')
+    source_revision: int = Field(alias='sourceRevision', description='Project source revision covered by the bundle.')
+
+class ProgramAnalysisStatusResultPublishedGlobalDfgVariant2(WireModel):
+    """Typed DTO for the `program_analysis_status_result_published_global_dfg_variant_2` wire shape."""
+    coverage: ProgramAnalysisStatusResultPublishedGlobalDfgVariant2Coverage = Field(alias='coverage', description='Function coverage split by built, external, and unavailable outcomes.')
+    generation_id: str = Field(alias='generationId', description='Immutable generation identity used to pin every graph query.')
+    partial: Literal[False, True] = Field(alias='partial', description='True when at least one function is external or unavailable.')
+    publication_revision: int = Field(alias='publicationRevision', description='Project revision at which the generation pointer was published.')
+    source_revision: int = Field(alias='sourceRevision', description='Project revision whose machine inputs were consumed by this generation.')
+
+class ProgramAnalysisStatusResultPublishedGlobalDfgVariant2Coverage(WireModel):
+    """Typed DTO for the `program_analysis_status_result_published_global_dfg_variant_2_coverage` wire shape."""
+    external_functions: int = Field(alias='externalFunctions', description='Imported or external function declarations without local bodies.')
+    functions_seen: int = Field(alias='functionsSeen', description='Project functions inventoried for this generation.')
+    graphs_built: int = Field(alias='graphsBuilt', description='Local graph bodies successfully built and published.')
+    unavailable_functions: int = Field(alias='unavailableFunctions', description='Local functions whose graph body could not be built.')
+
+class ProgramAnalysisStatusResultPublishedProgramSemanticModelVariant2(WireModel):
+    """Typed DTO for the `program_analysis_status_result_published_program_semantic_model_variant_2` wire shape."""
+    complete: Literal[False, True] = Field(alias='complete', description='True only when the recorded build policy reported no unresolved frontier.')
+    dfg_generation_id: str = Field(alias='dfgGenerationId', description='DFG generation whose machine facts this model analyzed.')
+    encoded_bytes: int = Field(alias='encodedBytes', description='Exact encoded byte count of the immutable PSM snapshot.')
+    freshness: Literal['not_built', 'current', 'stale'] = Field(alias='freshness', description='Product-level freshness copied from the atomic analysis bundle.')
+    function_count: int = Field(alias='functionCount', description='Number of inventoried source functions represented by the model.')
+    generation_id: str = Field(alias='generationId', description='Immutable PSM generation identity.')
+    model_id: str = Field(alias='modelId', description='Stable semantic model identity from the Class Recovery service.')
+    occurrence_count: int = Field(alias='occurrenceCount', description='Number of canonical operation/value occurrences retained by the model.')
+    publication_revision: int = Field(alias='publicationRevision', description='Project revision at which the PSM pointer was published.')
+    snapshot_locator: str = Field(alias='snapshotLocator', description='Durable compact snapshot locator; implementation details stay backend-owned.')
+    source_revision: int = Field(alias='sourceRevision', description='Project revision whose machine inputs were analyzed.')
+
+class ProgramSemanticsContextParams(WireModel):
+    """Typed DTO for the `program_semantics_context_params` wire shape."""
+    context_id: int = Field(alias='contextId', description='Wire value `contextId`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+
+class ProgramSemanticsContextResult(WireModel):
+    """Typed DTO for the `program_semantics_context_result` wire shape."""
+    context: None | ProgramSemanticsContextResultContextVariant2 = Field(alias='context', description='Wire value `context`.')
+    context_id: int = Field(alias='contextId', description='Wire value `contextId`.')
+    found: Literal[False, True] = Field(alias='found', description='Wire value `found`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+
+class ProgramSemanticsContextResultContextVariant2(WireModel):
+    """Typed DTO for the `program_semantics_context_result_context_variant_2` wire shape."""
+    alternative_contexts: list[int] = Field(alias='alternativeContexts', description='Wire value `alternativeContexts`.')
+    conjunctive_contexts: list[int] = Field(alias='conjunctiveContexts', description='Wire value `conjunctiveContexts`.')
+    context_id: int = Field(alias='contextId', description='Wire value `contextId`.')
+    evidence: Literal['unknown', 'may', 'must', 'hypothesis'] = Field(alias='evidence', description='Wire value `evidence`.')
+    function_key: None | str = Field(alias='functionKey', description='Wire value `functionKey`.')
+    guard_alternatives: list[ProgramSemanticsContextResultContextVariant2GuardAlternativesItem] = Field(alias='guardAlternatives', description='Wire value `guardAlternatives`.')
+    predicate: str = Field(alias='predicate', description='Wire value `predicate`.')
+    subject: None | ProgramSemanticsContextResultContextVariant2SubjectVariant2 = Field(alias='subject', description='Wire value `subject`.')
+    typed_predicates: list[ProgramSemanticsContextResultContextVariant2TypedPredicatesItem] = Field(alias='typedPredicates', description='Wire value `typedPredicates`.')
+
+class ProgramSemanticsContextResultContextVariant2GuardAlternativesItem(WireModel):
+    """Typed DTO for the `program_semantics_context_result_context_variant_2_guard_alternatives_item` wire shape."""
+    complete: Literal[False, True] = Field(alias='complete', description='Wire value `complete`.')
+    predicates: list[ProgramSemanticsContextResultContextVariant2TypedPredicatesItem] = Field(alias='predicates', description='Wire value `predicates`.')
+
+class ProgramSemanticsContextResultContextVariant2SubjectVariant2(WireModel):
+    """Typed DTO for the `program_semantics_context_result_context_variant_2_subject_variant_2` wire shape."""
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+    node_kind: Literal['unknown', 'operation', 'value', 'global_memory', 'implicit_entry_port'] = Field(alias='nodeKind', description='Wire value `nodeKind`.')
+    stable_anchor: str = Field(alias='stableAnchor', description='Wire value `stableAnchor`.')
+
+class ProgramSemanticsContextResultContextVariant2TypedPredicatesItem(WireModel):
+    """Typed DTO for the `program_semantics_context_result_context_variant_2_typed_predicates_item` wire shape."""
+    alternative_group: int = Field(alias='alternativeGroup', description='Wire value `alternativeGroup`.')
+    branch_condition: ProgramSemanticsContextResultContextVariant2SubjectVariant2 = Field(alias='branchCondition', description='Wire value `branchCondition`.')
+    comparison_operation: None | ProgramSemanticsContextResultContextVariant2SubjectVariant2 = Field(alias='comparisonOperation', description='Wire value `comparisonOperation`.')
+    controlling_edge: int = Field(alias='controllingEdge', description='Wire value `controllingEdge`.')
+    evidence: Literal['unknown', 'may', 'must', 'hypothesis'] = Field(alias='evidence', description='Wire value `evidence`.')
+    left: ProgramSemanticsContextResultContextVariant2SubjectVariant2 = Field(alias='left', description='Wire value `left`.')
+    left_mask: None | str = Field(alias='leftMask', description='Wire value `leftMask`.')
+    left_width_bits: int = Field(alias='leftWidthBits', description='Wire value `leftWidthBits`.')
+    operator: Literal['unknown', 'equal', 'not_equal', 'signed_less', 'signed_less_equal', 'signed_greater', 'signed_greater_equal', 'unsigned_less', 'unsigned_less_equal', 'unsigned_greater', 'unsigned_greater_equal', 'nonzero', 'zero'] = Field(alias='operator', description='Wire value `operator`.')
+    right: None | ProgramSemanticsContextResultContextVariant2SubjectVariant2 = Field(alias='right', description='Wire value `right`.')
+    right_mask: None | str = Field(alias='rightMask', description='Wire value `rightMask`.')
+    right_width_bits: int = Field(alias='rightWidthBits', description='Wire value `rightWidthBits`.')
+
+class ProgramSemanticsDispatchParams(WireModel):
+    """Typed DTO for the `program_semantics_dispatch_params` wire shape."""
+    after_callsite_anchor: None | str | None = Field(default=None, alias='afterCallsiteAnchor', description='Wire value `afterCallsiteAnchor`.')
+    callsite_anchor: None | str | None = Field(default=None, alias='callsiteAnchor', description='Wire value `callsiteAnchor`.')
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+    limit: int | None = Field(default=None, alias='limit', description='Wire value `limit`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+
+class ProgramSemanticsDispatchResult(WireModel):
+    """Typed DTO for the `program_semantics_dispatch_result` wire shape."""
+    dispatches: list[ProgramSemanticsDispatchResultDispatchesItem] = Field(alias='dispatches', description='Wire value `dispatches`.')
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+    has_more: Literal[False, True] = Field(alias='hasMore', description='Wire value `hasMore`.')
+    next_callsite_anchor: None | str = Field(alias='nextCallsiteAnchor', description='Wire value `nextCallsiteAnchor`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+
+class ProgramSemanticsDispatchResultDispatchesItem(WireModel):
+    """Typed DTO for the `program_semantics_dispatch_result_dispatches_item` wire shape."""
+    callsite_anchor: str = Field(alias='callsiteAnchor', description='Wire value `callsiteAnchor`.')
+    fact: ProgramSemanticsDispatchResultDispatchesItemFact = Field(alias='fact', description='Wire value `fact`.')
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+
+class ProgramSemanticsDispatchResultDispatchesItemFact(WireModel):
+    """Typed DTO for the `program_semantics_dispatch_result_dispatches_item_fact` wire shape."""
+    callsite: ProgramSemanticsGroupFieldsResultFieldsItemOperationReference = Field(alias='callsite', description='Wire value `callsite`.')
+    candidate_entries: list[ProgramSemanticsDispatchResultDispatchesItemFactCandidateFunctionsItemEntry] = Field(alias='candidateEntries', description='Wire value `candidateEntries`.')
+    candidate_functions: list[ProgramSemanticsDispatchResultDispatchesItemFactCandidateFunctionsItem] = Field(alias='candidateFunctions', description='Wire value `candidateFunctions`.')
+    expression_resolution_complete: Literal[False, True] = Field(alias='expressionResolutionComplete', description='Wire value `expressionResolutionComplete`.')
+    image_reads: list[ProgramSemanticsDispatchResultDispatchesItemFactImageReadsItem] = Field(alias='imageReads', description='Wire value `imageReads`.')
+    residual_unknown: Literal[False, True] = Field(alias='residualUnknown', description='Wire value `residualUnknown`.')
+    value_flow: list[ProgramSemanticsDispatchResultDispatchesItemFactValueFlowItem] = Field(alias='valueFlow', description='Wire value `valueFlow`.')
+
+class ProgramSemanticsDispatchResultDispatchesItemFactCandidateFunctionsItem(WireModel):
+    """Typed DTO for the `program_semantics_dispatch_result_dispatches_item_fact_candidate_functions_item` wire shape."""
+    entry: ProgramSemanticsDispatchResultDispatchesItemFactCandidateFunctionsItemEntry = Field(alias='entry', description='Wire value `entry`.')
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+
+class ProgramSemanticsDispatchResultDispatchesItemFactCandidateFunctionsItemEntry(WireModel):
+    """Typed DTO for the `program_semantics_dispatch_result_dispatches_item_fact_candidate_functions_item_entry` wire shape."""
+    offset: str | int = Field(alias='offset', description="Values beyond JavaScript's exact-integer range are decimal strings.")
+    space: str = Field(alias='space', description='Wire value `space`.')
+
+class ProgramSemanticsDispatchResultDispatchesItemFactImageReadsItem(WireModel):
+    """Typed DTO for the `program_semantics_dispatch_result_dispatches_item_fact_image_reads_item` wire shape."""
+    address: ProgramSemanticsDispatchResultDispatchesItemFactCandidateFunctionsItemEntry = Field(alias='address', description='Wire value `address`.')
+    executable: Literal[False, True] = Field(alias='executable', description='Wire value `executable`.')
+    image_content_id: None | str = Field(alias='imageContentId', description='Wire value `imageContentId`.')
+    load: ProgramSemanticsGroupFieldsResultFieldsItemOperationReference = Field(alias='load', description='Wire value `load`.')
+    mapped_bytes: int = Field(alias='mappedBytes', description='Wire value `mappedBytes`.')
+    read_only: Literal[False, True] = Field(alias='readOnly', description='Wire value `readOnly`.')
+    relocation_kind: str = Field(alias='relocationKind', description='Wire value `relocationKind`.')
+    resolution: str = Field(alias='resolution', description='Wire value `resolution`.')
+    width_bytes: int = Field(alias='widthBytes', description='Wire value `widthBytes`.')
+
+class ProgramSemanticsDispatchResultDispatchesItemFactValueFlowItem(WireModel):
+    """Typed DTO for the `program_semantics_dispatch_result_dispatches_item_fact_value_flow_item` wire shape."""
+    certainty: Literal['unknown', 'may', 'must', 'hypothesis'] = Field(alias='certainty', description='Wire value `certainty`.')
+    destination: ProgramSemanticsGroupFieldsResultFieldsItemOperationReference = Field(alias='destination', description='Wire value `destination`.')
+    kind: str = Field(alias='kind', description='Wire value `kind`.')
+    source: ProgramSemanticsGroupFieldsResultFieldsItemOperationReference = Field(alias='source', description='Wire value `source`.')
+
+class ProgramSemanticsExplainParams(WireModel):
+    """Typed DTO for the `program_semantics_explain_params` wire shape."""
+    after_proof_index: None | int | None = Field(default=None, alias='afterProofIndex', description='Wire value `afterProofIndex`.')
+    limit: int | None = Field(default=None, alias='limit', description='Wire value `limit`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+    relation_index: int = Field(alias='relationIndex', description='Wire value `relationIndex`.')
+
+class ProgramSemanticsExplainResult(WireModel):
+    """Typed DTO for the `program_semantics_explain_result` wire shape."""
+    has_more: Literal[False, True] = Field(alias='hasMore', description='Wire value `hasMore`.')
+    next_cursor: None | int = Field(alias='nextCursor', description='Wire value `nextCursor`.')
+    proof_items: list[dict[str, JsonValue]] = Field(alias='proofItems', description='Wire value `proofItems`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+    relation: None | ProgramSemanticsExplainResultRelationVariant2 = Field(alias='relation', description='Wire value `relation`.')
+    relation_index: int = Field(alias='relationIndex', description='Wire value `relationIndex`.')
+
+class ProgramSemanticsExplainResultProofItemsItemParentVariant1(WireModel):
+    """Typed DTO for the `program_semantics_explain_result_proof_items_item_parent_variant_1` wire shape."""
+    kind: str = Field(alias='kind', description='Wire value `kind`.')
+    relation_index: int = Field(alias='relationIndex', description='Wire value `relationIndex`.')
+
+class ProgramSemanticsExplainResultProofItemsItemParentVariant2(WireModel):
+    """Typed DTO for the `program_semantics_explain_result_proof_items_item_parent_variant_2` wire shape."""
+    bundle_index: int = Field(alias='bundleIndex', description='Wire value `bundleIndex`.')
+    kind: str = Field(alias='kind', description='Wire value `kind`.')
+
+class ProgramSemanticsExplainResultRelationVariant2(WireModel):
+    """Typed DTO for the `program_semantics_explain_result_relation_variant_2` wire shape."""
+    claim: ProgramSemanticsRelationsResultRelationsItem = Field(alias='claim', description='Wire value `claim`.')
+    destination_function_key: str = Field(alias='destinationFunctionKey', description='Wire value `destinationFunctionKey`.')
+    destination_local_id: str | int = Field(alias='destinationLocalId', description='Wire value `destinationLocalId`.')
+    destination_node_kind: Literal['operation', 'value', 'global_memory', 'implicit_entry_port'] = Field(alias='destinationNodeKind', description='Wire value `destinationNodeKind`.')
+    relation_index: int = Field(alias='relationIndex', description='Wire value `relationIndex`.')
+    relation_kind: int = Field(alias='relationKind', description='Wire value `relationKind`.')
+    source_function_key: str = Field(alias='sourceFunctionKey', description='Wire value `sourceFunctionKey`.')
+    source_local_id: str | int = Field(alias='sourceLocalId', description='Wire value `sourceLocalId`.')
+    source_node_kind: Literal['operation', 'value', 'global_memory', 'implicit_entry_port'] = Field(alias='sourceNodeKind', description='Wire value `sourceNodeKind`.')
+
+class ProgramSemanticsFieldEvidenceParams(WireModel):
+    """Typed DTO for the `program_semantics_field_evidence_params` wire shape."""
+    anchor_kind: Literal['operation', 'content'] = Field(alias='anchorKind', description='Wire value `anchorKind`.')
+    cursor: None | ProgramSemanticsFieldEvidenceParamsCursorVariant2 | None = Field(default=None, alias='cursor', description='Wire value `cursor`.')
+    limit: int | None = Field(default=None, alias='limit', description='Wire value `limit`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+    stable_anchor: str = Field(alias='stableAnchor', description='Wire value `stableAnchor`.')
+
+class ProgramSemanticsFieldEvidenceParamsCursorVariant2(WireModel):
+    """Typed DTO for the `program_semantics_field_evidence_params_cursor_variant_2` wire shape."""
+    field_index: int = Field(alias='fieldIndex', description='Wire value `fieldIndex`.')
+    group_id: int = Field(alias='groupId', description='Wire value `groupId`.')
+
+class ProgramSemanticsFieldEvidenceResult(WireModel):
+    """Typed DTO for the `program_semantics_field_evidence_result` wire shape."""
+    anchor_kind: Literal['operation', 'content'] = Field(alias='anchorKind', description='Wire value `anchorKind`.')
+    fields: list[ProgramSemanticsFieldEvidenceResultFieldsItem] = Field(alias='fields', description='Wire value `fields`.')
+    has_more: Literal[False, True] = Field(alias='hasMore', description='Wire value `hasMore`.')
+    next_cursor: None | ProgramSemanticsFieldEvidenceParamsCursorVariant2 = Field(alias='nextCursor', description='Wire value `nextCursor`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+    stable_anchor: str = Field(alias='stableAnchor', description='Wire value `stableAnchor`.')
+
+class ProgramSemanticsFieldEvidenceResultFieldsItem(WireModel):
+    """Typed DTO for the `program_semantics_field_evidence_result_fields_item` wire shape."""
+    access_width_bytes: int = Field(alias='accessWidthBytes', description='Wire value `accessWidthBytes`.')
+    address_terms: list[ProgramSemanticsGroupFieldsResultFieldsItemAddressTermsItem] = Field(alias='addressTerms', description='Wire value `addressTerms`.')
+    array_stride_bytes: None | int = Field(alias='arrayStrideBytes', description='Wire value `arrayStrideBytes`.')
+    bit_mappings: list[ProgramSemanticsGroupFieldsResultFieldsItemBitMappingsItem] = Field(alias='bitMappings', description='Wire value `bitMappings`.')
+    byte_offset: int = Field(alias='byteOffset', description='Wire value `byteOffset`.')
+    content_anchor: str = Field(alias='contentAnchor', description='Wire value `contentAnchor`.')
+    content_reference: None | ProgramSemanticsGroupFieldsResultFieldsItemOperationReference = Field(alias='contentReference', description='Optional function-local DFG value or memory endpoint that supplied the field contents.')
+    context_id: int = Field(alias='contextId', description='Wire value `contextId`.')
+    evidence_strength: Literal['unknown', 'may', 'must', 'hypothesis'] = Field(alias='evidenceStrength', description='Wire value `evidenceStrength`.')
+    field_index: int = Field(alias='fieldIndex', description='Wire value `fieldIndex`.')
+    group_id: int = Field(alias='groupId', description='Wire value `groupId`.')
+    guard: str = Field(alias='guard', description='Wire value `guard`.')
+    is_write: Literal[False, True] = Field(alias='isWrite', description='Wire value `isWrite`.')
+    logical_bits: None | ProgramSemanticsGroupFieldsResultFieldsItemLogicalBitsVariant2 = Field(alias='logicalBits', description='Wire value `logicalBits`.')
+    operation_anchor: str = Field(alias='operationAnchor', description='Wire value `operationAnchor`.')
+    operation_reference: ProgramSemanticsGroupFieldsResultFieldsItemOperationReference = Field(alias='operationReference', description='Exact function-local Global DFG operation occurrence used to navigate to field evidence.')
+
+class ProgramSemanticsFrontiersParams(WireModel):
+    """Typed DTO for the `program_semantics_frontiers_params` wire shape."""
+    after_frontier_index: int | None = Field(default=None, alias='afterFrontierIndex', description='Wire value `afterFrontierIndex`.')
+    function_key: str | None = Field(default=None, alias='functionKey', description='Wire value `functionKey`.')
+    group_id: int | None = Field(default=None, alias='groupId', description='Wire value `groupId`.')
+    limit: int | None = Field(default=None, alias='limit', description='Wire value `limit`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+    reason: str | None = Field(default=None, alias='reason', description='Wire value `reason`.')
+
+class ProgramSemanticsFrontiersResult(WireModel):
+    """Typed DTO for the `program_semantics_frontiers_result` wire shape."""
+    frontiers: list[ProgramSemanticsFrontiersResultFrontiersItem] = Field(alias='frontiers', description='Wire value `frontiers`.')
+    has_more: Literal[False, True] = Field(alias='hasMore', description='Wire value `hasMore`.')
+    next_frontier_index: None | int = Field(alias='nextFrontierIndex', description='Wire value `nextFrontierIndex`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+
+class ProgramSemanticsFrontiersResultFrontiersItem(WireModel):
+    """Typed DTO for the `program_semantics_frontiers_result_frontiers_item` wire shape."""
+    bit_range: None | ProgramSemanticsFrontiersResultFrontiersItemBitRangeVariant2 = Field(alias='bitRange', description='Wire value `bitRange`.')
+    context_id: None | int = Field(alias='contextId', description='Wire value `contextId`.')
+    explanation: str = Field(alias='explanation', description='Wire value `explanation`.')
+    frontier_index: int = Field(alias='frontierIndex', description='Wire value `frontierIndex`.')
+    object_group: None | int = Field(alias='objectGroup', description='Wire value `objectGroup`.')
+    occurrence: None | ProgramSemanticsContextResultContextVariant2SubjectVariant2 = Field(alias='occurrence', description='Wire value `occurrence`.')
+    reason: str = Field(alias='reason', description='Wire value `reason`.')
+
+class ProgramSemanticsFrontiersResultFrontiersItemBitRangeVariant2(WireModel):
+    """Typed DTO for the `program_semantics_frontiers_result_frontiers_item_bit_range_variant_2` wire shape."""
+    begin_bit: int = Field(alias='beginBit', description='Wire value `beginBit`.')
+    end_bit: int = Field(alias='endBit', description='Wire value `endBit`.')
+
+class ProgramSemanticsFunctionGroupsParams(WireModel):
+    """Typed DTO for the `program_semantics_function_groups_params` wire shape."""
+    after_group_id: int | None = Field(default=None, alias='afterGroupId', description='Wire value `afterGroupId`.')
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+    limit: int | None = Field(default=None, alias='limit', description='Wire value `limit`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+
+class ProgramSemanticsFunctionGroupsResult(WireModel):
+    """Typed DTO for the `program_semantics_function_groups_result` wire shape."""
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+    groups: list[ProgramSemanticsFunctionGroupsResultGroupsItem] = Field(alias='groups', description='Wire value `groups`.')
+    has_more: Literal[False, True] = Field(alias='hasMore', description='Wire value `hasMore`.')
+    next_group_id: None | int = Field(alias='nextGroupId', description='Wire value `nextGroupId`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Echo this opaque capability on the next keyset page; null after the terminal page.')
+
+class ProgramSemanticsFunctionGroupsResultGroupsItem(WireModel):
+    """Typed DTO for the `program_semantics_function_groups_result_groups_item` wire shape."""
+    abstract_region: None | int = Field(alias='abstractRegion', description='Wire value `abstractRegion`.')
+    field_count: int = Field(alias='fieldCount', description='Wire value `fieldCount`.')
+    function_root_count: int = Field(alias='functionRootCount', description='Wire value `functionRootCount`.')
+    group_id: int = Field(alias='groupId', description='Wire value `groupId`.')
+    incomplete: Literal[False, True] = Field(alias='incomplete', description='Wire value `incomplete`.')
+    observed_layout_shape: None | int = Field(alias='observedLayoutShape', description='Wire value `observedLayoutShape`.')
+    related_group_count: int = Field(alias='relatedGroupCount', description='Wire value `relatedGroupCount`.')
+    root_count: int = Field(alias='rootCount', description='Wire value `rootCount`.')
+    stack_activation_ambiguous: Literal[False, True] = Field(alias='stackActivationAmbiguous', description='Wire value `stackActivationAmbiguous`.')
+
+class ProgramSemanticsGroupFieldsParams(WireModel):
+    """Typed DTO for the `program_semantics_group_fields_params` wire shape."""
+    after_field_index: int | None = Field(default=None, alias='afterFieldIndex', description='Wire value `afterFieldIndex`.')
+    group_id: int = Field(alias='groupId', description='Wire value `groupId`.')
+    limit: int | None = Field(default=None, alias='limit', description='Wire value `limit`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+
+class ProgramSemanticsGroupFieldsResult(WireModel):
+    """Typed DTO for the `program_semantics_group_fields_result` wire shape."""
+    fields: list[ProgramSemanticsGroupFieldsResultFieldsItem] = Field(alias='fields', description='Wire value `fields`.')
+    group_id: int = Field(alias='groupId', description='Wire value `groupId`.')
+    has_more: Literal[False, True] = Field(alias='hasMore', description='Wire value `hasMore`.')
+    next_field_index: None | int = Field(alias='nextFieldIndex', description='Wire value `nextFieldIndex`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+
+class ProgramSemanticsGroupFieldsResultFieldsItem(WireModel):
+    """Typed DTO for the `program_semantics_group_fields_result_fields_item` wire shape."""
+    access_width_bytes: int = Field(alias='accessWidthBytes', description='Wire value `accessWidthBytes`.')
+    address_terms: list[ProgramSemanticsGroupFieldsResultFieldsItemAddressTermsItem] = Field(alias='addressTerms', description='Wire value `addressTerms`.')
+    array_stride_bytes: None | int = Field(alias='arrayStrideBytes', description='Wire value `arrayStrideBytes`.')
+    bit_mappings: list[ProgramSemanticsGroupFieldsResultFieldsItemBitMappingsItem] = Field(alias='bitMappings', description='Wire value `bitMappings`.')
+    byte_offset: int = Field(alias='byteOffset', description='Wire value `byteOffset`.')
+    content_anchor: str = Field(alias='contentAnchor', description='Wire value `contentAnchor`.')
+    content_reference: None | ProgramSemanticsGroupFieldsResultFieldsItemOperationReference = Field(alias='contentReference', description='Optional function-local DFG value or memory endpoint that supplied the field contents.')
+    context_id: int = Field(alias='contextId', description='Wire value `contextId`.')
+    evidence_strength: Literal['unknown', 'may', 'must', 'hypothesis'] = Field(alias='evidenceStrength', description='Wire value `evidenceStrength`.')
+    field_index: int = Field(alias='fieldIndex', description='Wire value `fieldIndex`.')
+    guard: str = Field(alias='guard', description='Wire value `guard`.')
+    is_write: Literal[False, True] = Field(alias='isWrite', description='Wire value `isWrite`.')
+    logical_bits: None | ProgramSemanticsGroupFieldsResultFieldsItemLogicalBitsVariant2 = Field(alias='logicalBits', description='Wire value `logicalBits`.')
+    operation_anchor: str = Field(alias='operationAnchor', description='Wire value `operationAnchor`.')
+    operation_reference: ProgramSemanticsGroupFieldsResultFieldsItemOperationReference = Field(alias='operationReference', description='Exact function-local Global DFG operation occurrence used to navigate to field evidence.')
+
+class ProgramSemanticsGroupFieldsResultFieldsItemAddressTermsItem(WireModel):
+    """Typed DTO for the `program_semantics_group_fields_result_fields_item_address_terms_item` wire shape."""
+    index_occurrence: int = Field(alias='indexOccurrence', description='Wire value `indexOccurrence`.')
+    stride_bytes: int = Field(alias='strideBytes', description='Wire value `strideBytes`.')
+
+class ProgramSemanticsGroupFieldsResultFieldsItemBitMappingsItem(WireModel):
+    """Typed DTO for the `program_semantics_group_fields_result_fields_item_bit_mappings_item` wire shape."""
+    memory_begin_bit: int = Field(alias='memoryBeginBit', description='Wire value `memoryBeginBit`.')
+    memory_end_bit: int = Field(alias='memoryEndBit', description='Wire value `memoryEndBit`.')
+    value_begin_bit: int = Field(alias='valueBeginBit', description='Wire value `valueBeginBit`.')
+    value_end_bit: int = Field(alias='valueEndBit', description='Wire value `valueEndBit`.')
+
+class ProgramSemanticsGroupFieldsResultFieldsItemLogicalBitsVariant2(WireModel):
+    """Typed DTO for the `program_semantics_group_fields_result_fields_item_logical_bits_variant_2` wire shape."""
+    begin_bit: int = Field(alias='beginBit', description='Wire value `beginBit`.')
+    end_bit: int = Field(alias='endBit', description='Wire value `endBit`.')
+
+class ProgramSemanticsGroupFieldsResultFieldsItemOperationReference(WireModel):
+    """Typed DTO for the `program_semantics_group_fields_result_fields_item_operation_reference` wire shape."""
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+    local_id: str | int = Field(alias='localId', description='Wire value `localId`.')
+    node_kind: Literal['operation', 'value', 'global_memory', 'implicit_entry_port'] = Field(alias='nodeKind', description='Wire value `nodeKind`.')
+    stable_anchor: str | None = Field(default=None, alias='stableAnchor', description='Wire value `stableAnchor`.')
+
+class ProgramSemanticsGroupParams(WireModel):
+    """Typed DTO for the `program_semantics_group_params` wire shape."""
+    after_function_key: str | None = Field(default=None, alias='afterFunctionKey', description='Wire value `afterFunctionKey`.')
+    group_id: int = Field(alias='groupId', description='Wire value `groupId`.')
+    limit: int | None = Field(default=None, alias='limit', description='Wire value `limit`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+
+class ProgramSemanticsGroupRelationsParams(WireModel):
+    """Typed DTO for the `program_semantics_group_relations_params` wire shape."""
+    after_related_group_id: int | None = Field(default=None, alias='afterRelatedGroupId', description='Wire value `afterRelatedGroupId`.')
+    group_id: int = Field(alias='groupId', description='Wire value `groupId`.')
+    limit: int | None = Field(default=None, alias='limit', description='Wire value `limit`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+
+class ProgramSemanticsGroupRelationsResult(WireModel):
+    """Typed DTO for the `program_semantics_group_relations_result` wire shape."""
+    group_id: int = Field(alias='groupId', description='Wire value `groupId`.')
+    has_more: Literal[False, True] = Field(alias='hasMore', description='Wire value `hasMore`.')
+    next_related_group_id: None | int = Field(alias='nextRelatedGroupId', description='Wire value `nextRelatedGroupId`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+    related_group_ids: list[int] = Field(alias='relatedGroupIds', description='Wire value `relatedGroupIds`.')
+
+class ProgramSemanticsGroupResult(WireModel):
+    """Typed DTO for the `program_semantics_group_result` wire shape."""
+    contributors: list[ProgramSemanticsGroupResultContributorsItem] = Field(alias='contributors', description='Wire value `contributors`.')
+    group: ProgramSemanticsGroupResultGroup = Field(alias='group', description='Wire value `group`.')
+    has_more: Literal[False, True] = Field(alias='hasMore', description='Wire value `hasMore`.')
+    next_function_key: None | str = Field(alias='nextFunctionKey', description='Wire value `nextFunctionKey`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+
+class ProgramSemanticsGroupResultContributorsItem(WireModel):
+    """Typed DTO for the `program_semantics_group_result_contributors_item` wire shape."""
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+    function_root_count: int = Field(alias='functionRootCount', description='Wire value `functionRootCount`.')
+
+class ProgramSemanticsGroupResultGroup(WireModel):
+    """Typed DTO for the `program_semantics_group_result_group` wire shape."""
+    abstract_region: None | int = Field(alias='abstractRegion', description='Wire value `abstractRegion`.')
+    field_count: int = Field(alias='fieldCount', description='Wire value `fieldCount`.')
+    group_id: int = Field(alias='groupId', description='Wire value `groupId`.')
+    incomplete: Literal[False, True] = Field(alias='incomplete', description='Wire value `incomplete`.')
+    observed_layout_shape: None | int = Field(alias='observedLayoutShape', description='Wire value `observedLayoutShape`.')
+    related_group_count: int = Field(alias='relatedGroupCount', description='Wire value `relatedGroupCount`.')
+    root_count: int = Field(alias='rootCount', description='Wire value `rootCount`.')
+    stack_activation_ambiguous: Literal[False, True] = Field(alias='stackActivationAmbiguous', description='Wire value `stackActivationAmbiguous`.')
+
+class ProgramSemanticsNodeViewsParams(WireModel):
+    """Typed DTO for the `program_semantics_node_views_params` wire shape."""
+    after_group_id: int | None = Field(default=None, alias='afterGroupId', description='Wire value `afterGroupId`.')
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+    limit: int | None = Field(default=None, alias='limit', description='Wire value `limit`.')
+    local_id: str | int = Field(alias='localId', description='Wire value `localId`.')
+    node_kind: Literal['operation', 'value', 'global_memory', 'implicit_entry_port'] = Field(alias='nodeKind', description='Wire value `nodeKind`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+
+class ProgramSemanticsNodeViewsResult(WireModel):
+    """Typed DTO for the `program_semantics_node_views_result` wire shape."""
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+    groups: list[ProgramSemanticsFunctionGroupsResultGroupsItem] = Field(alias='groups', description='Wire value `groups`.')
+    has_more: Literal[False, True] = Field(alias='hasMore', description='Wire value `hasMore`.')
+    local_id: str | int = Field(alias='localId', description='Wire value `localId`.')
+    next_group_id: None | int = Field(alias='nextGroupId', description='Wire value `nextGroupId`.')
+    node_kind: Literal['operation', 'value', 'global_memory', 'implicit_entry_port'] = Field(alias='nodeKind', description='Wire value `nodeKind`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+
+class ProgramSemanticsProofsParams(WireModel):
+    """Typed DTO for the `program_semantics_proofs_params` wire shape."""
+    after_proof_index: None | int | None = Field(default=None, alias='afterProofIndex', description='Wire value `afterProofIndex`.')
+    limit: int | None = Field(default=None, alias='limit', description='Wire value `limit`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+    relation_index: int = Field(alias='relationIndex', description='Wire value `relationIndex`.')
+
+class ProgramSemanticsProofsResult(WireModel):
+    """Typed DTO for the `program_semantics_proofs_result` wire shape."""
+    has_more: Literal[False, True] = Field(alias='hasMore', description='Wire value `hasMore`.')
+    next_cursor: None | int = Field(alias='nextCursor', description='Wire value `nextCursor`.')
+    proofs: list[ProgramSemanticsProofsResultProofsItem] = Field(alias='proofs', description='Wire value `proofs`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+    relation_index: int = Field(alias='relationIndex', description='Wire value `relationIndex`.')
+
+class ProgramSemanticsProofsResultProofsItem(WireModel):
+    """Typed DTO for the `program_semantics_proofs_result_proofs_item` wire shape."""
+    item: ProgramSemanticsProofsResultProofsItemItemVariant1 | ProgramSemanticsProofsResultProofsItemItemVariant2 | ProgramSemanticsProofsResultProofsItemItemVariant3 = Field(alias='item', description='Wire value `item`.')
+    proof_index: int = Field(alias='proofIndex', description='Wire value `proofIndex`.')
+
+class ProgramSemanticsProofsResultProofsItemItemVariant1(WireModel):
+    """Typed DTO for the `program_semantics_proofs_result_proofs_item_item_variant_1` wire shape."""
+    kind: str = Field(alias='kind', description='Wire value `kind`.')
+    occurrence: ProgramSemanticsGroupFieldsResultFieldsItemOperationReference = Field(alias='occurrence', description='Wire value `occurrence`.')
+
+class ProgramSemanticsProofsResultProofsItemItemVariant2(WireModel):
+    """Typed DTO for the `program_semantics_proofs_result_proofs_item_item_variant_2` wire shape."""
+    bundle_index: int = Field(alias='bundleIndex', description='Wire value `bundleIndex`.')
+    kind: str = Field(alias='kind', description='Wire value `kind`.')
+    premise_composition: int = Field(alias='premiseComposition', description='Wire value `premiseComposition`.')
+    rule_id: int = Field(alias='ruleId', description='Wire value `ruleId`.')
+    rule_version: int = Field(alias='ruleVersion', description='Wire value `ruleVersion`.')
+
+class ProgramSemanticsProofsResultProofsItemItemVariant3(WireModel):
+    """Typed DTO for the `program_semantics_proofs_result_proofs_item_item_variant_3` wire shape."""
+    bundle_index: int = Field(alias='bundleIndex', description='Wire value `bundleIndex`.')
+    kind: Literal['bundle_premise', 'bundle_provenance'] = Field(alias='kind', description='Wire value `kind`.')
+    occurrence: ProgramSemanticsGroupFieldsResultFieldsItemOperationReference = Field(alias='occurrence', description='Wire value `occurrence`.')
+    ordinal: int = Field(alias='ordinal', description='Wire value `ordinal`.')
+
+class ProgramSemanticsRelationsParams(WireModel):
+    """Typed DTO for the `program_semantics_relations_params` wire shape."""
+    after_cursor: None | ProgramSemanticsRelationsParamsAfterCursorVariant2 | None = Field(default=None, alias='afterCursor', description='Wire value `afterCursor`.')
+    direction: Literal['incoming', 'outgoing'] = Field(alias='direction', description='Wire value `direction`.')
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+    limit: int | None = Field(default=None, alias='limit', description='Wire value `limit`.')
+    local_id: str | int = Field(alias='localId', description='Wire value `localId`.')
+    node_kind: Literal['operation', 'value', 'global_memory', 'implicit_entry_port'] = Field(alias='nodeKind', description='Wire value `nodeKind`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+    relation_kind: Literal['computed_dependency', 'exact_bits', 'same_object', 'may_alias', 'subobject', 'points_to', 'same_type', 'compatible_type', 'semantic_tag', 'call_argument', 'call_return', 'phi_alternative', 'memory_value', 'address_expression', 'semantic_quantity', 'external_callback_capture', 'external_callback_event', 'type_assignability'] | None = Field(default=None, alias='relationKind', description='Wire value `relationKind`.')
+
+class ProgramSemanticsRelationsParamsAfterCursorVariant2(WireModel):
+    """Typed DTO for the `program_semantics_relations_params_after_cursor_variant_2` wire shape."""
+    relation_index: int = Field(alias='relationIndex', description='Wire value `relationIndex`.')
+    relation_kind: int = Field(alias='relationKind', description='Wire value `relationKind`.')
+
+class ProgramSemanticsRelationsResult(WireModel):
+    """Typed DTO for the `program_semantics_relations_result` wire shape."""
+    direction: Literal['incoming', 'outgoing'] = Field(alias='direction', description='Wire value `direction`.')
+    function_key: str = Field(alias='functionKey', description='Wire value `functionKey`.')
+    has_more: Literal[False, True] = Field(alias='hasMore', description='Wire value `hasMore`.')
+    local_id: str | int = Field(alias='localId', description='Wire value `localId`.')
+    next_cursor: None | ProgramSemanticsRelationsResultNextCursorVariant2 = Field(alias='nextCursor', description='Wire value `nextCursor`.')
+    node_kind: Literal['operation', 'value', 'global_memory', 'implicit_entry_port'] = Field(alias='nodeKind', description='Wire value `nodeKind`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+    relations: list[ProgramSemanticsRelationsResultRelationsItem] = Field(alias='relations', description='Wire value `relations`.')
+
+class ProgramSemanticsRelationsResultNextCursorVariant2(WireModel):
+    """Typed DTO for the `program_semantics_relations_result_next_cursor_variant_2` wire shape."""
+    relation_index: int = Field(alias='relationIndex', description='Wire value `relationIndex`.')
+    relation_kind: int = Field(alias='relationKind', description='Wire value `relationKind`.')
+
+class ProgramSemanticsRelationsResultRelationsItem(WireModel):
+    """Typed DTO for the `program_semantics_relations_result_relations_item` wire shape."""
+    boundary: None | ProgramSemanticsGroupFieldsResultFieldsItemOperationReference = Field(alias='boundary', description='Wire value `boundary`.')
+    byte_displacement: None | int = Field(alias='byteDisplacement', description='Wire value `byteDisplacement`.')
+    certainty: Literal['unknown', 'may', 'must', 'hypothesis'] = Field(alias='certainty', description='Wire value `certainty`.')
+    context_id: None | int = Field(alias='contextId', description='Wire value `contextId`.')
+    destination: ProgramSemanticsGroupFieldsResultFieldsItemOperationReference = Field(alias='destination', description='Wire value `destination`.')
+    destination_bits: None | ProgramSemanticsRelationsResultRelationsItemDestinationBitsVariant2 = Field(alias='destinationBits', description='Wire value `destinationBits`.')
+    environment_contract_id: int = Field(alias='environmentContractId', description='Wire value `environmentContractId`.')
+    guard: str = Field(alias='guard', description='Wire value `guard`.')
+    kind: Literal['computed_dependency', 'exact_bits', 'same_object', 'may_alias', 'subobject', 'points_to', 'same_type', 'compatible_type', 'semantic_tag', 'call_argument', 'call_return', 'phi_alternative', 'memory_value', 'address_expression', 'semantic_quantity', 'external_callback_capture', 'external_callback_event', 'type_assignability'] = Field(alias='kind', description='Wire value `kind`.')
+    kind_id: int = Field(alias='kindId', description='Wire value `kindId`.')
+    proof_item_count: int = Field(alias='proofItemCount', description='Wire value `proofItemCount`.')
+    relation_index: int = Field(alias='relationIndex', description='Wire value `relationIndex`.')
+    source: ProgramSemanticsGroupFieldsResultFieldsItemOperationReference = Field(alias='source', description='Wire value `source`.')
+    source_bits: None | ProgramSemanticsRelationsResultRelationsItemSourceBitsVariant2 = Field(alias='sourceBits', description='Wire value `sourceBits`.')
+    support_bundle_count: int = Field(alias='supportBundleCount', description='Wire value `supportBundleCount`.')
+    support_bundles_complete: Literal[False, True] = Field(alias='supportBundlesComplete', description='Wire value `supportBundlesComplete`.')
+    support_occurrence_count: int = Field(alias='supportOccurrenceCount', description='Wire value `supportOccurrenceCount`.')
+    transformation: str = Field(alias='transformation', description='Wire value `transformation`.')
+    transformation_id: int = Field(alias='transformationId', description='Wire value `transformationId`.')
+
+class ProgramSemanticsRelationsResultRelationsItemDestinationBitsVariant2(WireModel):
+    """Typed DTO for the `program_semantics_relations_result_relations_item_destination_bits_variant_2` wire shape."""
+    begin_bit: int = Field(alias='beginBit', description='Wire value `beginBit`.')
+    end_bit: int = Field(alias='endBit', description='Wire value `endBit`.')
+
+class ProgramSemanticsRelationsResultRelationsItemSourceBitsVariant2(WireModel):
+    """Typed DTO for the `program_semantics_relations_result_relations_item_source_bits_variant_2` wire shape."""
+    begin_bit: int = Field(alias='beginBit', description='Wire value `beginBit`.')
+    end_bit: int = Field(alias='endBit', description='Wire value `endBit`.')
+
+class ProgramSemanticsTagsParams(WireModel):
+    """Typed DTO for the `program_semantics_tags_params` wire shape."""
+    after_assignment_index: None | str | int | None = Field(default=None, alias='afterAssignmentIndex', description='Wire value `afterAssignmentIndex`.')
+    limit: int | None = Field(default=None, alias='limit', description='Wire value `limit`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+    tag: None | str | None = Field(default=None, alias='tag', description='Wire value `tag`.')
+
+class ProgramSemanticsTagsResult(WireModel):
+    """Typed DTO for the `program_semantics_tags_result` wire shape."""
+    assignments: list[ProgramSemanticsTagsResultAssignmentsItem] = Field(alias='assignments', description='Wire value `assignments`.')
+    has_more: Literal[False, True] = Field(alias='hasMore', description='Wire value `hasMore`.')
+    next_assignment_index: None | str | int = Field(alias='nextAssignmentIndex', description='Wire value `nextAssignmentIndex`.')
+    overlay_id: None = Field(alias='overlayId', description='Wire value `overlayId`.')
+    psm_generation_id: str = Field(alias='psmGenerationId', description='Wire value `psmGenerationId`.')
+    reader_pin: None | ProgramAnalysisDfgFunctionsParamsReaderPinVariant2 | None = Field(default=None, alias='readerPin', description='Wire value `readerPin`.')
+    source: str = Field(alias='source', description='Wire value `source`.')
+
+class ProgramSemanticsTagsResultAssignmentsItem(WireModel):
+    """Typed DTO for the `program_semantics_tags_result_assignments_item` wire shape."""
+    assignment_index: str | int = Field(alias='assignmentIndex', description="Stable zero-based position in the immutable snapshot's assignment table.")
+    context_id: int = Field(alias='contextId', description='UINT32_MAX means the assignment applies across all execution contexts.')
+    semantic_domain: int = Field(alias='semanticDomain', description='Wire value `semanticDomain`.')
+    strength: Literal['unknown', 'may', 'must', 'hypothesis'] = Field(alias='strength', description='Wire value `strength`.')
+    tag: str = Field(alias='tag', description='Wire value `tag`.')
+
 class ProjectCreateParams(WireModel):
     """Typed DTO for the `project_create_params` wire shape."""
     project: WorkspaceInitializeParamsProject = Field(alias='project', description='Wire value `project`.')
@@ -1684,7 +2571,7 @@ class RuntimePatchEditFunctionResult2(WireModel):
 class SearchDeleteParams(WireModel):
     """Typed DTO for the `search_delete_params` wire shape."""
     id: str = Field(alias='id', description='Wire value `id`.')
-    kind: Literal['functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces'] = Field(alias='kind', description='Wire value `kind`.')
+    kind: Literal['functions', 'fields', 'globals', 'types', 'strings', 'bookmarks', 'breakpoints', 'namespaces'] = Field(alias='kind', description='Wire value `kind`.')
 
 class SearchDeleteResult(WireModel):
     """Typed DTO for the `search_delete_result` wire shape."""
@@ -1692,11 +2579,11 @@ class SearchDeleteResult(WireModel):
 
 class SearchGlobalParams(WireModel):
     """Typed DTO for the `search_global_params` wire shape."""
-    category_filter: Literal['all', 'functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces', 'export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='categoryFilter', description='Restricts the first page to a selected function/type subtype.')
+    category_filter: Literal['functions', 'fields', 'all', 'globals', 'types', 'strings', 'bookmarks', 'breakpoints', 'namespaces', 'export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='categoryFilter', description='Restricts the first page to a selected function/type subtype.')
     cursor: SearchGlobalParamsCursor | None = Field(default=None, alias='cursor', description='Keyset cursor copied from the last result returned for this group.')
-    filter: Literal['all', 'functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces'] = Field(alias='filter', description='Wire value `filter`.')
+    filter: Literal['functions', 'fields', 'all', 'globals', 'types', 'strings', 'bookmarks', 'breakpoints', 'namespaces'] = Field(alias='filter', description='Wire value `filter`.')
     limit: int | None = Field(default=None, alias='limit', description='Rows requested for each group; the backend applies a hard maximum.')
-    page_category: Literal['functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces', 'export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='pageCategory', description='Requests a subsequent page for one visual result group.')
+    page_category: Literal['functions', 'fields', 'globals', 'types', 'strings', 'bookmarks', 'breakpoints', 'namespaces', 'export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='pageCategory', description='Requests a subsequent page for one visual result group.')
     query: str = Field(alias='query', description='Wire value `query`.')
     request_id: str = Field(alias='requestId', description='Wire value `requestId`.')
     type_picker: Literal[False, True] | None = Field(default=None, alias='typePicker', description="Returns one bounded type-only page for native or inline type pickers. Requires filter='types'.")
@@ -1722,9 +2609,9 @@ class SearchGlobalResultResultsItem(WireModel):
     detail: str = Field(alias='detail', description='Wire value `detail`.')
     element_count: int | None = Field(default=None, alias='elementCount', description='Positive array extent when this search result describes an array type.')
     element_type_id: str | None = Field(default=None, alias='elementTypeId', description='Pointer/array relationship metadata included by the native type picker for expression resolution.')
-    entity_kind: Literal['functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces'] = Field(alias='entityKind', description='Mirrors `kind` for consumers that refer to result categories as entity kinds.')
+    entity_kind: Literal['functions', 'fields', 'globals', 'types', 'strings', 'bookmarks', 'breakpoints', 'namespaces'] = Field(alias='entityKind', description='Mirrors `kind` for consumers that refer to result categories as entity kinds.')
     id: str = Field(alias='id', description='Wire value `id`.')
-    kind: Literal['functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces'] = Field(alias='kind', description='Wire value `kind`.')
+    kind: Literal['functions', 'fields', 'globals', 'types', 'strings', 'bookmarks', 'breakpoints', 'namespaces'] = Field(alias='kind', description='Wire value `kind`.')
     last_modified: int | None = Field(default=None, alias='lastModified', description='Unix epoch milliseconds of the latest backend-recorded entity change.')
     name: str = Field(alias='name', description='Wire value `name`.')
     navigation: SearchGlobalResultResultsItemNavigationVariant1 | SearchGlobalResultResultsItemNavigationVariant2 | SearchGlobalResultResultsItemNavigationVariant3 = Field(alias='navigation', description='Wire value `navigation`.')
@@ -1874,7 +2761,7 @@ class SourceMapResultEntriesItem(WireModel):
     comment: str | None = Field(default=None, alias='comment', description='Current comment value when this entry maps an editable generated comment.')
     definition_type_id: str | None = Field(default=None, alias='definitionTypeId', description="Concrete type identity behind an editable global declaration's pointer or array spelling.")
     definition_type_path: str | None = Field(default=None, alias='definitionTypePath', description='Project-relative generated header that owns definitionTypeId, resolved through SQLite membership.')
-    edit_target: Literal['type', 'name', 'comment', 'value', 'bit-size', 'prototype', 'calling-convention'] | None = Field(default=None, alias='editTarget', description='Selects the in-place F2 operation for the exact generated token.')
+    edit_target: Literal['name', 'value', 'type', 'comment', 'bit-size', 'prototype', 'calling-convention'] | None = Field(default=None, alias='editTarget', description='Selects the in-place F2 operation for the exact generated token.')
     entity_id: str = Field(alias='entityId', description='Wire value `entityId`.')
     entity_type: Literal['function', 'field', 'type', 'namespace', 'global', 'parameter', 'local', 'type-parameter', 'enum-value'] = Field(alias='entityType', description='Wire value `entityType`.')
     field_id: str | None = Field(default=None, alias='fieldId', description='Wire value `fieldId`.')
@@ -1933,6 +2820,7 @@ class SourceRenameNamespaceParams(WireModel):
 class SourceRenameSymbolParams(WireModel):
     """Typed DTO for the `source_rename_symbol_params` wire shape."""
     new_name: str = Field(alias='newName', description='Complete `namespace::name` for functions, globals, and types; member/local names remain leaf identifiers.')
+    owner_type_id: str | None = Field(default=None, alias='ownerTypeId', description='Exact owning data type for one field, enum value, or signature parameter.')
     symbol_id: str = Field(alias='symbolId', description='Wire value `symbolId`.')
 
 class SourceResolveAddressParams(WireModel):
@@ -1962,7 +2850,7 @@ class SourceResolveSymbolResultVariant2(WireModel):
     definition_type_id: str | None = Field(default=None, alias='definitionTypeId', description="Concrete type identity behind an editable global declaration's pointer or array spelling.")
     definition_type_path: str | None = Field(default=None, alias='definitionTypePath', description='Project-relative generated header that owns definitionTypeId, resolved through SQLite membership.')
     document_path: str = Field(alias='documentPath', description='Wire value `documentPath`.')
-    edit_target: Literal['type', 'name', 'comment', 'value', 'bit-size', 'prototype', 'calling-convention'] | None = Field(default=None, alias='editTarget', description='Selects the in-place F2 operation for the exact token under the cursor.')
+    edit_target: Literal['name', 'value', 'type', 'comment', 'bit-size', 'prototype', 'calling-convention'] | None = Field(default=None, alias='editTarget', description='Selects the in-place F2 operation for the exact token under the cursor.')
     entity_id: str = Field(alias='entityId', description='Wire value `entityId`.')
     entity_type: Literal['function', 'field', 'type', 'namespace', 'global', 'parameter', 'local', 'type-parameter', 'enum-value'] = Field(alias='entityType', description='Wire value `entityType`.')
     field_id: str | None = Field(default=None, alias='fieldId', description='Wire value `fieldId`.')
@@ -1979,6 +2867,7 @@ class SourceResolveSymbolResultVariant2(WireModel):
 class SourceSetBitFieldSizeParams(WireModel):
     """Typed DTO for the `source_set_bit_field_size_params` wire shape."""
     bit_size: int = Field(alias='bitSize', description='Wire value `bitSize`.')
+    owner_type_id: str | None = Field(default=None, alias='ownerTypeId', description='Exact owning structure identity used to load one descriptor instead of searching the project type catalog.')
     symbol_id: str = Field(alias='symbolId', description='Wire value `symbolId`.')
 
 class SourceSetCommentParams(WireModel):
@@ -1989,6 +2878,7 @@ class SourceSetCommentParams(WireModel):
 
 class SourceSetEnumValueParams(WireModel):
     """Typed DTO for the `source_set_enum_value_params` wire shape."""
+    owner_type_id: str | None = Field(default=None, alias='ownerTypeId', description='Exact owning enum identity used to load one descriptor instead of searching the project type catalog.')
     symbol_id: str = Field(alias='symbolId', description='Wire value `symbolId`.')
     value: str = Field(alias='value', description='Wire value `value`.')
 
@@ -2397,6 +3287,7 @@ class TypeCreateResult(WireModel):
     entity_id: str = Field(alias='entityId', description='Wire value `entityId`.')
     impact: TypeCreateResultImpact | None = Field(default=None, alias='impact', description='Wire value `impact`.')
     invalidated_files: list[str] = Field(alias='invalidatedFiles', description='Wire value `invalidatedFiles`.')
+    publication_pending: Literal[False, True] | None = Field(default=None, alias='publicationPending', description='True when the exact generated file invalidation is queued for background publication.')
     removed_files: list[str] = Field(alias='removedFiles', description='Wire value `removedFiles`.')
     revision: int = Field(alias='revision', description='Wire value `revision`.')
     source_file: TypesGetResultItemSourceFile | None = Field(default=None, alias='sourceFile', description='Wire value `sourceFile`.')
@@ -2409,6 +3300,11 @@ class TypeCreateResultImpact(WireModel):
     affected_files: list[str] = Field(alias='affectedFiles', description='Wire value `affectedFiles`.')
     affected_function_ids: list[str] = Field(alias='affectedFunctionIds', description='Wire value `affectedFunctionIds`.')
     affected_type_ids: list[str] = Field(alias='affectedTypeIds', description='Wire value `affectedTypeIds`.')
+    has_more_affected_functions: Literal[False, True] = Field(alias='hasMoreAffectedFunctions', description='Wire value `hasMoreAffectedFunctions`.')
+    has_more_affected_types: Literal[False, True] = Field(alias='hasMoreAffectedTypes', description='Wire value `hasMoreAffectedTypes`.')
+    limit: int = Field(alias='limit', description='Maximum dependent owners requested per type/function page; the current type is included separately.')
+    next_function_cursor: None | str = Field(alias='nextFunctionCursor', description='Wire value `nextFunctionCursor`.')
+    next_type_cursor: None | str = Field(alias='nextTypeCursor', description='Wire value `nextTypeCursor`.')
     references: list[TypeGetResultDependentsItem] = Field(alias='references', description='Wire value `references`.')
     type_id: str = Field(alias='typeId', description='Wire value `typeId`.')
 
@@ -2501,6 +3397,9 @@ class TypeImpactParams(WireModel):
     """Typed DTO for the `type_impact_params` wire shape."""
     change: TypeUpdateParams | None = Field(default=None, alias='change', description='Wire value `change`.')
     expected_revision: int | None = Field(default=None, alias='expectedRevision', description='Wire value `expectedRevision`.')
+    function_cursor: str | None = Field(default=None, alias='functionCursor', description='Exclusive cursor from `nextFunctionCursor`.')
+    limit: int | None = Field(default=None, alias='limit', description='Maximum dependent identities returned per owner kind; defaults to 200, maximum 1,000.')
+    type_cursor: str | None = Field(default=None, alias='typeCursor', description='Exclusive cursor from `nextTypeCursor`.')
     type_id: str = Field(alias='typeId', description='Wire value `typeId`.')
 
 class TypeUpdateParams(WireModel):
@@ -2639,7 +3538,7 @@ class WorkspaceInitializeResultGeneration(WireModel):
     """Typed DTO for the `workspace_initialize_result_generation` wire shape."""
     completed_functions: int = Field(alias='completedFunctions', description='Function generation attempts settled by the current pass; failures are listed below.')
     errors: list[WorkspaceInitializeResultGenerationErrorsItem] = Field(alias='errors', description='Per-function native decompilation or source-generation failures.')
-    state: Literal['queued', 'partial', 'running', 'idle', 'complete'] = Field(alias='state', description='Current queue state; partial means all eligible work finished with at least one per-function failure.')
+    state: Literal['partial', 'complete', 'queued', 'running', 'idle'] = Field(alias='state', description='Current queue state; partial means all eligible work finished with at least one per-function failure.')
     total_functions: int = Field(alias='totalFunctions', description='Function artifacts scheduled by the current generation pass.')
 
 class WorkspaceInitializeResultGenerationErrorsItem(WireModel):
@@ -2891,6 +3790,106 @@ __all__ = [
     'NotificationsNextResultEventsItemVariant5ParamsEntitiesItem',
     'PcodeSnapshotTestParams',
     'PcodeSnapshotTestResult2',
+    'ProgramAnalysisBuildParams',
+    'ProgramAnalysisBuildResult',
+    'ProgramAnalysisDfgFunctionForIdParams',
+    'ProgramAnalysisDfgFunctionForIdResult',
+    'ProgramAnalysisDfgFunctionPageParams',
+    'ProgramAnalysisDfgFunctionPageResult',
+    'ProgramAnalysisDfgFunctionPageResultRowsItemVariant1',
+    'ProgramAnalysisDfgFunctionPageResultRowsItemVariant2',
+    'ProgramAnalysisDfgFunctionPageResultRowsItemVariant3',
+    'ProgramAnalysisDfgFunctionPageResultRowsItemVariant4',
+    'ProgramAnalysisDfgFunctionPageResultRowsItemVariant4RegisterCompositionVariant2',
+    'ProgramAnalysisDfgFunctionPageResultRowsItemVariant4StorageVariant2',
+    'ProgramAnalysisDfgFunctionPageResultRowsItemVariant4UsesItem',
+    'ProgramAnalysisDfgFunctionPageResultRowsItemVariant5',
+    'ProgramAnalysisDfgFunctionPageResultRowsItemVariant6',
+    'ProgramAnalysisDfgFunctionSummaryParams',
+    'ProgramAnalysisDfgFunctionSummaryResult',
+    'ProgramAnalysisDfgFunctionSummaryResultCounts',
+    'ProgramAnalysisDfgFunctionsParams',
+    'ProgramAnalysisDfgFunctionsParamsReaderPinVariant2',
+    'ProgramAnalysisDfgFunctionsResult',
+    'ProgramAnalysisDfgFunctionsResultFunctionsItem',
+    'ProgramAnalysisDfgValueFlowPageParams',
+    'ProgramAnalysisDfgValueFlowPageParamsCursor',
+    'ProgramAnalysisDfgValueFlowPageParamsRangesItem',
+    'ProgramAnalysisDfgValueFlowPageResult',
+    'ProgramAnalysisDfgValueFlowPageResultFrontiersItem',
+    'ProgramAnalysisDfgValueFlowPageResultNodesItem',
+    'ProgramAnalysisDfgValueFlowPageResultNodesItemGlobalMemoryVariant2',
+    'ProgramAnalysisDfgValueFlowPageResultTransitionsItem',
+    'ProgramAnalysisDfgValueFlowReleaseCursorParams',
+    'ProgramAnalysisDfgValueFlowReleaseCursorResult',
+    'ProgramAnalysisStatusResult',
+    'ProgramAnalysisStatusResultAttempt',
+    'ProgramAnalysisStatusResultPublished',
+    'ProgramAnalysisStatusResultPublishedBundleVariant2',
+    'ProgramAnalysisStatusResultPublishedGlobalDfgVariant2',
+    'ProgramAnalysisStatusResultPublishedGlobalDfgVariant2Coverage',
+    'ProgramAnalysisStatusResultPublishedProgramSemanticModelVariant2',
+    'ProgramSemanticsContextParams',
+    'ProgramSemanticsContextResult',
+    'ProgramSemanticsContextResultContextVariant2',
+    'ProgramSemanticsContextResultContextVariant2GuardAlternativesItem',
+    'ProgramSemanticsContextResultContextVariant2SubjectVariant2',
+    'ProgramSemanticsContextResultContextVariant2TypedPredicatesItem',
+    'ProgramSemanticsDispatchParams',
+    'ProgramSemanticsDispatchResult',
+    'ProgramSemanticsDispatchResultDispatchesItem',
+    'ProgramSemanticsDispatchResultDispatchesItemFact',
+    'ProgramSemanticsDispatchResultDispatchesItemFactCandidateFunctionsItem',
+    'ProgramSemanticsDispatchResultDispatchesItemFactCandidateFunctionsItemEntry',
+    'ProgramSemanticsDispatchResultDispatchesItemFactImageReadsItem',
+    'ProgramSemanticsDispatchResultDispatchesItemFactValueFlowItem',
+    'ProgramSemanticsExplainParams',
+    'ProgramSemanticsExplainResult',
+    'ProgramSemanticsExplainResultProofItemsItemParentVariant1',
+    'ProgramSemanticsExplainResultProofItemsItemParentVariant2',
+    'ProgramSemanticsExplainResultRelationVariant2',
+    'ProgramSemanticsFieldEvidenceParams',
+    'ProgramSemanticsFieldEvidenceParamsCursorVariant2',
+    'ProgramSemanticsFieldEvidenceResult',
+    'ProgramSemanticsFieldEvidenceResultFieldsItem',
+    'ProgramSemanticsFrontiersParams',
+    'ProgramSemanticsFrontiersResult',
+    'ProgramSemanticsFrontiersResultFrontiersItem',
+    'ProgramSemanticsFrontiersResultFrontiersItemBitRangeVariant2',
+    'ProgramSemanticsFunctionGroupsParams',
+    'ProgramSemanticsFunctionGroupsResult',
+    'ProgramSemanticsFunctionGroupsResultGroupsItem',
+    'ProgramSemanticsGroupFieldsParams',
+    'ProgramSemanticsGroupFieldsResult',
+    'ProgramSemanticsGroupFieldsResultFieldsItem',
+    'ProgramSemanticsGroupFieldsResultFieldsItemAddressTermsItem',
+    'ProgramSemanticsGroupFieldsResultFieldsItemBitMappingsItem',
+    'ProgramSemanticsGroupFieldsResultFieldsItemLogicalBitsVariant2',
+    'ProgramSemanticsGroupFieldsResultFieldsItemOperationReference',
+    'ProgramSemanticsGroupParams',
+    'ProgramSemanticsGroupRelationsParams',
+    'ProgramSemanticsGroupRelationsResult',
+    'ProgramSemanticsGroupResult',
+    'ProgramSemanticsGroupResultContributorsItem',
+    'ProgramSemanticsGroupResultGroup',
+    'ProgramSemanticsNodeViewsParams',
+    'ProgramSemanticsNodeViewsResult',
+    'ProgramSemanticsProofsParams',
+    'ProgramSemanticsProofsResult',
+    'ProgramSemanticsProofsResultProofsItem',
+    'ProgramSemanticsProofsResultProofsItemItemVariant1',
+    'ProgramSemanticsProofsResultProofsItemItemVariant2',
+    'ProgramSemanticsProofsResultProofsItemItemVariant3',
+    'ProgramSemanticsRelationsParams',
+    'ProgramSemanticsRelationsParamsAfterCursorVariant2',
+    'ProgramSemanticsRelationsResult',
+    'ProgramSemanticsRelationsResultNextCursorVariant2',
+    'ProgramSemanticsRelationsResultRelationsItem',
+    'ProgramSemanticsRelationsResultRelationsItemDestinationBitsVariant2',
+    'ProgramSemanticsRelationsResultRelationsItemSourceBitsVariant2',
+    'ProgramSemanticsTagsParams',
+    'ProgramSemanticsTagsResult',
+    'ProgramSemanticsTagsResultAssignmentsItem',
     'ProjectCreateParams',
     'ProjectMigrateParams',
     'ProjectMigrateResult',

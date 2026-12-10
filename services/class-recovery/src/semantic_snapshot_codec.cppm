@@ -643,7 +643,7 @@ inline constexpr std::size_t compact_snapshot_header_size{48U};
 /// Container encoding version; semantic table schema version remains an independent field.
 inline constexpr std::uint32_t compact_snapshot_format_version{2U};
 /// Current semantic table schema carried by compact binary snapshots.
-inline constexpr std::uint32_t compact_snapshot_schema_version{57U};
+inline constexpr std::uint32_t compact_snapshot_schema_version{58U};
 
 /// Extends one IEEE CRC-32 state with a contiguous encoded byte range.
 /// @param crc Unfinalized checksum state initialized to all one bits.
@@ -1087,6 +1087,33 @@ private:
     return std::ranges::all_of(digest, [](char character) {
                return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f');
            }) && recode::core::sha256_digest_hex(canonical_material) == digest;
+}
+
+/// Decodes an already canonical identity's SHA-256 suffix into a fixed-width collision-sort key.
+/// @param value Versioned identity label whose digest suffix has already passed canonical validation.
+/// @param prefix Expected stable identity category prefix.
+/// @param digest Output storage for the 32 digest bytes.
+/// @return True when the suffix is exactly 64 hexadecimal digits and was decoded successfully.
+[[nodiscard]] bool decode_identity_digest(std::string_view value, std::string_view prefix,
+                                          std::array<std::uint8_t, 32U>& digest) noexcept {
+    if (!value.starts_with(prefix) || value.size() != prefix.size() + digest.size() * 2U)
+        return false;
+    const auto nibble = [](const char character) noexcept -> std::optional<std::uint8_t> {
+        if (character >= '0' && character <= '9')
+            return static_cast<std::uint8_t>(character - '0');
+        if (character >= 'a' && character <= 'f')
+            return static_cast<std::uint8_t>(character - 'a' + 10);
+        return std::nullopt;
+    };
+    const auto suffix = value.substr(prefix.size());
+    for (std::size_t index = 0U; index < digest.size(); ++index) {
+        const auto high = nibble(suffix[index * 2U]);
+        const auto low = nibble(suffix[index * 2U + 1U]);
+        if (!high || !low)
+            return false;
+        digest[index] = static_cast<std::uint8_t>((*high << 4U) | *low);
+    }
+    return true;
 }
 
 /// Checks a versioned digest label whose raw source bytes are intentionally not retained in the semantic snapshot.
@@ -1582,6 +1609,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                        {"derived_image_set_content_id", model.data_manifest.derived_image_set_content_id
                             ? Json(*model.data_manifest.derived_image_set_content_id) : Json(nullptr)},
                        {"mapped_byte_count", model.data_manifest.mapped_byte_count},
+                       {"relocation_inventory_complete", model.data_manifest.relocation_inventory_complete},
                        {"all_modules_fully_covered", model.data_manifest.all_modules_fully_covered},
                        {"regions", Json::array()}, {"relocations", Json::array()}, {"modules", Json::array()}};
     for (const auto& region : cancellable_rows(model.data_manifest.regions, cancellation))
@@ -2532,7 +2560,19 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 DiagnosticCode::invalid_argument,
                 "Durable SSA widths require the v51 or newer semantic rule set and a value occurrence"));
     }
-    std::map<std::string, std::string, std::less<>> node_material_by_anchor;
+    struct NodeAnchorProbe final {
+        /// Fixed-width digest key avoids allocating a tree node and two strings per semantic occurrence.
+        std::array<std::uint8_t, 32U> digest{};
+        /// Dense row ordinal used to reacquire canonical material only for equal digests.
+        std::size_t occurrence_index{};
+    };
+    telemetry::Span node_anchor_span{"class_recovery.snapshot_codec.validate_node_anchors",
+                                     telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                     "class_recovery"};
+    node_anchor_span.attribute("class_recovery.snapshot_codec.node_anchor_rows",
+                               static_cast<std::int64_t>(model.occurrences.size()));
+    std::vector<NodeAnchorProbe> node_anchor_probes;
+    node_anchor_probes.reserve(model.occurrences.size());
     for (const auto index : cancellable_indexes(model.occurrences.size(), cancellation)) {
         const auto entry = model.occurrences.view(index);
         if (entry.function_index >= model.functions.size() || entry.occurrence_index >= model.occurrences.size())
@@ -2566,14 +2606,12 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                     std::to_underlying(SemanticIdentityStability::absolute_fallback))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic node anchor fails canonical digest validation"));
-            const auto [previous, inserted] =
-                node_material_by_anchor.emplace(entry.stable_anchor, expected_node_material);
-            if (!inserted)
-                return std::unexpected(
-                    Error::make(DiagnosticCode::invalid_argument,
-                    previous->second == expected_node_material
-                        ? "Semantic node identity directory contains a duplicate canonical anchor"
-                        : "Semantic node identity directory contains a digest collision"));
+            NodeAnchorProbe probe;
+            if (!decode_identity_digest(entry.stable_anchor, "psm-node-sha256-v1-", probe.digest))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic node anchor has a malformed digest suffix"));
+            probe.occurrence_index = index;
+            node_anchor_probes.push_back(std::move(probe));
         }
         if (index > 0U) {
             const auto previous = model.occurrences.view(index - 1U);
@@ -2583,6 +2621,37 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                     Error::make(DiagnosticCode::invalid_argument, "Semantic node index is not strictly sorted"));
         }
     }
+    node_anchor_span.attribute("class_recovery.snapshot_codec.node_anchor_digests",
+                               static_cast<std::int64_t>(node_anchor_probes.size()));
+    // Sort fixed-width digest keys instead of building an allocating std::map of every anchor and preimage.
+    // The prior map retained two strings and a tree node per occurrence, which dominated snapshot validation memory
+    // for the whole-program model. Exact row material is reacquired only for equal SHA-256 values.
+    cancellation.set_stage("validate_node_anchor_collisions");
+    cancellation.checkpoint();
+    std::ranges::sort(node_anchor_probes, [](const NodeAnchorProbe& left, const NodeAnchorProbe& right) {
+        return std::tie(left.digest, left.occurrence_index) < std::tie(right.digest, right.occurrence_index);
+    });
+    cancellation.checkpoint();
+    for (std::size_t index = 1U; index < node_anchor_probes.size(); ++index) {
+        cancellation.observe_row();
+        const auto& previous_probe = node_anchor_probes[index - 1U];
+        const auto& current_probe = node_anchor_probes[index];
+        if (previous_probe.digest != current_probe.digest)
+            continue;
+        const auto previous = model.occurrences.view(previous_probe.occurrence_index);
+        const auto current = model.occurrences.view(current_probe.occurrence_index);
+        const bool same_canonical_material =
+            model.functions[current.function_index].function_anchor ==
+                model.functions[previous.function_index].function_anchor &&
+            current.kind == previous.kind && current.canonical_identity == previous.canonical_identity;
+        return std::unexpected(Error::make(
+            DiagnosticCode::invalid_argument,
+            same_canonical_material
+                ? "Semantic node identity directory contains a duplicate canonical anchor"
+                : "Semantic node identity directory contains a digest collision"));
+    }
+    std::vector<NodeAnchorProbe>{}.swap(node_anchor_probes);
+    node_anchor_span.result("ok");
     const bool uses_implicit_entry_ports = model.rule_set_version == "program-semantic-model.rules.v52" ||
                                            model.rule_set_version == "program-semantic-model.rules.v51" ||
                                            model.rule_set_version == "program-semantic-model.rules.v50" ||
@@ -4441,6 +4510,7 @@ template <std::unsigned_integral Integer>
                nested_property == "global_dfg_content_id" || nested_property == "content_id" ||
                nested_property == "relocation_normalized_content_id" ||
                nested_property == "derived_image_set_content_id" || nested_property == "mapped_byte_count" ||
+               nested_property == "relocation_inventory_complete" ||
                nested_property == "all_modules_fully_covered";
     return true;
 }
@@ -4688,6 +4758,18 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                     model.data_manifest.derived_image_set_content_id.reset();
             }
             model.data_manifest.mapped_byte_count = data.at("mapped_byte_count").get<std::uint64_t>();
+            if (schema >= 58U) {
+                if (!data.contains("relocation_inventory_complete"))
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Schema-v58 machine-data manifests require relocation inventory completeness"));
+                model.data_manifest.relocation_inventory_complete =
+                    data.at("relocation_inventory_complete").get<bool>();
+            } else if (model.data_manifest.manifest_version >= 4U) {
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Schema-v58 machine-data facts cannot be decoded from an older snapshot"));
+            }
             model.data_manifest.all_modules_fully_covered = data.at("all_modules_fully_covered").get<bool>();
             for (const auto& row : cancellable_rows(data.at("regions"), cancellation)) {
                 SemanticMachineDataRegionIdentity region;

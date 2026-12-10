@@ -4,6 +4,52 @@ endif()
 
 set(user_filter "$ENV{GTEST_FILTER}")
 
+# Matches one concrete GoogleTest case against the supported '*', '?', ':' and '-' filter syntax.
+function(recode_gtest_filter_selects_case case_name filter_value selected_out)
+    string(FIND "${filter_value}" "-" separator_index)
+    if(separator_index EQUAL -1)
+        set(positive_filter "${filter_value}")
+        set(negative_filter "")
+    else()
+        if(separator_index EQUAL 0)
+            set(positive_filter "*")
+        else()
+            string(SUBSTRING "${filter_value}" 0 ${separator_index} positive_filter)
+        endif()
+        math(EXPR negative_start "${separator_index} + 1")
+        string(SUBSTRING "${filter_value}" ${negative_start} -1 negative_filter)
+    endif()
+    if(positive_filter STREQUAL "")
+        set(positive_filter "*")
+    endif()
+
+    set(case_selected FALSE)
+    string(REPLACE ":" ";" positive_patterns "${positive_filter}")
+    foreach(pattern IN LISTS positive_patterns)
+        string(REPLACE "." "\\." pattern_regex "${pattern}")
+        string(REPLACE "*" ".*" pattern_regex "${pattern_regex}")
+        string(REPLACE "?" "." pattern_regex "${pattern_regex}")
+        if("${case_name}" MATCHES "^${pattern_regex}$")
+            set(case_selected TRUE)
+            break()
+        endif()
+    endforeach()
+
+    if(case_selected AND NOT negative_filter STREQUAL "")
+        string(REPLACE ":" ";" negative_patterns "${negative_filter}")
+        foreach(pattern IN LISTS negative_patterns)
+            string(REPLACE "." "\\." pattern_regex "${pattern}")
+            string(REPLACE "*" ".*" pattern_regex "${pattern_regex}")
+            string(REPLACE "?" "." pattern_regex "${pattern_regex}")
+            if("${case_name}" MATCHES "^${pattern_regex}$")
+                set(case_selected FALSE)
+                break()
+            endif()
+        endforeach()
+    endif()
+    set(${selected_out} "${case_selected}" PARENT_SCOPE)
+endfunction()
+
 if(RECODE_RPC_TEST_MODE STREQUAL "shard")
     if(NOT DEFINED RECODE_RPC_TEST_SHARD_EXCLUDED_FILTER OR RECODE_RPC_TEST_SHARD_EXCLUDED_FILTER STREQUAL "")
         message(FATAL_ERROR "A shard exclusion filter is required.")
@@ -47,23 +93,15 @@ elseif(RECODE_RPC_TEST_MODE STREQUAL "single")
     endif()
 
     if(NOT user_filter STREQUAL "")
-        execute_process(
-            COMMAND "${RECODE_RPC_TEST_EXECUTABLE}" --gtest_list_tests
-            OUTPUT_VARIABLE filtered_test_list
-            RESULT_VARIABLE list_result
-        )
-        if(NOT "${list_result}" STREQUAL "0")
-            message(FATAL_ERROR "GoogleTest could not list tests for filter '${user_filter}' (exit ${list_result}).")
-        endif()
-        string(FIND "${filtered_test_list}" "${RECODE_RPC_TEST_SINGLE_FILTER}" selected_test_index)
-        if(selected_test_index EQUAL -1)
+        recode_gtest_filter_selects_case("${RECODE_RPC_TEST_SINGLE_FILTER}" "${user_filter}" selects_case)
+        if(NOT selects_case)
             message(STATUS "The active GoogleTest filter does not select ${RECODE_RPC_TEST_SINGLE_FILTER}; skipping it.")
             return()
         endif()
     endif()
 
     execute_process(
-        COMMAND "${CMAKE_COMMAND}" -E env "GTEST_FILTER=${RECODE_RPC_TEST_SINGLE_FILTER}" "${RECODE_RPC_TEST_EXECUTABLE}"
+        COMMAND "${CMAKE_COMMAND}" -E env "GTEST_FILTER=${RECODE_RPC_TEST_SINGLE_FILTER}" "${RECODE_RPC_TEST_EXECUTABLE}" --gtest_fail_if_no_test_selected
         RESULT_VARIABLE test_result
     )
 else()

@@ -2712,13 +2712,26 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << engine_state_search.stringify();
     const auto global_id = engine_state_global->at("id").string();
     EXPECT_TRUE(global_id.starts_with("Symbols:")) << global_id;
+    const auto global_mutation_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                       std::chrono::system_clock::now().time_since_epoch())
+                                                       .count();
     const auto renamed_global = reopened_service.handle(
         "source/renameSymbol", object({{"symbolId", global_id}, {"newName", "migration_engine_state"}}));
     EXPECT_EQ(renamed_global.at("entityId").string(), global_id);
+    ASSERT_FALSE(renamed_global.at("invalidatedFiles").array().empty()) << renamed_global.stringify();
+    const auto global_header_path = renamed_global.at("invalidatedFiles").array().front().string();
+    const auto global_file_layout =
+        reopened_service.handle("source/file/get", object({{"relativePath", global_header_path}}));
+    ASSERT_FALSE(global_file_layout.at("fileId").string().empty()) << global_file_layout.stringify();
     const auto typed_global = reopened_service.handle(
         "source/setSymbolType", object({{"symbolId", global_id}, {"typeId", c_exit_entry->at("dataTypeId")},
                                          {"targetKind", "global"}}));
     EXPECT_EQ(typed_global.at("entityId").string(), global_id);
+    EXPECT_TRUE(std::ranges::find(typed_global.at("invalidatedFiles").array(), global_header_path,
+                                  [](const auto& path) { return path.string(); }) !=
+                typed_global.at("invalidatedFiles").array().end()) << typed_global.stringify();
+    static_cast<void>(wait_for_source_file_regeneration(
+        reopened_service, global_file_layout.at("fileId").string(), global_mutation_requested_unix_ms));
     const auto renamed_search = reopened_service.handle(
         "search/global", object({{"query", "migration_engine_state"}, {"filter", "globals"},
                                  {"requestId", "migration-global-mutation-result"}}));
@@ -2726,17 +2739,24 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         return result.at("id").string() == global_id && result.at("name").string() == "migration_engine_state";
     })) << renamed_search.stringify();
     std::string mutated_global_headers;
-    for (const auto& entry : std::filesystem::directory_iterator(project_root / "recode" / "globals")) {
-        if (!entry.is_regular_file() || entry.path().extension() != ".h")
-            continue;
-        const auto filename = entry.path().filename().string();
-        if (filename != "default.h" && !filename.starts_with("default_"))
-            continue;
-        std::ifstream header{entry.path(), std::ios::binary};
-        ASSERT_TRUE(header.is_open()) << entry.path().string();
-        mutated_global_headers.append(std::istreambuf_iterator<char>{header},
-                                      std::istreambuf_iterator<char>{});
-    }
+    const auto global_header_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    do {
+        mutated_global_headers.clear();
+        for (const auto& entry : std::filesystem::directory_iterator(project_root / "recode" / "globals")) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".h")
+                continue;
+            const auto filename = entry.path().filename().string();
+            if (filename != "default.h" && !filename.starts_with("default_"))
+                continue;
+            std::ifstream header{entry.path(), std::ios::binary};
+            ASSERT_TRUE(header.is_open()) << entry.path().string();
+            mutated_global_headers.append(std::istreambuf_iterator<char>{header},
+                                          std::istreambuf_iterator<char>{});
+        }
+        if (mutated_global_headers.find("inline bool migration_engine_state{};") != std::string::npos)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    } while (std::chrono::steady_clock::now() < global_header_deadline);
     EXPECT_NE(mutated_global_headers.find("inline bool migration_engine_state{};"), std::string::npos)
         << mutated_global_headers;
 

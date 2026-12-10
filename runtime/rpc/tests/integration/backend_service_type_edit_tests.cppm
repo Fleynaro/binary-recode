@@ -666,7 +666,8 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
 
     const auto previous_function_source_run_id = latest_function_source_run_id(function_id);
     const auto renamed = service().handle("source/renameSymbol",
-                                          object({{"symbolId", "field.rpc.damage.ped.18"}, {"newName", "index"}}));
+                                          object({{"symbolId", "field.rpc.damage.ped.18"},
+                                                  {"ownerTypeId", "type.rpc.damage.ped"}, {"newName", "index"}}));
     EXPECT_EQ(renamed.at("entityId").string(), "field.rpc.damage.ped.18");
     static_cast<void>(wait_for_function_source_task_after(function_id, previous_function_source_run_id));
     const auto renamed_source = read_source();

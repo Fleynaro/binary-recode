@@ -435,6 +435,8 @@ struct FunctionWorkPcodeProjection final {
     bool volatile_access{};
     /// True when the source identifies this operation as atomic.
     bool atomic_access{};
+    /// True when exact SSA storage equality allowed duplicate Low P-code descriptors to be omitted.
+    bool storage_operands_elided{};
     // Global DFG retains provider sequence/operand annotations. The semantic projection uses the canonical
     // operation ordinal and exact storage operands, so these non-semantic annotations are not copied here.
 };
@@ -618,6 +620,22 @@ struct FunctionWorkLocalInputRead final {
 static_assert(sizeof(FunctionWorkLocalInputRead) < sizeof(GlobalDfgLocalInputRead),
               "The semantic handoff should omit local-input provenance fields it does not consume.");
 
+/// Retains only CFG coordinates consumed by Class Recovery, with memberships borrowed from graph-owned PMR arenas.
+/// Global DFG remains the canonical owner of predecessor/successor identities and full block instruction lists.
+struct FunctionWorkBlock final {
+    /// Stable function-local identity assigned in address order.
+    GlobalDfgId id{};
+    /// One or two function-relative machine offsets needed for identity and entry reachability.
+    std::span<const std::uint64_t> instruction_offsets;
+    /// Ordered operation membership, normally reduced to the final operation after exact validation.
+    std::span<const GlobalDfgId> operations;
+    /// Whether a back edge targets this block.
+    bool is_loop_header{};
+};
+
+static_assert(sizeof(FunctionWorkBlock) < sizeof(GlobalDfgBlock),
+              "Detached CFG rows must not retain Global DFG's four vector headers.");
+
 /// Stores only semantic value fields consumed by Class Recovery; adjacency lists borrow from projection-owned arenas.
 /// Reverse uses are deliberately omitted because the projection derives consumers from operation inputs.
 struct FunctionWorkValue final {
@@ -683,7 +701,17 @@ static_assert(sizeof(FunctionWorkMemoryAccess) < sizeof(GlobalDfgMemoryAccess),
 /// that are intentionally absent from this detached build projection.
 struct FunctionWorkGraphProjection final {
     /// Projection spans borrow its flat arenas, so graph rows are single-owner immutable containers.
-    FunctionWorkGraphProjection() = default;
+    explicit FunctionWorkGraphProjection(
+        std::pmr::memory_resource* scratch_resource = std::pmr::get_default_resource())
+        : blocks{scratch_resource}, block_instruction_offsets{scratch_resource},
+          block_operation_ids{scratch_resource}, cfg_edges{scratch_resource}, operation_input_ids{scratch_resource},
+          operation_pcode_input_storage{scratch_resource}, operation_pcode_input_ranges{scratch_resource},
+          operation_pcode_output_storage{scratch_resource}, operations{scratch_resource}, value_input_ids{scratch_resource},
+          value_input_ranges{scratch_resource}, value_phi_incoming_edge_ids{scratch_resource},
+          value_phi_edge_ranges{scratch_resource}, value_register_compositions{scratch_resource},
+          value_call_sites{scratch_resource}, values{scratch_resource}, memory_access_predecessor_ids{scratch_resource},
+          memory_accesses{scratch_resource}, call_boundaries{scratch_resource}, call_entry_proofs{scratch_resource},
+          local_input_reads{scratch_resource}, block_operation_guards{scratch_resource} {}
     FunctionWorkGraphProjection(const FunctionWorkGraphProjection&) = delete;
     FunctionWorkGraphProjection& operator=(const FunctionWorkGraphProjection&) = delete;
     FunctionWorkGraphProjection(FunctionWorkGraphProjection&&) = delete;
@@ -699,49 +727,53 @@ struct FunctionWorkGraphProjection final {
     std::uint32_t schema_version{};
     /// Compact digest and range directory for the source instruction bytes used by this graph.
     GlobalDfgSourceBodyManifest source_body_manifest;
-    /// Address-ordered immutable local blocks.
-    std::vector<GlobalDfgBlock> blocks;
+    /// Address-ordered detached block rows with no nested owning containers.
+    std::pmr::vector<FunctionWorkBlock> blocks;
+    /// Flat arena backing the retained function-relative instruction-coordinate spans in `blocks`.
+    std::pmr::vector<std::uint64_t> block_instruction_offsets;
+    /// Flat arena backing the retained operation-membership spans in `blocks`.
+    std::pmr::vector<GlobalDfgId> block_operation_ids;
     /// Individually identified CFG edge occurrences.
-    std::vector<GlobalDfgCfgEdge> cfg_edges;
+    std::pmr::vector<GlobalDfgCfgEdge> cfg_edges;
     /// Flat storage arena for all operation SSA inputs; operation rows borrow exact subranges.
-    std::vector<GlobalDfgId> operation_input_ids;
+    std::pmr::vector<GlobalDfgId> operation_input_ids;
     /// Flat storage arena for retained nonredundant Low P-code operand descriptors.
-    std::vector<StorageLocation> operation_pcode_input_storage;
+    std::pmr::vector<StorageLocation> operation_pcode_input_storage;
     /// Sparse span directory for operations that retain nonredundant P-code input storage.
-    std::vector<std::span<const StorageLocation>> operation_pcode_input_ranges;
+    std::pmr::vector<std::span<const StorageLocation>> operation_pcode_input_ranges;
     /// Sparse output descriptors; SSA-redundant outputs consume no per-operation address-space object.
-    std::vector<StorageLocation> operation_pcode_output_storage;
+    std::pmr::vector<StorageLocation> operation_pcode_output_storage;
     /// Compact Low P-code operations in deterministic instruction and ordinal order.
-    std::vector<FunctionWorkOperation> operations;
+    std::pmr::vector<FunctionWorkOperation> operations;
     /// Flat storage arena for PHI/register-composition source IDs.
-    std::vector<GlobalDfgId> value_input_ids;
+    std::pmr::vector<GlobalDfgId> value_input_ids;
     /// Sparse nonempty ordered input ranges; empty value rows retain only a null pointer.
-    std::vector<std::span<const GlobalDfgId>> value_input_ranges;
+    std::pmr::vector<std::span<const GlobalDfgId>> value_input_ranges;
     /// Flat storage arena for PHI predecessor edge IDs.
-    std::vector<GlobalDfgId> value_phi_incoming_edge_ids;
+    std::pmr::vector<GlobalDfgId> value_phi_incoming_edge_ids;
     /// Sparse nonempty PHI-edge ranges; values without incoming edges retain only a null pointer.
-    std::vector<std::span<const GlobalDfgId>> value_phi_edge_ranges;
+    std::pmr::vector<std::span<const GlobalDfgId>> value_phi_edge_ranges;
     /// Sparse register-write composition descriptors referenced by detached value rows.
-    std::vector<GlobalDfgRegisterComposition> value_register_compositions;
+    std::pmr::vector<GlobalDfgRegisterComposition> value_register_compositions;
     /// Fallback call-site strings for malformed detached values that have no matching boundary row.
     /// Normal call effects borrow the identical identity string directly from `call_boundaries`.
-    std::vector<GlobalDfgCallSiteId> value_call_sites;
+    std::pmr::vector<GlobalDfgCallSiteId> value_call_sites;
     /// Constants, sparse local entries, SSA definitions, PHIs, and call effects in compact rows.
-    std::vector<FunctionWorkValue> values;
+    std::pmr::vector<FunctionWorkValue> values;
     /// Flat storage arena for ordered memory-access predecessor IDs.
-    std::vector<GlobalDfgId> memory_access_predecessor_ids;
+    std::pmr::vector<GlobalDfgId> memory_access_predecessor_ids;
     /// LOAD and STORE facts plus conservative memory-order relations.
-    std::vector<FunctionWorkMemoryAccess> memory_accesses;
+    std::pmr::vector<FunctionWorkMemoryAccess> memory_accesses;
     /// Call boundary rows retained regardless of target availability.
-    std::vector<GlobalDfgCallBoundary> call_boundaries;
+    std::pmr::vector<GlobalDfgCallBoundary> call_boundaries;
     /// Per-call exact entry-only proof retained after temporary CFG block rows are released.
-    std::vector<FunctionWorkCallEntryProof> call_entry_proofs;
+    std::pmr::vector<FunctionWorkCallEntryProof> call_entry_proofs;
     /// Actual machine-backed entry reads by storage slice.
-    std::vector<FunctionWorkLocalInputRead> local_input_reads;
+    std::pmr::vector<FunctionWorkLocalInputRead> local_input_reads;
     /// Data byte order captured from the provider; absent layout keeps partial byte-to-bit projections unresolved.
     std::optional<bool> memory_big_endian;
     /// One identical local path condition per nonempty block when the source proves guards are block-invariant.
-    std::vector<std::optional<GlobalDfgGuardResult>> block_operation_guards;
+    std::pmr::vector<std::optional<GlobalDfgGuardResult>> block_operation_guards;
     /// True when `block_operation_guards` replaces the source's per-operation guard map.
     bool operation_guards_compacted{};
     /// Per-operation fallback for graphs whose guard rows are not safely uniform within each block.
@@ -835,6 +867,40 @@ template <typename Graph, typename Operation>
         return operation.instruction_address;
 }
 
+/// Reconstructs a detached block's instruction address without storing the function address space per block.
+/// @param graph Graph or detached projection that owns the block.
+/// @param block Block row whose retained instruction coordinate is requested.
+/// @param index Zero-based retained instruction position.
+/// @return The exact source address, using the owning function's validated address space for compact rows.
+template <typename Graph, typename Block>
+[[nodiscard]] Address graph_block_instruction_address(const Graph& graph, const Block& block, std::size_t index) {
+    if constexpr (requires { block.instruction_offsets; })
+        return Address{graph.function.entry.space, block.instruction_offsets[index]};
+    else
+        return block.instructions[index];
+}
+
+/// Tests block membership for both canonical addresses and compact function-relative detached offsets.
+template <typename Graph, typename Block>
+[[nodiscard]] bool graph_block_contains_instruction(const Graph& graph, const Block& block,
+                                                     const Address& instruction) {
+    if constexpr (requires { block.instruction_offsets; }) {
+        return instruction.space == graph.function.entry.space &&
+               std::ranges::find(block.instruction_offsets, instruction.offset) != block.instruction_offsets.end();
+    } else {
+        return std::ranges::find(block.instructions, instruction) != block.instructions.end();
+    }
+}
+
+/// Returns the retained machine-coordinate count without depending on the graph's backing representation.
+template <typename Block>
+[[nodiscard]] std::size_t graph_block_instruction_count(const Block& block) noexcept {
+    if constexpr (requires { block.instruction_offsets; })
+        return block.instruction_offsets.size();
+    else
+        return block.instructions.size();
+}
+
 static_assert(sizeof(Address) > sizeof(std::uint64_t),
               "The compact operation-address projection requires a distinct address-space payload.");
 
@@ -843,10 +909,8 @@ static_assert(sizeof(FunctionWorkGraphProjection) < sizeof(GlobalDfgLocalGraph),
 
 /// Holds compact machine facts between Class Recovery stages without pinning a Global DFG body.
 struct FunctionWork final {
-    /// Detached private projection; its consumed CFG block vectors are released after lifetime epochs are built.
-    std::shared_ptr<FunctionWorkGraphProjection> graph;
-    /// Parallel operation flags identify projections whose exact P-code storage operands are recoverable from SSA.
-    std::vector<std::uint8_t> pcode_storage_elided_by_operation;
+    /// Detached private projection; consumed CFG block references are cleared after lifetime epochs are built.
+    std::unique_ptr<FunctionWorkGraphProjection> graph;
     /// True when canonical operation order exactly matches every source block membership list.
     bool block_operation_membership_compacted{};
     /// Dense position assigned after deterministic function ordering.
@@ -884,6 +948,10 @@ struct FunctionWork final {
     /// True when this function reused an earlier exact machine-effect profile in the build-local interner.
     bool effect_profile_reused{};
 };
+
+static_assert(!std::is_copy_constructible_v<FunctionWork> &&
+                  std::same_as<decltype(FunctionWork::graph), std::unique_ptr<FunctionWorkGraphProjection>>,
+              "Each detached graph projection must have exactly one owning FunctionWork row.");
 
 /// Resolves the effective ABI contract from a compact work owner or its still-uncompacted graph fallback.
 /// @param work Function analysis owner whose early-interned profile is preferred.
@@ -969,6 +1037,11 @@ template <typename Graph>
 /// @return Borrowed storage from the original descriptor or equivalent SSA value, when available.
 [[nodiscard]] FunctionWorkOptionalStorage storage_view(const StorageLocation& storage) noexcept {
     return FunctionWorkOptionalStorage{std::addressof(storage.space), storage.offset, storage.size};
+}
+
+/// Preserves an already interned storage view without expanding it into an owning address-space string.
+[[nodiscard]] FunctionWorkOptionalStorage storage_view(const FunctionWorkOptionalStorage& storage) noexcept {
+    return storage;
 }
 
 /// Adapts owning graph storage to the same non-owning range view used by detached value rows.
@@ -1425,7 +1498,7 @@ function_work_graph_compaction_plan(const GlobalDfgLocalGraph& source, std::vect
 /// membership as a conservative compatibility fallback. Canonical operations, forward value inputs, memory facts, and required CFG
 /// facts remain available to their consuming stages. When each Low P-code input/output storage slice is proven equal
 /// to its associated SSA value storage, the detached operation omits that duplicate descriptor and retains a compact
-/// per-operation flag so identity and guard logic can read the exact equivalent from SSA. Unmatched/malformed rows
+/// flag in its P-code descriptor so identity and guard logic can read the exact equivalent from SSA. Unmatched/malformed rows
 /// keep their original P-code storage descriptors. Identical per-operation guard rows are collapsed to one immutable
 /// representative per nonempty block after the compaction verifier proves exact equality; other rows use the map
 /// fallback. The reverse value-use lists are a Global DFG traversal index;
@@ -1434,55 +1507,90 @@ function_work_graph_compaction_plan(const GlobalDfgLocalGraph& source, std::vect
 /// @param source Revision-pinned immutable graph body leased from Global DFG during the inventory handoff.
 /// @param compact_block_operations Whether exact canonical block membership was verified before the copy.
 /// @param compact_operation_guards Whether exact within-block guard equality was verified before the copy.
-/// @param pcode_storage_elided_by_operation Output flags aligned with projected operations.
+/// @param pcode_storage_elision_scratch Reusable per-function flags; this buffer does not outlive graph handoff.
 /// @param call_site_projection_stats Aggregate counts and lower-bound byte savings for call-effect identity reuse.
 /// @return Private Class Recovery projection with no ownership edge back to the Global DFG body.
 /// @sideeffects Allocates a detached projection and leaves the leased source body unchanged.
-[[nodiscard]] std::shared_ptr<FunctionWorkGraphProjection> make_function_work_graph_projection(
+[[nodiscard]] std::unique_ptr<FunctionWorkGraphProjection> make_function_work_graph_projection(
     const GlobalDfgLocalGraph& source, bool compact_block_operations, bool compact_operation_guards,
-    std::vector<std::uint8_t>& pcode_storage_elided_by_operation,
-    FunctionWorkStorageSpacePool& storage_space_pool,
-    FunctionWorkCallSiteProjectionStats& call_site_projection_stats) {
-    auto projection = std::make_shared<FunctionWorkGraphProjection>();
+    std::vector<std::uint8_t>& pcode_storage_elision_scratch, FunctionWorkStorageSpacePool& storage_space_pool,
+    FunctionWorkCallSiteProjectionStats& call_site_projection_stats,
+    std::pmr::memory_resource* scratch_resource) {
+    auto projection = std::make_unique<FunctionWorkGraphProjection>(scratch_resource);
     projection->function = source.function;
     projection->storage_space_pool = std::addressof(storage_space_pool);
     projection->graph_version = source.graph_version;
     projection->schema_version = source.schema_version;
     projection->source_body_manifest = source.source_body_manifest;
     // Class Recovery only consults the block head for durable identities and membership of the function entry for
-    // lifetime reachability. Retaining other instruction addresses and block-local edge IDs would duplicate facts.
-    projection->blocks.reserve(source.blocks.size());
+    // lifetime reachability. Flatten the retained coordinates so every block avoids four nested vector objects and
+    // its per-block heap allocations; the spans stay stable because both arenas reserve their exact total first.
+    const auto retained_instruction_count = [&](const GlobalDfgBlock& block) {
+        if (block.instructions.empty())
+            return std::size_t{};
+        const auto entry_instruction = std::ranges::find(block.instructions, source.function.entry);
+        const bool entry_is_distinct = entry_instruction != block.instructions.end() &&
+                                       *entry_instruction != block.instructions.front();
+        return entry_is_distinct ? std::size_t{2U} : std::size_t{1U};
+    };
+    std::size_t total_block_instruction_count{};
+    std::size_t total_block_operation_count{};
     for (const auto& source_block : source.blocks) {
-        GlobalDfgBlock block;
-        block.id = source_block.id;
+        const auto instruction_count = retained_instruction_count(source_block);
+        const auto operation_count = compact_block_operations
+                                         ? static_cast<std::size_t>(!source_block.operations.empty())
+                                         : source_block.operations.size();
+        if (instruction_count > std::numeric_limits<std::size_t>::max() - total_block_instruction_count ||
+            operation_count > std::numeric_limits<std::size_t>::max() - total_block_operation_count)
+            throw std::length_error("The detached CFG coordinate arenas exceed addressable memory.");
+        total_block_instruction_count += instruction_count;
+        total_block_operation_count += operation_count;
+    }
+    projection->blocks.reserve(source.blocks.size());
+    projection->block_instruction_offsets.reserve(total_block_instruction_count);
+    projection->block_operation_ids.reserve(total_block_operation_count);
+    for (const auto& source_block : source.blocks) {
+        const auto instruction_begin = projection->block_instruction_offsets.size();
         if (!source_block.instructions.empty()) {
+            const auto append_instruction_offset = [&](const Address& instruction) {
+                if (instruction.space != source.function.entry.space)
+                    throw std::logic_error("A detached CFG instruction escaped its function address space.");
+                projection->block_instruction_offsets.push_back(instruction.offset);
+            };
+            append_instruction_offset(source_block.instructions.front());
             const auto entry_instruction = std::ranges::find(source_block.instructions, source.function.entry);
-            const bool entry_is_distinct = entry_instruction != source_block.instructions.end() &&
-                                           *entry_instruction != source_block.instructions.front();
-            block.instructions.reserve(entry_is_distinct ? 2U : 1U);
-            block.instructions.push_back(source_block.instructions.front());
-            if (entry_is_distinct)
-                block.instructions.push_back(*entry_instruction);
+            if (entry_instruction != source_block.instructions.end() &&
+                *entry_instruction != source_block.instructions.front())
+                append_instruction_offset(*entry_instruction);
         }
+        const auto operation_begin = projection->block_operation_ids.size();
         if (compact_block_operations) {
             if (!source_block.operations.empty())
-                block.operations.push_back(source_block.operations.back());
+                projection->block_operation_ids.push_back(source_block.operations.back());
         } else {
-            block.operations = source_block.operations;
+            projection->block_operation_ids.insert(projection->block_operation_ids.end(),
+                                                   source_block.operations.begin(),
+                                                   source_block.operations.end());
         }
+        FunctionWorkBlock block;
+        block.id = source_block.id;
+        block.instruction_offsets = std::span<const std::uint64_t>{projection->block_instruction_offsets}.subspan(
+            instruction_begin, projection->block_instruction_offsets.size() - instruction_begin);
+        block.operations = std::span<const GlobalDfgId>{projection->block_operation_ids}.subspan(
+            operation_begin, projection->block_operation_ids.size() - operation_begin);
         block.is_loop_header = source_block.is_loop_header;
-        projection->blocks.push_back(std::move(block));
+        projection->blocks.push_back(block);
     }
-    projection->cfg_edges = source.cfg_edges;
-    pcode_storage_elided_by_operation.clear();
-    pcode_storage_elided_by_operation.reserve(source.operations.size());
+    projection->cfg_edges.assign(source.cfg_edges.begin(), source.cfg_edges.end());
+    pcode_storage_elision_scratch.clear();
+    pcode_storage_elision_scratch.reserve(source.operations.size());
     std::size_t total_operation_input_count{};
     std::size_t total_pcode_input_count{};
     std::size_t total_pcode_output_count{};
     std::size_t total_pcode_input_range_count{};
     for (const auto& source_operation : source.operations) {
         const bool storage_elided = pcode_storage_is_ssa_redundant(source, source_operation);
-        pcode_storage_elided_by_operation.push_back(storage_elided ? 1U : 0U);
+        pcode_storage_elision_scratch.push_back(storage_elided ? 1U : 0U);
         const auto maximum_size = std::numeric_limits<std::size_t>::max();
         if (source_operation.inputs.size() > maximum_size - total_operation_input_count)
             throw std::length_error("The detached operation-input arena exceeds addressable memory.");
@@ -1515,7 +1623,7 @@ function_work_graph_compaction_plan(const GlobalDfgLocalGraph& source, std::vect
         if (source_operation.instruction_address.space != source.function.entry.space)
             throw std::logic_error(
                 "A Global DFG operation escaped its owning function's validated instruction address space.");
-        const bool storage_elided = pcode_storage_elided_by_operation[operation_index] != 0U;
+        const bool storage_elided = pcode_storage_elision_scratch[operation_index] != 0U;
         const auto operation_input_begin = projection->operation_input_ids.size();
         projection->operation_input_ids.insert(projection->operation_input_ids.end(),
                                                source_operation.inputs.begin(), source_operation.inputs.end());
@@ -1537,6 +1645,7 @@ function_work_graph_compaction_plan(const GlobalDfgLocalGraph& source, std::vect
         operation.memory_access = source_operation.memory_access;
         operation.synthetic = source_operation.synthetic;
         operation.low_pcode.opcode = source_operation.low_pcode.opcode;
+        operation.low_pcode.storage_operands_elided = storage_elided;
         if (!storage_elided && source_operation.low_pcode.output) {
             operation.low_pcode.output_storage_index =
                 static_cast<std::uint32_t>(projection->operation_pcode_output_storage.size());
@@ -1560,7 +1669,7 @@ function_work_graph_compaction_plan(const GlobalDfgLocalGraph& source, std::vect
     // Each detached boundary owns the call-site string once. Call-effect values below borrow that exact stable
     // string, avoiding one heap-owning copy for every register clobber produced by the same call. Reuse Global DFG's
     // already-built call-site index instead of allocating a second function-sized identity map during handoff.
-    projection->call_boundaries = source.call_boundaries;
+    projection->call_boundaries.assign(source.call_boundaries.begin(), source.call_boundaries.end());
     const auto detached_call_boundary_index = [&](const GlobalDfgCallSiteId& identity)
         -> std::optional<std::size_t> {
         const auto boundary = source.call_site_index.find(identity);
@@ -1738,7 +1847,7 @@ function_work_graph_compaction_plan(const GlobalDfgLocalGraph& source, std::vect
             projection->block_operation_guards[block_index] = representative->second;
         }
         if (!projection->operation_guards_compacted)
-            std::vector<std::optional<GlobalDfgGuardResult>>{}.swap(projection->block_operation_guards);
+            projection->block_operation_guards.clear();
     }
     if (!projection->operation_guards_compacted)
         projection->operation_guards = source.operation_guards;
@@ -1765,6 +1874,8 @@ struct FunctionWorkGraphProjectionPayloadBreakdown final {
     std::uint64_t call_and_local_input_bytes{};
     /// ABI/effect profile rows plus operation-guard map payload.
     std::uint64_t profile_and_guard_bytes{};
+    /// Shared typed guard-route vectors pinned by copied guard rows; a subset of `profile_and_guard_bytes`.
+    std::uint64_t typed_guard_payload_bytes{};
     /// Copied address-space, identity, guard, and profile string contents.
     std::uint64_t string_payload_bytes{};
 };
@@ -1774,7 +1885,8 @@ struct FunctionWorkGraphProjectionPayloadBreakdown final {
 /// canonical source call-site index borrows the detached boundary string and is not charged a duplicate string row;
 /// unmatched malformed identities remain charged as fallback copies. ABI/effect profile payload is counted once per source function even though the actual
 /// handoff interns equal profiles into shared owners; this avoids allocating or hashing profiles before the byte-budget
-/// decision. The estimate excludes allocator slack and shared typed-guard payloads.
+/// decision. Typed guard-route vectors are charged per retained guard row, conservatively allowing for duplicated
+/// shared pointers without allocating a deduplication index. The estimate excludes allocator slack.
 /// @param source Revision-pinned source graph whose retained fields are projected into Class Recovery staging.
 /// @param compact_block_operations Whether block membership is reduced to the verified final-operation anchor.
 /// @param compact_operation_guards Whether uniform guard rows are retained once per nonempty block.
@@ -1844,7 +1956,7 @@ struct FunctionWorkGraphProjectionPayloadBreakdown final {
     }
     if (breakdown)
         active_component = &breakdown->control_flow_bytes;
-    add_elements(source.blocks.size(), sizeof(GlobalDfgBlock));
+    add_elements(source.blocks.size(), sizeof(FunctionWorkBlock));
     for (const auto& block : source.blocks) {
         std::size_t retained_instruction_count{};
         if (!block.instructions.empty()) {
@@ -1852,15 +1964,7 @@ struct FunctionWorkGraphProjectionPayloadBreakdown final {
             const bool distinct_entry = entry != block.instructions.end() && *entry != block.instructions.front();
             retained_instruction_count = distinct_entry ? 2U : 1U;
         }
-        add_elements(retained_instruction_count, sizeof(Address));
-        if (!block.instructions.empty()) {
-            add_address(block.instructions.front());
-            if (retained_instruction_count == 2U) {
-                const auto entry = std::ranges::find(block.instructions, source.function.entry);
-                if (entry != block.instructions.end())
-                    add_address(*entry);
-            }
-        }
+        add_elements(retained_instruction_count, sizeof(std::uint64_t));
         add_elements(compact_block_operations ? static_cast<std::size_t>(!block.operations.empty())
                                               : block.operations.size(),
                      sizeof(GlobalDfgId));
@@ -1976,6 +2080,33 @@ struct FunctionWorkGraphProjectionPayloadBreakdown final {
         add_vector(source.calling_convention_profile->callee_preserved_registers);
         for (const auto& storage : source.calling_convention_profile->callee_preserved_registers)
             add_storage(storage);
+    }
+    // A copied guard keeps its immutable typed-route owner alive even if the Global DFG graph body is evicted.
+    // Charge those shared vectors as retained residency. Compact mode has one guard per nonempty block; the fallback
+    // charges each map row, which is deliberately conservative if several rows share the same route owner.
+    const auto account_typed_guard_payload = [&](const GlobalDfgGuardResult& guard) {
+        if (!guard.typed_alternatives)
+            return;
+        const auto before = estimate;
+        add_elements(guard.typed_alternatives->capacity(), sizeof(GlobalDfgGuardAlternative));
+        for (const auto& alternative : *guard.typed_alternatives)
+            add_elements(alternative.atoms.capacity(), sizeof(GlobalDfgGuardAtom));
+        if (breakdown)
+            add_saturated(breakdown->typed_guard_payload_bytes, estimate - before);
+    };
+    if (compact_operation_guards) {
+        for (const auto& block : source.blocks) {
+            if (block.operations.empty())
+                continue;
+            const auto guard = source.operation_guards.find(block.operations.front());
+            if (guard != source.operation_guards.end())
+                account_typed_guard_payload(guard->second);
+        }
+    } else {
+        for (const auto& [operation_id, guard] : source.operation_guards) {
+            (void)operation_id;
+            account_typed_guard_payload(guard);
+        }
     }
     if (compact_operation_guards) {
         add_elements(source.blocks.size(), sizeof(std::optional<GlobalDfgGuardResult>));
@@ -3593,6 +3724,9 @@ void append_machine_data_relocation_identity(StableIdentityAccumulator& identity
         identity.integer(module.identity_is_module_relative ? 1U : 0U);
     }
     identity.integer(manifest.all_modules_fully_covered ? 1U : 0U);
+    // Keep exhaustive version-three test identities stable; an incomplete relocation inventory gets its own digest.
+    if (!manifest.relocation_inventory_complete)
+        identity.integer(0U);
     const auto prefix = relocation_normalized ? "psm-source-data-normalized-sha256-v1-"
                                               : "psm-source-data-exact-sha256-v1-";
     return std::string{prefix} + identity.finish();
@@ -3606,10 +3740,11 @@ void append_machine_data_relocation_identity(StableIdentityAccumulator& identity
 [[nodiscard]] SemanticProgramDataManifest
 make_semantic_program_data_manifest(GlobalDfgMachineDataManifest source, const SemanticProgramSourceManifest& source_manifest) {
     SemanticProgramDataManifest manifest;
-    manifest.manifest_version = 3U;
+    manifest.manifest_version = 4U;
     manifest.snapshot_version = source.snapshot_version;
     manifest.global_dfg_content_id = std::move(source.content_id);
     manifest.mapped_byte_count = source.mapped_byte_count;
+    manifest.relocation_inventory_complete = source.relocation_inventory_complete;
     std::vector<SemanticMachineDataRegionIdentity> regions;
     std::vector<SemanticMachineDataRelocationIdentity> relocations;
     std::vector<SemanticModuleDataIdentity> modules;
@@ -3746,6 +3881,9 @@ make_semantic_program_data_manifest(GlobalDfgMachineDataManifest source, const S
             !relocation.target_module_identity)
             module.identity_is_module_relative = false;
     }
+    if (!source.relocation_inventory_complete)
+        for (auto& module : modules)
+            module.identity_is_module_relative = false;
 
     for (std::size_t module_index = 0U; module_index < modules.size(); ++module_index) {
         auto& module = modules[module_index];
@@ -3774,14 +3912,16 @@ make_semantic_program_data_manifest(GlobalDfgMachineDataManifest source, const S
             for (auto row_index = relocation_range.begin; row_index < relocation_range.end; ++row_index)
                 append_machine_data_relocation_identity(module_identity, relocations[row_index]);
         }
-        module.relocation_normalized_content_id =
-            "psm-derived-module-image-sha256-v1-" + module_identity.finish();
+        if (source.relocation_inventory_complete)
+            module.relocation_normalized_content_id =
+                "psm-derived-module-image-sha256-v1-" + module_identity.finish();
     }
     manifest.all_modules_fully_covered = !modules.empty() &&
         std::ranges::all_of(modules, [](const SemanticModuleDataIdentity& module) {
             return module.complete_image_coverage;
         });
-    const bool stable_complete_image_set = source_manifest.module_mapping_is_complete &&
+    const bool stable_complete_image_set = source.relocation_inventory_complete &&
+        source_manifest.module_mapping_is_complete &&
         source_manifest.target_architecture_identity &&
         manifest.all_modules_fully_covered &&
         std::ranges::all_of(modules, [](const SemanticModuleDataIdentity& module) {
@@ -4742,8 +4882,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
     const bool has_use_observation_contract = has_abstract_memory_contract ||
         model.rule_set_version == "program-semantic-model.rules.v16";
     const bool has_source_data_manifest = model.data_manifest.manifest_version >= 1U &&
-                                          model.data_manifest.manifest_version <= 3U;
-    const bool has_derived_image_set_identity = model.data_manifest.manifest_version == 3U;
+                                          model.data_manifest.manifest_version <= 4U;
+    const bool has_derived_image_set_identity = model.data_manifest.manifest_version >= 3U;
     const bool has_relation_support_bundles =
         std::ranges::any_of(model.relations.views(), [](const SemanticRelationFactView& relation) {
             return !relation.support_bundle_rows.empty();
@@ -4883,6 +5023,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
             identity.integer(module.identity_is_module_relative ? 1U : 0U);
         }
         identity.integer(model.data_manifest.all_modules_fully_covered ? 1U : 0U);
+        if (!model.data_manifest.relocation_inventory_complete)
+            identity.integer(0U);
         if (has_derived_image_set_identity) {
             identity.integer(model.data_manifest.derived_image_set_content_id.has_value() ? 1U : 0U);
             if (model.data_manifest.derived_image_set_content_id)
@@ -6186,10 +6328,11 @@ void append_graph_storage(std::string& destination, const FunctionWorkOptionalSt
 template <typename Graph>
 [[nodiscard]] bool graph_contains_block_entry(const Graph& graph, const Address& target) {
     const auto candidate = std::ranges::lower_bound(
-        graph.blocks, target, std::ranges::less{}, [](const GlobalDfgBlock& block) -> const Address& {
-            return block.instructions.front();
+        graph.blocks, target, std::ranges::less{}, [&graph](const auto& block) -> Address {
+            return graph_block_instruction_address(graph, block, 0U);
         });
-    return candidate != graph.blocks.end() && candidate->instructions.front() == target;
+    return candidate != graph.blocks.end() &&
+           graph_block_instruction_address(graph, *candidate, 0U) == target;
 }
 
 /// Recognizes direct conditional and unconditional branch operands as candidates for owner-relative encoding.
@@ -6316,11 +6459,12 @@ template <typename Graph>
 [[nodiscard]] std::pair<DurableNodeIdentityMaterial, SemanticIdentityStability>
 make_operation_identity(std::string_view function_anchor, const Graph& graph,
     const FunctionWorkOperation& operation, const SemanticProgramSourceManifest& source_manifest,
-    std::span<const UniqueStorageSlot> unique_slots, bool pcode_storage_elided = false) {
+    std::span<const UniqueStorageSlot> unique_slots) {
     std::string node_material{"operation"};
     const bool relative_address = append_relocatable_address(
         node_material, graph_operation_instruction_address(graph, operation), graph.function, source_manifest);
     bool address_operands_relocatable = true;
+    const bool pcode_storage_elided = operation.low_pcode.storage_operands_elided;
     const auto input_count = pcode_storage_elided
                                  ? operation.inputs.size()
                                  : graph_pcode_input_storage_range(graph, operation).size();
@@ -6365,8 +6509,7 @@ template <typename Graph, typename Value>
     const SemanticNodeIndexTable& node_index_by_occurrence,
     const DenseGlobalDfgOccurrenceIndex& operation_occurrences,
     const SemanticProgramSourceManifest& source_manifest,
-    std::span<const UniqueStorageSlot> unique_slots,
-    std::span<const std::uint8_t> pcode_storage_elided_by_operation = {}) {
+    std::span<const UniqueStorageSlot> unique_slots) {
     std::string node_material{"value"};
     append_integer(node_material, std::to_underlying(value.kind));
     if (value.defining_operation) {
@@ -6402,8 +6545,7 @@ template <typename Graph, typename Value>
         std::string address_space;
         for (std::size_t operation_index = 0U; operation_index < graph.operations.size(); ++operation_index) {
             const auto& operation = graph.operations[operation_index];
-            const bool storage_elided = operation_index < pcode_storage_elided_by_operation.size() &&
-                                        pcode_storage_elided_by_operation[operation_index] != 0U;
+            const bool storage_elided = operation.low_pcode.storage_operands_elided;
             const auto pcode_input_count = storage_elided
                                                ? operation.inputs.size()
                                                : graph_pcode_input_storage_range(graph, operation).size();
@@ -6473,10 +6615,13 @@ template <typename Graph, typename Value>
             }
         }
         if (one_join_block && join_edge) {
-            const auto block = std::ranges::find(graph.blocks, *join_edge->destination, &GlobalDfgBlock::id);
-            if (block != graph.blocks.end() && !block->instructions.empty()) {
+            const auto block = std::ranges::find(graph.blocks, *join_edge->destination,
+                                                 [](const auto& candidate) { return candidate.id; });
+            if (block != graph.blocks.end() && graph_block_instruction_count(*block) != 0U) {
                 append_component(node_material, "phi-join");
-                const bool relative_address = append_relocatable_address(node_material, block->instructions.front(), graph.function, source_manifest);
+                const bool relative_address = append_relocatable_address(
+                    node_material, graph_block_instruction_address(graph, *block, 0U), graph.function,
+                    source_manifest);
                 append_graph_storage(node_material, value.storage, unique_slots);
                 auto identity = make_node_identity(function_anchor, SemanticNodeKind::value,
                                                    std::move(node_material));
@@ -6977,7 +7122,7 @@ struct StaticDispatchScalar final {
 
 /// Retains safe provenance for one attempted static-image load without storing the raw bytes.
 struct StaticDispatchReadTrace final {
-    /// Low P-code LOAD operation that requested this table or pointer slot.
+    /// Low P-code operation that requested this table or pointer slot, including direct RAM-varnode consumers.
     GlobalDfgId operation{};
     /// Exact address and address space supplied to the bounded image read API.
     Address address;
@@ -7012,6 +7157,10 @@ struct StaticDispatchEvaluation final {
     bool complete{true};
     /// First bounded reason that prevented a complete expression evaluation.
     std::string incomplete_reason;
+    /// Bounded diagnostic detail for the first unresolved memory or ABI path.
+    std::string incomplete_detail;
+    /// First unresolved symbolic value on the dependency path, retained for actionable CALLIND diagnostics.
+    std::optional<GlobalDfgId> unresolved_value_id;
 };
 
 /// Adds two offsets using an exact signed addend and rejects mathematical overflow or underflow.
@@ -7120,7 +7269,8 @@ capture_virtual_table_metadata_read(IGlobalDataFlowService& global_dfg, const Se
     }
     capture.fact.read_only = all_read_only && read->mapped_byte_count != 0U;
     capture.fact.executable = any_executable;
-    capture.complete = read->complete && endian_consistent && capture.big_endian.has_value() &&
+    capture.complete = read->complete && read->relocation_inventory_complete && endian_consistent &&
+                       capture.big_endian.has_value() &&
                        std::ranges::all_of(byte_seen, [](bool seen) { return seen; });
 
     // A relocation is interpreted only when it exactly covers the requested scalar pointer. Wider structure reads
@@ -7878,9 +8028,84 @@ template <typename Graph>
             }
             return finish_call(std::move(result));
         }
+        // Some architectures expose a fixed-address global operand directly as a RAM-space varnode instead of
+        // lowering the instruction to an explicit LOAD. Treat that local-entry value as contents of its exact
+        // global cell; the image provider supplies it only for immutable, non-executable mappings, preserving the
+        // relocation and permission checks used by the explicit-LOAD path.
+        const auto value_storage = storage_view(value.storage);
+        if (!value.defining_operation && value.kind == GlobalDfgValueKind::local_entry && value_storage &&
+            value_storage.space->name() == "ram") {
+            bool saw_direct_consumer = false;
+            for (const auto& consumer_operation : graph.operations) {
+                if (std::ranges::find(consumer_operation.inputs, value_id) == consumer_operation.inputs.end())
+                    continue;
+                saw_direct_consumer = true;
+
+                // A RAM-space local-entry varnode already identifies the exact global cell whose contents the
+                // instruction consumes. Resolve it directly through the revision-pinned image provider: a normal
+                // memory-history query cannot give extra precision here because unrelated stack aliases are
+                // intentionally conservative, while the read-only mapping below proves no successful store can
+                // change these bytes during ordinary execution.
+                const Address read_address{*value_storage.space, value_storage.offset};
+                const auto read = capture_virtual_table_metadata_read(
+                    global_dfg, source_manifest, image_revision, read_address, value_storage.size);
+                StaticDispatchReadTrace trace{
+                    consumer_operation.id, read_address, value_storage.size, read.fact.mapped_byte_count,
+                    read.fact.read_only, read.fact.executable, read.fact.relocation_kind,
+                    read.fact.resolution, read.fact.image_content_id, graph.function};
+                if (!read.complete || !read.fact.read_only || read.fact.executable) {
+                    result.complete = false;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = !read.complete ? "static_dispatch_global_image_incomplete" :
+                            (read.fact.executable ? "static_dispatch_global_image_executable"
+                                                  : "static_dispatch_global_image_writable");
+                    result.reads.push_back(std::move(trace));
+                    continue;
+                }
+
+                if (read.fact.resolution == SemanticMachineDataReadResolution::absolute_relocation) {
+                    const auto target = metadata_absolute_pointer(read, value_storage.size);
+                    if (!target) {
+                        result.complete = false;
+                        if (result.incomplete_reason.empty())
+                            result.incomplete_reason = "static_dispatch_global_relocation_unresolved";
+                    } else {
+                        result.values.insert(StaticDispatchScalar{target->offset & *output_mask, target->space});
+                    }
+                } else if (read.fact.resolution == SemanticMachineDataReadResolution::read_only_bytes) {
+                    const auto decoded = metadata_little_endian_value(read, 0U, value_storage.size);
+                    if (!decoded) {
+                        result.complete = false;
+                        if (result.incomplete_reason.empty())
+                            result.incomplete_reason = "static_dispatch_global_byte_order_unsupported";
+                    } else {
+                        result.values.insert(StaticDispatchScalar{
+                            *decoded & *output_mask, *value_storage.space});
+                    }
+                } else {
+                    result.complete = false;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = "static_dispatch_global_image_resolution_unsupported";
+                }
+                result.reads.push_back(std::move(trace));
+            }
+            if (!saw_direct_consumer) {
+                result.complete = false;
+                result.incomplete_reason = "static_dispatch_global_entry_has_no_operation_consumer";
+            }
+            if (result.values.empty()) {
+                result.complete = false;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = "static_dispatch_global_entry_unresolved";
+            }
+            if (!result.complete)
+                result.unresolved_value_id = value_id;
+            return result;
+        }
         if (!value.defining_operation) {
             result.complete = false;
             result.incomplete_reason = "static_dispatch_symbolic_input";
+            result.unresolved_value_id = value_id;
             return result;
         }
         if (remaining_depth == 0U) {
@@ -7912,6 +8137,10 @@ template <typename Graph>
             destination.complete = destination.complete && source.complete;
             if (destination.incomplete_reason.empty() && !source.complete)
                 destination.incomplete_reason = source.incomplete_reason;
+            if (destination.incomplete_detail.empty() && !source.incomplete_detail.empty())
+                destination.incomplete_detail = source.incomplete_detail;
+            if (!destination.unresolved_value_id && source.unresolved_value_id)
+                destination.unresolved_value_id = source.unresolved_value_id;
             destination.reads.insert(destination.reads.end(), source.reads.begin(), source.reads.end());
             destination.value_flow_edges.insert(destination.value_flow_edges.end(),
                                                 source.value_flow_edges.begin(),
@@ -7957,17 +8186,40 @@ template <typename Graph>
             }
             const auto& access = *access_position->second;
             auto addresses = evaluate(*access.address_value, remaining_depth - 1U);
-            merge_input(result, addresses);
 
             // Resolve the value written by the latest reaching STORE before consulting the initial image. This
             // prevents a constructor's new vptr or a mutable slot from being mistaken for its load-time image value.
             bool function_memory_can_reach_entry = false;
             bool function_memory_has_unresolved_effect = false;
             bool function_memory_produced_value = false;
+            std::string memory_resolution_detail;
             const auto consume_memory_state = [&](const auto& memory_state) {
                 if (!memory_state) {
                     function_memory_has_unresolved_effect = true;
+                    if (memory_resolution_detail.empty())
+                        memory_resolution_detail = "resolver returned no state";
                     return;
+                }
+                if (memory_resolution_detail.empty()) {
+                    memory_resolution_detail = "reason=" + memory_state->incomplete_reason +
+                        "; remainder=" + (memory_state->has_unresolved_remainder ? "yes" : "no") +
+                        "; alternatives=" + std::to_string(memory_state->alternatives.size());
+                    for (const auto& alternative : memory_state->alternatives) {
+                        if (memory_resolution_detail.size() >= 384U)
+                            break;
+                        memory_resolution_detail += "; value-kind=" +
+                            std::to_string(static_cast<unsigned>(alternative.value.kind)) +
+                            ", bytes=" + std::to_string(alternative.value.memory_components.size()) +
+                            ", entry=" + (alternative.value.memory_reaches_entry ? "yes" : "no");
+                        if (!alternative.value.memory_components.empty()) {
+                            const auto& component = alternative.value.memory_components.front();
+                            memory_resolution_detail += ", fragment=" +
+                                std::to_string(component.destination_byte_offset) + "/" +
+                                std::to_string(component.source_byte_offset) + "/" +
+                                std::to_string(component.size_bytes) + ", source-operation=" +
+                                (component.source_value.is_operation ? "yes" : "no");
+                        }
+                    }
                 }
                 const bool entry_only_remainder =
                     memory_state->incomplete_reason == "no_dominating_exact_store";
@@ -7997,6 +8249,30 @@ template <typename Graph>
                         function_memory_has_unresolved_effect = function_memory_has_unresolved_effect ||
                             alternative.value.kind == GlobalDfgValueKind::unknown;
                         function_memory_produced_value = true;
+                        continue;
+                    }
+
+                    // An exact whole-width STORE may be returned directly as its symbolic source value instead of
+                    // an address-ordered memory-component row. Follow that source without requiring byte-order
+                    // metadata: copying one complete scalar preserves its bit pattern on every architecture.
+                    const bool exact_symbolic_source = alternative.value.value_id &&
+                        alternative.value.function == std::optional<FunctionKey>{graph.function} &&
+                        alternative.value.graph_version == std::optional<std::uint64_t>{graph.graph_version} &&
+                        alternative.value.storage &&
+                        alternative.value.storage->size == access.size_bytes &&
+                        alternative.value.kind != GlobalDfgValueKind::memory_result &&
+                        alternative.value.kind != GlobalDfgValueKind::unknown;
+                    if (exact_symbolic_source) {
+                        auto stored_value = evaluate(*alternative.value.value_id, remaining_depth - 1U);
+                        merge_input(result, stored_value);
+                        for (const auto& stored_scalar : stored_value.values)
+                            result.values.insert(StaticDispatchScalar{
+                                stored_scalar.bits & *output_mask,
+                                stored_scalar.address_space.value_or(*access.memory_space)});
+                        function_memory_produced_value = function_memory_produced_value ||
+                                                        !stored_value.values.empty();
+                        if (stored_value.values.empty())
+                            function_memory_has_unresolved_effect = true;
                         continue;
                     }
 
@@ -8043,33 +8319,49 @@ template <typename Graph>
             }
             const GlobalDfgProgramPoint memory_point{operation.id, GlobalDfgPointPosition::before,
                                                      graph.graph_version};
-            if (access.normalized_base && access.normalized_offset) {
+            // A normalized affine root is a useful symbolic fallback, but it may intentionally be less precise
+            // than the evaluated address when the pointer passed through a LOAD (for example, `object->vptr + 8`).
+            // Prefer concrete address alternatives so nested pointer dereferences query their actual target range;
+            // otherwise a lossy normalized base could redirect a vtable-slot read back into the containing object.
+            if (!addresses.values.empty()) {
+                for (const auto& address_value : addresses.values) {
+                    if (address_value.address_space && *address_value.address_space != *access.memory_space) {
+                        function_memory_has_unresolved_effect = true;
+                        continue;
+                    }
+                    GlobalDfgLocation memory_query{
+                        StorageLocation{"const", address_value.bits, access.size_bytes}, true,
+                        address_space_value(access.memory_space)};
+                    consume_memory_state(
+                        global_dfg.resolve_value_at(graph.function, memory_point, memory_query, memory_policy));
+                }
+            } else if (access.normalized_base && access.normalized_offset) {
                 GlobalDfgLocation memory_query{StorageLocation{"unique", 0U, access.size_bytes}, true,
                     address_space_value(access.memory_space)};
                 memory_query.memory_base = access.normalized_base;
                 memory_query.memory_offset = access.normalized_offset;
                 consume_memory_state(
                     global_dfg.resolve_value_at(graph.function, memory_point, memory_query, memory_policy));
-            } else if (addresses.values.empty()) {
-                function_memory_has_unresolved_effect = true;
             } else {
-                // Absolute loads can also be overwritten in the current function, so query their exact bytes
-                // before reading the initial image rather than assuming that absolute means immutable.
-                for (const auto& address_value : addresses.values) {
-                    if (address_value.address_space && *address_value.address_space != *access.memory_space) {
-                        function_memory_has_unresolved_effect = true;
-                        continue;
-                    }
-                    GlobalDfgLocation memory_query{StorageLocation{"const", address_value.bits, access.size_bytes}, true,
-                        address_space_value(access.memory_space)};
-                    consume_memory_state(
-                        global_dfg.resolve_value_at(graph.function, memory_point, memory_query, memory_policy));
-                }
+                function_memory_has_unresolved_effect = true;
             }
+
+            // A stack-relative or otherwise normalized memory query can prove the loaded contents from exact local
+            // STOREs even when its address expression includes an implicit entry register such as RSP. In that
+            // case the address is a location selector, not an unresolved source of the loaded bits. Preserve its
+            // incompleteness for image reads and all unresolved memory routes, but do not discard a closed exact
+            // STORE result solely because the base register has no scalar image value.
+            const bool address_proven_by_closed_local_memory = addresses.values.empty() && access.normalized_base &&
+                function_memory_produced_value && !function_memory_can_reach_entry &&
+                !function_memory_has_unresolved_effect;
+            if (!address_proven_by_closed_local_memory)
+                merge_input(result, addresses);
             if (function_memory_has_unresolved_effect) {
                 result.complete = false;
                 if (result.incomplete_reason.empty())
                     result.incomplete_reason = "static_dispatch_runtime_memory_incomplete";
+                if (result.incomplete_detail.empty())
+                    result.incomplete_detail = std::move(memory_resolution_detail);
             }
 
             // If every represented path has a full-width local store, the old image contents are dead on these
@@ -9268,6 +9560,19 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
                                         static_cast<std::int64_t>(depth_limited_occurrences.size())}});
 }
 
+/// Notifies an optional runtime observer when the builder enters a coarse, stable stage boundary.
+/// @param policy Build policy carrying the optional diagnostic callback.
+/// @param stage Stable stage name; callbacks are best-effort and cannot change semantic output.
+void notify_build_stage(const ClassRecoveryBuildPolicy& policy, std::string_view stage) noexcept {
+    if (!policy.on_stage)
+        return;
+    try {
+        policy.on_stage(stage);
+    } catch (...) {
+        // Runtime diagnostic observers must not alter solver semantics or publication decisions.
+    }
+}
+
 /// Creates a whole-program analyzer whose only source truth is the immutable Global DFG contract.
 class ProgramSemanticAnalyzer final : public IClassRecoveryService {
 public:
@@ -9301,6 +9606,7 @@ public:
             return policy.is_cancelled();
         };
         const std::function<bool()> cancellation_probe{poll_build_cancellation};
+        const auto observe_stage = [&](std::string_view stage) noexcept { notify_build_stage(policy, stage); };
         std::uint64_t early_occurrence_identity_spill_bytes{};
         span.attribute("class_recovery.cancellation_poll_count", std::int64_t{});
         // Reserve this late aggregate metric before the build span's bounded attribute buffer fills.
@@ -9582,6 +9888,7 @@ public:
                                                  const InventoryMetadataSnapshot* expected_snapshot)
             -> Result<InventoryMetadataSnapshot> {
             constexpr std::uint64_t cancellation_poll_interval = 256U;
+            observe_stage("function_inventory");
             telemetry::Span inventory_span{"class_recovery.read_function_inventory",
                                            telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                            "class_recovery"};
@@ -10094,20 +10401,30 @@ public:
                                          data_manifest.derived_image_set_content_id.has_value()}});
         data_manifest_span_storage.reset();
 
+        observe_stage("graph_handoff");
         std::optional<telemetry::Span> graph_handoff_span_storage;
         graph_handoff_span_storage.emplace("class_recovery.compact_graph_handoff",
                                            telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                            "class_recovery");
         auto& graph_handoff_span = *graph_handoff_span_storage;
+        // Reserve bounded span keys before detailed per-function acquisition can fill the capture attribute budget.
+        graph_handoff_span.attribute("class_recovery.graph_handoff.projection_scratch.storage_strategy", "pending");
+        graph_handoff_span.attribute("class_recovery.graph_handoff.projection_scratch.maximum_bytes", std::int64_t{});
+        graph_handoff_span.attribute("class_recovery.graph_handoff.projection_scratch.allocated_bytes", std::int64_t{});
+        graph_handoff_span.attribute("class_recovery.graph_handoff.projection_scratch.mapped_bytes", std::int64_t{});
+        graph_handoff_span.attribute("class_recovery.graph_handoff.projection_scratch.extent_count", std::int64_t{});
         constexpr std::size_t maximum_detailed_graph_lease_span_count{256U};
         const bool aggregate_graph_lease_telemetry =
             inventory.revision_guard.size() > maximum_detailed_graph_lease_span_count;
-        const GlobalDfgGraphLeasePolicy graph_lease_policy{aggregate_graph_lease_telemetry};
+        const GlobalDfgGraphLeasePolicy graph_lease_policy{
+            .aggregate_telemetry = aggregate_graph_lease_telemetry,
+            .release_cached_body_after_acquire = true};
         graph_handoff_span.attribute("class_recovery.graph_handoff.lease_telemetry_mode",
                                      aggregate_graph_lease_telemetry ? "aggregate" : "per_graph");
         graph_handoff_span.attribute("class_recovery.graph_handoff.lease_detail_limit",
                                      static_cast<std::int64_t>(maximum_detailed_graph_lease_span_count));
         std::uint64_t graph_handoff_count{};
+        std::uint64_t graph_handoff_cached_body_reference_release_count{};
         std::uint64_t graph_handoff_call_boundary_count{};
         FunctionWorkCallSiteProjectionStats graph_handoff_call_site_projection_stats;
         std::uint64_t graph_handoff_operation_count{};
@@ -10170,6 +10487,7 @@ public:
         std::uint64_t graph_handoff_projection_budget_candidate_bytes{};
         std::uint64_t graph_handoff_projection_budget_candidate_string_bytes{};
         bool graph_handoff_projection_budget_cut{};
+        std::string graph_handoff_projection_budget_function;
         /// Saturates aggregate handoff counters to the signed range accepted by OpenTelemetry attributes.
         /// @param count Unsigned function, operation, or value count accumulated during this staging pass.
         /// @return Exact count when representable, otherwise the largest signed 64-bit telemetry value.
@@ -10227,6 +10545,8 @@ public:
         std::vector<UniqueStorageSlot> unique_storage_slots;
         // Compact value and local-entry rows borrow interned names from this pool, which outlives the work vector.
         FunctionWorkStorageSpacePool storage_space_pool;
+        // PMR graph buffers borrow this resource; declare it before `work` so every projection dies before the arena.
+        std::shared_ptr<SemanticMappedScratchArena> graph_projection_scratch_arena;
         std::vector<FunctionWork> work;
         // Reuse the block-membership verifier cursor across function leases, but never retain more than its fixed cap.
         std::vector<std::size_t> graph_compaction_membership_cursor_scratch;
@@ -10251,6 +10571,9 @@ public:
         const auto work_reservation_rows = static_cast<std::size_t>(std::min<std::uint64_t>(
             static_cast<std::uint64_t>(inventory.revision_guard.size()), policy.maximum_functions));
         work.reserve(work_reservation_rows);
+        // Reuse one byte-per-operation scratch vector across graph bodies instead of retaining that parallel directory
+        // in every FunctionWork row for the entire semantic build.
+        std::vector<std::uint8_t> pcode_storage_elision_scratch;
         for (std::size_t inventory_index = 0U;
              inventory_index < inventory.revision_guard.size(); ++inventory_index) {
             const auto& function = inventory.revision_guard[inventory_index];
@@ -10270,6 +10593,9 @@ public:
                 const auto remaining_inventory_function_count = inventory.revision_guard.size() - inventory_index;
                 graph_handoff_span.attribute("class_recovery.graph_handoff.cancelled.functions_completed",
                     bounded_handoff_count(graph_handoff_count));
+                graph_handoff_span.attribute(
+                    "class_recovery.graph_handoff.cancelled.cached_body_reference_release_count",
+                    bounded_handoff_count(graph_handoff_cached_body_reference_release_count));
                 graph_handoff_span.attribute("class_recovery.graph_handoff.cancelled.inventory_function_ordinal",
                     bounded_handoff_count(inventory_index));
                 graph_handoff_span.attribute(
@@ -10330,6 +10656,9 @@ public:
                 graph_handoff_span.attribute(
                     "class_recovery.graph_handoff.cancelled.projection_profile_and_guard_bytes",
                     bounded_handoff_count(graph_handoff_projection_breakdown.profile_and_guard_bytes));
+                graph_handoff_span.attribute(
+                    "class_recovery.graph_handoff.cancelled.projection_typed_guard_payload_bytes",
+                    bounded_handoff_count(graph_handoff_projection_breakdown.typed_guard_payload_bytes));
                 graph_handoff_span.attribute(
                     "class_recovery.graph_handoff.cancelled.projection_string_payload_bytes",
                     bounded_handoff_count(graph_handoff_projection_breakdown.string_payload_bytes));
@@ -10401,6 +10730,9 @@ public:
                             "projection_profile_and_guard_bytes",
                             bounded_handoff_count(graph_handoff_projection_breakdown.profile_and_guard_bytes)},
                         telemetry::Field{
+                            "projection_typed_guard_payload_bytes",
+                            bounded_handoff_count(graph_handoff_projection_breakdown.typed_guard_payload_bytes)},
+                        telemetry::Field{
                             "projection_string_payload_bytes",
                             bounded_handoff_count(graph_handoff_projection_breakdown.string_payload_bytes)},
                         telemetry::Field{"function_work_capacity_rows",
@@ -10437,6 +10769,8 @@ public:
                                           "function_graph_lease", error);
                 return std::unexpected(error);
             }
+            if (graph_lease->cached_body_reference_released())
+                accumulate_handoff_count(graph_handoff_cached_body_reference_release_count, 1U);
             const auto& graph = **graph_lease;
             if (graph.function != function_key || graph.graph_version != function.graph_version) {
                 const auto error = Error::make(
@@ -10504,6 +10838,9 @@ public:
                 graph_handoff_projection_budget_cut = true;
                 graph_handoff_projection_budget_candidate_bytes = candidate_projection_bytes;
                 graph_handoff_projection_budget_candidate_string_bytes = candidate_projection_string_bytes;
+                graph_handoff_projection_budget_function =
+                    std::string{entity} + "@" + inventory.revision_guard_address_spaces[function.address_space_index] +
+                    ":entry=" + std::to_string(function.entry_offset);
                 if (!policy.allow_partial_results) {
                     const auto error =
                         Error::make(DiagnosticCode::resource_unavailable,
@@ -10525,10 +10862,13 @@ public:
                     graph_handoff_span.attribute(
                         "class_recovery.graph_handoff.rejected_projection_string_payload_bytes",
                         bounded_handoff_count(graph_handoff_projection_budget_candidate_string_bytes));
+                    graph_handoff_span.attribute(
+                        "class_recovery.graph_handoff.rejected_projection_typed_guard_payload_bytes",
+                        bounded_handoff_count(candidate_projection_breakdown.typed_guard_payload_bytes));
                     graph_handoff_span.attribute("class_recovery.graph_handoff.projection_budget_cut", true);
                     graph_handoff_span.attribute("class_recovery.graph_handoff.projection_estimate_scope",
-                                                 "preintern_upper_bound_assumes_per_function_profiles_excludes_"
-                                                 "allocator_slack_and_shared_typed_guards");
+                                                 "preintern_upper_bound_assumes_per_function_profiles_includes_"
+                                                 "typed_guard_payload_excludes_allocator_slack");
                     graph_handoff_span.fail(error, "graph_projection_budget");
                     span.fail(error, "graph_projection_budget");
                     telemetry::log_required(
@@ -10546,6 +10886,8 @@ public:
                             telemetry::Field{
                                 "rejected_projection_string_payload_bytes",
                                 bounded_handoff_count(graph_handoff_projection_budget_candidate_string_bytes)},
+                                   telemetry::Field{"rejected_projection_typed_guard_payload_bytes",
+                                 bounded_handoff_count(candidate_projection_breakdown.typed_guard_payload_bytes)},
                                    telemetry::Field{"projection_copy_avoided", true}});
                     telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
                                               "graph_projection_budget", error);
@@ -10641,10 +10983,56 @@ public:
                 if (!access.may_reach_accesses.empty())
                     accumulate_handoff_count(graph_handoff_memory_predecessor_vector_allocation_count_avoided, 1U);
             }
-            item.graph = make_function_work_graph_projection(
-                graph, item.block_operation_membership_compacted, compaction_plan.block_operation_guards,
-                item.pcode_storage_elided_by_operation, storage_space_pool,
-                graph_handoff_call_site_projection_stats);
+            if (policy.maximum_estimated_graph_projection_bytes != 0U && !graph_projection_scratch_arena) {
+                if (policy.maximum_estimated_graph_projection_bytes >
+                    static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+                    const auto error = Error::make(
+                        DiagnosticCode::resource_limit_exceeded,
+                        "Detached graph projection scratch limit cannot be represented by this process");
+                    graph_handoff_span.fail(error, "graph_projection_scratch_limit");
+                    span.fail(error, "graph_projection_scratch_limit");
+                    telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery",
+                                              "create_graph_projection_scratch", error);
+                    return std::unexpected(error);
+                }
+                const auto maximum_scratch_bytes = static_cast<std::size_t>(
+                    policy.maximum_estimated_graph_projection_bytes);
+                constexpr std::size_t preferred_scratch_extent_bytes = 64U * 1024U * 1024U;
+                auto scratch_arena = SemanticMappedScratchArena::create(
+                    semantic_table_spill_options_.temporary_directory, maximum_scratch_bytes,
+                    std::min(maximum_scratch_bytes, preferred_scratch_extent_bytes));
+                if (!scratch_arena) {
+                    const auto error = scratch_arena.error();
+                    graph_handoff_span.fail(error, "graph_projection_scratch_create");
+                    span.fail(error, "graph_projection_scratch_create");
+                    telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery",
+                                              "create_graph_projection_scratch", error);
+                    return std::unexpected(error);
+                }
+                graph_projection_scratch_arena = std::move(*scratch_arena);
+            }
+            auto* projection_scratch_resource = graph_projection_scratch_arena
+                                                    ? static_cast<std::pmr::memory_resource*>(
+                                                          graph_projection_scratch_arena.get())
+                                                    : std::pmr::get_default_resource();
+            try {
+                item.graph = make_function_work_graph_projection(
+                    graph, item.block_operation_membership_compacted, compaction_plan.block_operation_guards,
+                    pcode_storage_elision_scratch, storage_space_pool, graph_handoff_call_site_projection_stats,
+                    projection_scratch_resource);
+            } catch (const std::bad_alloc&) {
+                const auto error = graph_projection_scratch_arena
+                                       ? graph_projection_scratch_arena->last_allocation_error().value_or(
+                                             Error::make(DiagnosticCode::resource_unavailable,
+                                                         "Detached graph projection scratch allocation failed"))
+                                       : Error::make(DiagnosticCode::resource_unavailable,
+                                                     "Detached graph projection allocation failed");
+                graph_handoff_span.fail(error, "graph_projection_scratch_allocation");
+                span.fail(error, "graph_projection_scratch_allocation");
+                telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery",
+                                          "allocate_graph_projection_scratch", error);
+                return std::unexpected(error);
+            }
             accumulate_handoff_count(graph_handoff_local_input_read_count,
                                      item.graph->local_input_reads.size());
             constexpr auto local_input_read_row_bytes_saved =
@@ -10662,7 +11050,7 @@ public:
                 accumulate_handoff_count(graph_handoff_operation_input_id_count, operation.inputs.size());
                 if (!operation.inputs.empty())
                     accumulate_handoff_count(graph_handoff_operation_input_heap_allocation_count_avoided, 1U);
-                if (item.pcode_storage_elided_by_operation[operation_index] == 0U &&
+                if (!item.graph->operations[operation_index].low_pcode.storage_operands_elided &&
                     !operation.low_pcode.inputs.empty())
                     accumulate_handoff_count(graph_handoff_pcode_input_heap_allocation_count_avoided, 1U);
             }
@@ -10763,7 +11151,7 @@ public:
                 item.effect_profile_reused = interned.reused;
             }
             for (std::size_t operation_index = 0U; operation_index < graph.operations.size(); ++operation_index) {
-                if (item.pcode_storage_elided_by_operation[operation_index] == 0U)
+                if (!item.graph->operations[operation_index].low_pcode.storage_operands_elided)
                     continue;
                 const auto& operation = graph.operations[operation_index];
                 accumulate_handoff_count(graph_handoff_pcode_storage_elided_operation_count, 1U);
@@ -10796,6 +11184,8 @@ public:
                                      candidate_projection_breakdown.call_and_local_input_bytes);
             accumulate_handoff_bytes(graph_handoff_projection_breakdown.profile_and_guard_bytes,
                                      candidate_projection_breakdown.profile_and_guard_bytes);
+            accumulate_handoff_bytes(graph_handoff_projection_breakdown.typed_guard_payload_bytes,
+                                     candidate_projection_breakdown.typed_guard_payload_bytes);
             accumulate_handoff_bytes(graph_handoff_projection_breakdown.string_payload_bytes,
                                      candidate_projection_breakdown.string_payload_bytes);
             item.unique_storage_slot_begin = unique_storage_slots.size();
@@ -10820,6 +11210,13 @@ public:
             work.push_back(std::move(item));
         }
         finish_graph_handoff_batch();
+        graph_handoff_span.attribute(
+            "class_recovery.graph_handoff.pcode_elision_scratch.capacity_bytes_before_release",
+            bounded_handoff_count(static_cast<std::uint64_t>(pcode_storage_elision_scratch.capacity())));
+        std::vector<std::uint8_t>{}.swap(pcode_storage_elision_scratch);
+        graph_handoff_span.attribute(
+            "class_recovery.graph_handoff.pcode_elision_scratch.capacity_bytes_after_release",
+            bounded_handoff_count(static_cast<std::uint64_t>(pcode_storage_elision_scratch.capacity())));
         // Drop even the bounded reusable scratch before the next whole-model identity/index stage begins.
         graph_compaction_scratch_retained_capacity_bytes =
             compaction_scratch_bytes_for_capacity(graph_compaction_membership_cursor_scratch.capacity());
@@ -10844,6 +11241,22 @@ public:
                                      bounded_handoff_count(work.capacity()));
         graph_handoff_span.attribute("class_recovery.graph_handoff.function_work_capacity_strategy",
                                      "reserved_to_min(inventory_rows,maximum_functions)");
+        graph_handoff_span.attribute("class_recovery.graph_handoff.projection_scratch.storage_strategy",
+                                     graph_projection_scratch_arena
+                                         ? "file_backed_pmr_graph_projection_arenas"
+                                         : "default_heap_uncapped");
+        graph_handoff_span.attribute("class_recovery.graph_handoff.projection_scratch.maximum_bytes",
+                                     bounded_handoff_count(graph_projection_scratch_arena
+                                         ? graph_projection_scratch_arena->maximum_bytes() : 0U));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.projection_scratch.allocated_bytes",
+                                     bounded_handoff_count(graph_projection_scratch_arena
+                                         ? graph_projection_scratch_arena->allocated_bytes() : 0U));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.projection_scratch.mapped_bytes",
+                                     bounded_handoff_count(graph_projection_scratch_arena
+                                         ? graph_projection_scratch_arena->mapped_bytes() : 0U));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.projection_scratch.extent_count",
+                                     bounded_handoff_count(graph_projection_scratch_arena
+                                         ? graph_projection_scratch_arena->extent_count() : 0U));
         graph_handoff_span.attribute("class_recovery.graph_handoff.call_boundary_count",
                                      bounded_handoff_count(graph_handoff_call_boundary_count));
         graph_handoff_span.attribute(
@@ -11021,6 +11434,9 @@ public:
             "reused_per_build_with_64k_retention_cap");
         graph_handoff_span.attribute("class_recovery.graph_handoff.accepted_occurrence_count",
                                      bounded_handoff_count(graph_handoff_occurrence_count));
+        graph_handoff_span.attribute(
+            "class_recovery.graph_handoff.cached_body_reference_release_count",
+            bounded_handoff_count(graph_handoff_cached_body_reference_release_count));
         graph_handoff_span.attribute("class_recovery.graph_handoff.maximum_occurrences",
                                      bounded_handoff_count(policy.maximum_occurrences));
         graph_handoff_span.attribute("class_recovery.graph_handoff.maximum_estimated_graph_projection_bytes",
@@ -11046,6 +11462,8 @@ public:
             bounded_handoff_count(graph_handoff_projection_breakdown.call_and_local_input_bytes));
         graph_handoff_span.attribute("class_recovery.graph_handoff.projection_profile_and_guard_bytes",
                                      bounded_handoff_count(graph_handoff_projection_breakdown.profile_and_guard_bytes));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.projection_typed_guard_payload_bytes",
+                                     bounded_handoff_count(graph_handoff_projection_breakdown.typed_guard_payload_bytes));
         graph_handoff_span.attribute("class_recovery.graph_handoff.projection_string_payload_bytes",
                                      bounded_handoff_count(graph_handoff_projection_breakdown.string_payload_bytes));
         graph_handoff_span.attribute("class_recovery.graph_handoff.pcode_storage_elided_operation_count",
@@ -11058,13 +11476,15 @@ public:
                                      bounded_handoff_count(graph_handoff_pcode_input_storage_capacity_bytes_avoided));
         graph_handoff_span.attribute("class_recovery.graph_handoff.pcode_storage_elision_policy",
                                      "exact_per_operand_ssa_storage_match_only");
+        graph_handoff_span.attribute("class_recovery.graph_handoff.pcode_storage_elision_storage_strategy",
+                                     "reusable_handoff_scratch_and_inline_operation_descriptor_flag");
         graph_handoff_span.attribute("class_recovery.graph_handoff.rejected_projection_string_payload_bytes",
                                      bounded_handoff_count(graph_handoff_projection_budget_candidate_string_bytes));
         graph_handoff_span.attribute("class_recovery.graph_handoff.projection_budget_cut",
                                      graph_handoff_projection_budget_cut);
         graph_handoff_span.attribute(
             "class_recovery.graph_handoff.projection_estimate_scope",
-            "preintern_upper_bound_assumes_per_function_profiles_excludes_allocator_slack_and_shared_typed_guards");
+            "preintern_upper_bound_assumes_per_function_profiles_includes_typed_guard_payload_excludes_allocator_slack");
         graph_handoff_span.attribute("class_recovery.graph_handoff.occurrence_budget_cut",
                                      graph_handoff_occurrence_budget_cut);
         graph_handoff_span.attribute("class_recovery.graph_handoff.rejected_graph_occurrence_count",
@@ -11090,8 +11510,20 @@ public:
             telemetry::Severity::info, "class_recovery", "Detached compact graph facts for semantic staging",
             std::array{
                 telemetry::Field{"function_count", bounded_handoff_count(graph_handoff_count)},
+                       telemetry::Field{"cached_body_reference_release_count",
+                                        bounded_handoff_count(graph_handoff_cached_body_reference_release_count)},
                        telemetry::Field{"function_work_capacity_rows",
                                         bounded_handoff_count(work.capacity())},
+                       telemetry::Field{"projection_scratch_storage_strategy",
+                                        graph_projection_scratch_arena
+                                            ? "file_backed_pmr_graph_projection_arenas"
+                                            : "default_heap_uncapped"},
+                       telemetry::Field{"projection_scratch_allocated_bytes",
+                                        bounded_handoff_count(graph_projection_scratch_arena
+                                            ? graph_projection_scratch_arena->allocated_bytes() : 0U)},
+                       telemetry::Field{"projection_scratch_mapped_bytes",
+                                        bounded_handoff_count(graph_projection_scratch_arena
+                                            ? graph_projection_scratch_arena->mapped_bytes() : 0U)},
                        telemetry::Field{"operation_count", bounded_handoff_count(graph_handoff_operation_count)},
                        telemetry::Field{"operation_input_id_count_flattened",
                                         bounded_handoff_count(graph_handoff_operation_input_id_count)},
@@ -11280,6 +11712,8 @@ public:
                                  bounded_handoff_count(graph_handoff_projection_breakdown.call_and_local_input_bytes)},
                        telemetry::Field{"projection_profile_and_guard_bytes",
                                  bounded_handoff_count(graph_handoff_projection_breakdown.profile_and_guard_bytes)},
+                       telemetry::Field{"projection_typed_guard_payload_bytes",
+                                 bounded_handoff_count(graph_handoff_projection_breakdown.typed_guard_payload_bytes)},
                        telemetry::Field{"projection_string_payload_bytes",
                                  bounded_handoff_count(graph_handoff_projection_breakdown.string_payload_bytes)},
                        telemetry::Field{"pcode_storage_elided_operation_count",
@@ -11296,7 +11730,7 @@ public:
                                  bounded_handoff_count(graph_handoff_projection_budget_candidate_string_bytes)},
                        telemetry::Field{"projection_budget_cut", graph_handoff_projection_budget_cut},
                        telemetry::Field{"projection_estimate_scope", "preintern_upper_bound_assumes_per_function_profiles_"
-                                                              "excludes_allocator_slack_and_shared_typed_guards"},
+                                                              "includes_typed_guard_payload_excludes_allocator_slack"},
                        telemetry::Field{"occurrence_budget_cut", graph_handoff_occurrence_budget_cut},
                        telemetry::Field{"rejected_graph_occurrence_count",
                                         bounded_handoff_count(graph_handoff_occurrence_budget_candidate_count)},
@@ -11719,8 +12153,12 @@ public:
             const auto frontier_reason = graph_handoff_projection_budget_cut ? "graph_projection_budget"
                 : graph_handoff_occurrence_budget_cut ? "occurrence_budget" : "function_budget";
             const auto frontier_explanation = graph_handoff_projection_budget_cut
-                ? "The estimated graph-projection payload budget stopped handoff "
-                                                      "before copying the next complete function body."
+                ? "Detached graph handoff stopped before copying function " +
+                    graph_handoff_projection_budget_function + ": estimated projection bytes=" +
+                    std::to_string(graph_handoff_projection_budget_candidate_bytes) +
+                    ", already retained bytes=" + std::to_string(graph_handoff_estimated_projection_payload_bytes) +
+                    ", configured total limit bytes=" +
+                    std::to_string(policy.maximum_estimated_graph_projection_bytes) + "."
                 : graph_handoff_occurrence_budget_cut
                     ? "The occurrence budget stopped graph handoff before copying the next complete function body."
                     : "The configured function budget omitted one or more installed graph bodies.";
@@ -11879,12 +12317,9 @@ public:
                     if (const auto error = identity_scan_cancelled())
                         return std::unexpected(*error);
                 }
-                const bool pcode_storage_elided =
-                    operation_index < item.pcode_storage_elided_by_operation.size() &&
-                    item.pcode_storage_elided_by_operation[operation_index] != 0U;
                 auto [identity, stability] =
-                    make_operation_identity(item.function_anchor, graph, operation, canonical_source_manifest, unique_slots,
-                    pcode_storage_elided);
+                    make_operation_identity(item.function_anchor, graph, operation, canonical_source_manifest,
+                                            unique_slots);
                 // Builder IDs are contiguous and one-based; reject malformed/custom graph identities instead of
                 // silently losing the durable mapping that later cross-function evidence depends on.
                 const auto occurrence = item.operation_occurrences.find(operation.id);
@@ -11923,7 +12358,7 @@ public:
                     return std::unexpected(error);
                 }
                 auto [identity, stability] = make_value_identity(item.function_anchor, graph, value, model->occurrences, item.operation_occurrences,
-                    canonical_source_manifest, unique_slots, item.pcode_storage_elided_by_operation);
+                    canonical_source_manifest, unique_slots);
                 node_identity_collision_index.add(occurrence->second, identity.anchor);
                 model->occurrences.push_back(SemanticNodeIndexEntry{
                     item.function_index, SemanticNodeKind::value, value.id, occurrence->second,
@@ -12067,13 +12502,13 @@ public:
         for (const auto& item : work) {
             const auto& graph = *item.graph;
             const auto append_block = [&](std::string& destination, GlobalDfgId block_id) {
-                const auto block = std::ranges::find(graph.blocks, block_id, &GlobalDfgBlock::id);
-                if (block == graph.blocks.end() || block->instructions.empty()) {
+                const auto block = std::ranges::find(graph.blocks, block_id, &FunctionWorkBlock::id);
+                if (block == graph.blocks.end() || graph_block_instruction_count(*block) == 0U) {
                     append_component(destination, "missing-block-coordinate");
                     append_integer(destination, block_id);
                     return SemanticIdentityStability::local_fallback;
                 }
-                return append_relocatable_address(destination, block->instructions.front(),
+                return append_relocatable_address(destination, graph_block_instruction_address(graph, *block, 0U),
                                                   graph.function, canonical_source_manifest)
                            ? SemanticIdentityStability::canonical
                            : SemanticIdentityStability::absolute_fallback;
@@ -12738,8 +13173,8 @@ public:
                         false);
             }
         }
-        // Entry-read slices seed ABI formal discovery and have no later consumers. Reclaim the detached rows before
-        // the interprocedural demand worklist and subsequent whole-program fact projections expand their own state.
+        // Entry-read slices seed ABI formal discovery and have no later consumers. Clear their logical rows before
+        // later work expands; the monotonic PMR backing remains mapped until the graph-projection scope ends.
         {
             telemetry::Span local_input_release_span{"class_recovery.release_consumed_local_input_reads",
                                                      telemetry::current_operation_id(),
@@ -12756,25 +13191,30 @@ public:
                 add_saturated(released_row_count, static_cast<std::uint64_t>(reads.size()));
                 add_capacity_bytes(estimated_released_inline_bytes, reads.capacity(),
                                    sizeof(FunctionWorkLocalInputRead));
-                std::vector<FunctionWorkLocalInputRead>{}.swap(reads);
+                reads.clear();
             }
             local_input_release_span.attribute("class_recovery.local_input_read_release.function_count",
                                                bounded_telemetry_count(released_function_count));
             local_input_release_span.attribute("class_recovery.local_input_read_release.row_count",
                                                bounded_telemetry_count(released_row_count));
-            local_input_release_span.attribute("class_recovery.local_input_read_release.estimated_inline_bytes",
+            local_input_release_span.attribute("class_recovery.local_input_read_release.estimated_capacity_bytes",
                                                bounded_telemetry_count(estimated_released_inline_bytes));
             local_input_release_span.attribute("class_recovery.local_input_read_release.remaining_row_count",
                                                std::int64_t{0});
+            local_input_release_span.attribute("class_recovery.local_input_read_release.logical_references_cleared", true);
+            local_input_release_span.attribute("class_recovery.local_input_read_release.physical_release_completed",
+                                               false);
             local_input_release_span.attribute("class_recovery.local_input_read_release.estimate_scope",
-                                               "vector_capacity_inline_only");
-            local_input_release_span.result("released");
+                                               "pmr_vector_capacity_only_backing_retained_until_projection_scope_end");
+            local_input_release_span.result("references_cleared");
             span.attribute("class_recovery.local_input_read_release.remaining_row_count", std::int64_t{0});
             telemetry::log_required(
-                telemetry::Severity::info, "class_recovery", "Released consumed local input-read projections",
+                telemetry::Severity::info, "class_recovery", "Cleared consumed local input-read projection references",
                 std::array{telemetry::Field{"function_count", bounded_telemetry_count(released_function_count)},
                            telemetry::Field{"row_count", bounded_telemetry_count(released_row_count)},
-                           telemetry::Field{"estimated_inline_bytes",
+                           telemetry::Field{"logical_references_cleared", true},
+                           telemetry::Field{"physical_release_completed", false},
+                           telemetry::Field{"estimated_capacity_bytes",
                                             bounded_telemetry_count(estimated_released_inline_bytes)}});
         }
         auto direct_pointer_register_formals = std::move(pointer_register_formals);
@@ -14286,8 +14726,7 @@ public:
             std::vector<bool> block_reachable(block_count, false);
             std::deque<std::size_t> reachable_blocks_worklist;
             for (std::size_t block_index = 0U; block_index < block_count; ++block_index) {
-                if (std::ranges::find(graph.blocks[block_index].instructions, graph.function.entry) ==
-                    graph.blocks[block_index].instructions.end())
+                if (!graph_block_contains_instruction(graph, graph.blocks[block_index], graph.function.entry))
                     continue;
                 block_reachable[block_index] = true;
                 reachable_blocks_worklist.push_back(block_index);
@@ -14389,8 +14828,7 @@ public:
                     predecessor_sets_diverge = true;
                 }
                 const bool is_function_entry =
-                    std::ranges::find(graph.blocks[block_index].instructions, graph.function.entry) !=
-                    graph.blocks[block_index].instructions.end();
+                    graph_block_contains_instruction(graph, graph.blocks[block_index], graph.function.entry);
                 const bool entry_seed_diverges = is_function_entry && reachable_predecessor_count != 0U &&
                                                  any_predecessor_crossed_boundary;
                 const bool branch_histories_are_ambiguous = any_predecessor_crossed_boundary &&
@@ -14559,8 +14997,9 @@ public:
                        telemetry::Field{"strategy", "erase_after_per_function_seed_transfer"}});
         address_root_directory_release_span.reset();
 
-        // Basic-block instruction and adjacency vectors are no longer consulted after lifetime epochs are built.
-        // Reclaim their backing storage before the later memory and packed-flow stages amplify model-side facts.
+        // Basic-block instruction offsets and operation spans are no longer consulted after lifetime epochs are
+        // built. Clear their row references before later memory/packed-flow stages; the mapped PMR arena releases its
+        // backing pages at the build-scoped graph-projection release boundary.
         std::optional<telemetry::Span> cfg_block_release_span_storage;
         cfg_block_release_span_storage.emplace("class_recovery.release_consumed_cfg_blocks",
                                                telemetry::current_operation_id(),
@@ -14571,25 +15010,31 @@ public:
         std::uint64_t released_cfg_operation_membership_count{};
         std::uint64_t released_cfg_edge_membership_count{};
         std::uint64_t estimated_released_cfg_block_bytes{};
+        std::uint64_t released_cfg_block_row_capacity_bytes{};
+        std::uint64_t released_cfg_instruction_offset_capacity_bytes{};
+        std::uint64_t released_cfg_operation_membership_capacity_bytes{};
         for (auto& item : work) {
             auto& blocks = item.graph->blocks;
             add_saturated(released_cfg_block_count, static_cast<std::uint64_t>(blocks.size()));
-            add_capacity_bytes(estimated_released_cfg_block_bytes, blocks.capacity(), sizeof(GlobalDfgBlock));
+            add_capacity_bytes(estimated_released_cfg_block_bytes, blocks.capacity(), sizeof(FunctionWorkBlock));
+            add_capacity_bytes(released_cfg_block_row_capacity_bytes, blocks.capacity(), sizeof(FunctionWorkBlock));
+            add_capacity_bytes(released_cfg_instruction_offset_capacity_bytes,
+                               item.graph->block_instruction_offsets.capacity(), sizeof(std::uint64_t));
+            add_capacity_bytes(released_cfg_operation_membership_capacity_bytes,
+                               item.graph->block_operation_ids.capacity(), sizeof(GlobalDfgId));
+            add_capacity_bytes(estimated_released_cfg_block_bytes,
+                               item.graph->block_instruction_offsets.capacity(), sizeof(std::uint64_t));
+            add_capacity_bytes(estimated_released_cfg_block_bytes, item.graph->block_operation_ids.capacity(),
+                               sizeof(GlobalDfgId));
             for (const auto& block : blocks) {
                 add_saturated(released_cfg_instruction_count,
-                              static_cast<std::uint64_t>(block.instructions.size()));
+                              static_cast<std::uint64_t>(block.instruction_offsets.size()));
                 add_saturated(released_cfg_operation_membership_count,
                               static_cast<std::uint64_t>(block.operations.size()));
-                add_saturated(released_cfg_edge_membership_count,
-                              static_cast<std::uint64_t>(block.predecessors.size()));
-                add_saturated(released_cfg_edge_membership_count,
-                              static_cast<std::uint64_t>(block.successors.size()));
-                add_capacity_bytes(estimated_released_cfg_block_bytes, block.instructions.capacity(), sizeof(Address));
-                add_capacity_bytes(estimated_released_cfg_block_bytes, block.operations.capacity(), sizeof(GlobalDfgId));
-                add_capacity_bytes(estimated_released_cfg_block_bytes, block.predecessors.capacity(), sizeof(GlobalDfgId));
-                add_capacity_bytes(estimated_released_cfg_block_bytes, block.successors.capacity(), sizeof(GlobalDfgId));
             }
-            std::vector<GlobalDfgBlock>{}.swap(blocks);
+            blocks.clear();
+            item.graph->block_instruction_offsets.clear();
+            item.graph->block_operation_ids.clear();
         }
         cfg_block_release_span.attribute("class_recovery.cfg_block_release.block_count",
                                          bounded_telemetry_count(released_cfg_block_count));
@@ -14601,11 +15046,23 @@ public:
                                          bounded_telemetry_count(released_cfg_edge_membership_count));
         cfg_block_release_span.attribute("class_recovery.cfg_block_release.estimated_bytes",
                                          bounded_telemetry_count(estimated_released_cfg_block_bytes));
+        cfg_block_release_span.attribute("class_recovery.cfg_block_release.block_row_capacity_bytes",
+                                         bounded_telemetry_count(released_cfg_block_row_capacity_bytes));
+        cfg_block_release_span.attribute(
+            "class_recovery.cfg_block_release.instruction_offset_capacity_bytes",
+            bounded_telemetry_count(released_cfg_instruction_offset_capacity_bytes));
+        cfg_block_release_span.attribute(
+            "class_recovery.cfg_block_release.operation_membership_capacity_bytes",
+            bounded_telemetry_count(released_cfg_operation_membership_capacity_bytes));
+        cfg_block_release_span.attribute("class_recovery.cfg_block_release.storage_strategy",
+                                         "compact_block_rows_with_flat_pmr_offsets_and_operation_ids");
+        cfg_block_release_span.attribute("class_recovery.cfg_block_release.logical_references_cleared", true);
+        cfg_block_release_span.attribute("class_recovery.cfg_block_release.physical_release_completed", false);
         cfg_block_release_span.attribute("class_recovery.cfg_block_release.estimate_scope",
-                                         "vector_capacity_only");
-        cfg_block_release_span.result("released");
+                                         "compact_block_rows_and_flat_coordinate_arena_capacity; monotonic arena backing is released at graph-projection scope end");
+        cfg_block_release_span.result("references_cleared");
         telemetry::log_required(
-            telemetry::Severity::info, "class_recovery", "Released consumed CFG block projection storage",
+            telemetry::Severity::info, "class_recovery", "Cleared consumed CFG block projection references",
             std::array{
                 telemetry::Field{"block_count", bounded_telemetry_count(released_cfg_block_count)},
                        telemetry::Field{"instruction_count",
@@ -14615,7 +15072,17 @@ public:
                        telemetry::Field{"edge_membership_count",
                                         bounded_telemetry_count(released_cfg_edge_membership_count)},
                        telemetry::Field{"estimated_bytes",
-                                        bounded_telemetry_count(estimated_released_cfg_block_bytes)}});
+                                        bounded_telemetry_count(estimated_released_cfg_block_bytes)},
+                       telemetry::Field{"block_row_capacity_bytes",
+                                        bounded_telemetry_count(released_cfg_block_row_capacity_bytes)},
+                       telemetry::Field{"instruction_offset_capacity_bytes",
+                                        bounded_telemetry_count(released_cfg_instruction_offset_capacity_bytes)},
+                       telemetry::Field{"operation_membership_capacity_bytes",
+                                        bounded_telemetry_count(released_cfg_operation_membership_capacity_bytes)},
+                       telemetry::Field{"logical_references_cleared", true},
+                       telemetry::Field{"physical_release_completed", false},
+                       telemetry::Field{"storage_release_scope",
+                                        "PMR rows cleared; monotonic arena backing released at graph-projection scope end"}});
 
         cfg_block_release_span_storage.reset();
 
@@ -14763,11 +15230,7 @@ public:
                                                          &FunctionWorkOperation::id);
                 if (operation == owner.graph->operations.end())
                     break;
-                const auto operation_index =
-                    static_cast<std::size_t>(std::distance(owner.graph->operations.begin(), operation));
-                const bool pcode_storage_elided =
-                    operation_index < owner.pcode_storage_elided_by_operation.size() &&
-                    owner.pcode_storage_elided_by_operation[operation_index] != 0U;
+                const bool pcode_storage_elided = operation->low_pcode.storage_operands_elided;
                 const auto pcode_input_count = pcode_storage_elided
                                                    ? operation->inputs.size()
                                                    : graph_pcode_input_storage_range(*owner.graph, *operation).size();
@@ -16566,6 +17029,7 @@ public:
         // Shared absolute-memory routes connect values across isolated graphs. They remain may-facts because the
         // service has no whole-program execution order, but exact byte intersections still preserve bit provenance.
         {
+        observe_stage("global_memory_transfers");
         telemetry::Span global_memory_span{"class_recovery.global_memory_transfers",
                                            telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                            "class_recovery"};
@@ -17200,7 +17664,18 @@ public:
                            telemetry::Field{"target_snapshot_version",
                                             static_cast<std::int64_t>(inventory.target_snapshot_version)}});
         }
-        if (model->functions.size() == inventory.total_function_count) {
+        const bool complete_static_dispatch_inventory = model->functions.size() == inventory.total_function_count;
+        if (!complete_static_dispatch_inventory) {
+            // A partial inventory cannot prove that the discovered candidates are exhaustive, but the bodies and
+            // image facts we did receive still provide useful positive evidence for known CALLIND expressions.
+            // Keep those candidates as may facts and retain this frontier instead of skipping the entire analysis.
+            model->complete = false;
+            model->frontiers.push_back(SemanticFrontier{
+                "static_dispatch_inventory_partial", std::nullopt, std::nullopt,
+                "Static CALLIND discovery ran over the available function bodies, but the inventory is partial; "
+                "candidate targets remain may evidence and omitted bodies may reveal additional targets."});
+        }
+        if (!model->functions.empty()) {
             std::map<Address, std::vector<std::uint32_t>> function_indexes_by_entry;
             for (std::uint32_t function_index = 0; function_index < model->functions.size(); ++function_index)
                 function_indexes_by_entry[model->functions[function_index].function.entry].push_back(function_index);
@@ -17455,8 +17930,25 @@ public:
                         std::unique(target_fact.image_read_indexes.begin(), target_fact.image_read_indexes.end()),
                         target_fact.image_read_indexes.end());
                     if (target_fact.image_read_indexes.empty() && target_fact.candidate_entries.empty() &&
-                        !has_overlay_target_row)
+                        !has_overlay_target_row) {
+                        if (!evaluated.complete) {
+                            model->complete = false;
+                            model->frontiers.push_back(SemanticFrontier{
+                                evaluated.incomplete_reason.empty() ? "static_dispatch_expression_unresolved"
+                                                                    : evaluated.incomplete_reason,
+                                call_operation->second, std::nullopt,
+                                "Static CALLIND evaluation found no concrete target and could not resolve every "
+                                "target-expression dependency." +
+                                    (evaluated.unresolved_value_id
+                                         ? " First unresolved value ID: " +
+                                               std::to_string(*evaluated.unresolved_value_id) + "."
+                                         : std::string{}) +
+                                    (evaluated.incomplete_detail.empty()
+                                         ? std::string{}
+                                         : " Memory resolution: " + evaluated.incomplete_detail + ".")});
+                        }
                         continue;
+                    }
 
                     static_dispatch_candidate_count += target_fact.candidate_entries.size();
                     const auto explicit_target_seed = analysis_target_overlay->facts_by_call_site.find(call.id);
@@ -17489,11 +17981,6 @@ public:
                     model->indirect_call_targets.push_back(std::move(target_fact));
                 }
             }
-        } else {
-            model->complete = false;
-            model->frontiers.push_back(SemanticFrontier{"static_dispatch_inventory_partial", std::nullopt, std::nullopt,
-                "Automatic target feedback was skipped because the model did "
-                                                        "not include every installed function body."});
         }
         // Static-dispatch target rows now carry durable read IDs and the model owns every read fact; no later metadata
         // probe uses the interning map, so drop its address keys before the relocation lookup directory is populated.
@@ -22189,6 +22676,7 @@ public:
         // same-function full-width byte mappings into exact type constraints; packed fragments remain represented
         // by their canonical bit-range facts until the type solver can preserve partial-width requirements.
         {
+            observe_stage("memory_state_type_transfers");
             telemetry::Span memory_type_span{"class_recovery.memory_state_type_transfers",
                                              telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                              "class_recovery"};
@@ -24577,6 +25065,7 @@ public:
             // The memory resolver's exact source-to-load facts become type-flow proof only after the independent
             // call-route binder has checked pointer-base substitution and caller path context. Transfer certainty
             // remains bounded by every premise, so a MAY ABI binding cannot become MUST bit identity.
+            observe_stage("interprocedural_memory_type_transfers");
             telemetry::Span memory_type_span{"class_recovery.interprocedural_memory_type_transfers",
                                              telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                              "class_recovery"};
@@ -25558,6 +26047,7 @@ public:
         std::uint64_t use_observation_dense_memory_access_lookup_rows_avoided{};
         std::uint64_t use_observation_call_boundary_pointer_rows_avoided{};
         {
+            observe_stage("derive_use_observations");
             // Close this stage span before later whole-program passes so its duration measures role derivation only.
             telemetry::Span use_observation_span{"class_recovery.derive_use_observations",
                                                   telemetry::current_operation_id(),
@@ -25607,9 +26097,9 @@ public:
         // preserves the difference between a published pointer value and the global/TLS slot that stores it.
         const auto points_to_budget_exhausted =
             derive_abstract_memory_facts(*model, work, policy.maximum_work_items, query_environment_session_identity);
-        // Use-observation and abstract-memory derivation both inspect raw accesses, so reclaim them only after both
-        // stages finish. Their durable role, points-to, and memory-state products now own the facts later projections
-        // use.
+        // Use-observation and abstract-memory derivation both inspect raw accesses, so clear their logical rows only
+        // after both stages finish. Their durable role, points-to, and memory-state products now own the facts later
+        // projections use. The monotonic PMR backing remains mapped until graph-projection teardown.
         std::optional<telemetry::Span> memory_access_release_span;
         memory_access_release_span.emplace("class_recovery.release_consumed_memory_accesses",
                                            telemetry::current_operation_id(),
@@ -25628,37 +26118,51 @@ public:
             }
             add_capacity_bytes(estimated_released_memory_access_bytes,
                                item.graph->memory_access_predecessor_ids.capacity(), sizeof(GlobalDfgId));
-            std::vector<FunctionWorkMemoryAccess>{}.swap(accesses);
-            std::vector<GlobalDfgId>{}.swap(item.graph->memory_access_predecessor_ids);
+            accesses.clear();
+            item.graph->memory_access_predecessor_ids.clear();
         }
         memory_access_release_span->attribute("class_recovery.memory_access_release.access_count",
             bounded_telemetry_count(released_memory_access_count));
         memory_access_release_span->attribute("class_recovery.memory_access_release.predecessor_count",
             bounded_telemetry_count(released_memory_predecessor_count));
-        memory_access_release_span->attribute("class_recovery.memory_access_release.estimated_bytes",
+        memory_access_release_span->attribute("class_recovery.memory_access_release.estimated_capacity_bytes",
             bounded_telemetry_count(estimated_released_memory_access_bytes));
         memory_access_release_span->attribute("class_recovery.memory_access_release.remaining_access_count",
                                               std::int64_t{0});
+        memory_access_release_span->attribute("class_recovery.memory_access_release.logical_references_cleared", true);
+        memory_access_release_span->attribute("class_recovery.memory_access_release.physical_release_completed",
+                                              false);
         memory_access_release_span->attribute("class_recovery.memory_access_release.estimate_scope",
-                                              "vector_capacity_only");
-        memory_access_release_span->result("released");
+                                              "pmr_vector_capacity_only_backing_retained_until_projection_scope_end");
+        memory_access_release_span->result("references_cleared");
         span.attribute("class_recovery.memory_access_release.remaining_access_count", std::int64_t{0});
         telemetry::log_required(
-            telemetry::Severity::info, "class_recovery", "Released consumed memory-access projection storage",
+            telemetry::Severity::info, "class_recovery", "Cleared consumed memory-access projection references",
             std::array{
                 telemetry::Field{"access_count", bounded_telemetry_count(released_memory_access_count)},
                        telemetry::Field{"predecessor_count",
                                         bounded_telemetry_count(released_memory_predecessor_count)},
-                       telemetry::Field{"estimated_bytes",
+                       telemetry::Field{"logical_references_cleared", true},
+                       telemetry::Field{"physical_release_completed", false},
+                       telemetry::Field{"estimated_capacity_bytes",
                                         bounded_telemetry_count(estimated_released_memory_access_bytes)}});
         memory_access_release_span.reset();
         derive_observed_layout_shapes(*model);
         // Every graph-backed evidence pass has finished at this point. Guard text still needs each function's compact
         // unique-space alpha map, but it does not need the large operation/value/CFG projection beside that map.
+        observe_stage("graph_projection_release");
         std::optional<telemetry::Span> graph_projection_release_span;
         graph_projection_release_span.emplace("class_recovery.release_consumed_graph_projections",
                                               telemetry::current_operation_id(),
             telemetry::SpanKind::internal, "class_recovery");
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.projection_scratch.allocated_bytes", std::int64_t{});
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.projection_scratch.mapped_bytes", std::int64_t{});
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.projection_scratch.extent_count", std::int64_t{});
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.projection_scratch.released", false);
         std::uint64_t released_graph_projection_function_count{};
         std::uint64_t released_graph_projection_operation_count{};
         std::uint64_t released_graph_projection_value_count{};
@@ -25718,8 +26222,6 @@ public:
                                sizeof(FunctionWorkCallEntryProof));
             add_capacity_bytes(estimated_released_graph_projection_vector_bytes, graph.local_input_reads.capacity(),
                                sizeof(FunctionWorkLocalInputRead));
-            add_capacity_bytes(estimated_released_graph_projection_vector_bytes,
-                               item.pcode_storage_elided_by_operation.capacity(), sizeof(std::uint8_t));
             for (const auto& operation : graph.operations) {
                 add_saturated(released_graph_projection_operation_input_count,
                               static_cast<std::uint64_t>(operation.inputs.size()));
@@ -25830,9 +26332,18 @@ public:
             // Admitted manifests retain the interned profiles; only each FunctionWork's shared reference is released.
             item.calling_convention_profile.reset();
             item.effect_profile.reset();
-            std::vector<std::uint8_t>{}.swap(item.pcode_storage_elided_by_operation);
             item.graph.reset();
         }
+        const auto projection_scratch_allocated_bytes = graph_projection_scratch_arena
+            ? graph_projection_scratch_arena->allocated_bytes() : 0U;
+        const auto projection_scratch_mapped_bytes = graph_projection_scratch_arena
+            ? graph_projection_scratch_arena->mapped_bytes() : 0U;
+        const auto projection_scratch_extent_count = graph_projection_scratch_arena
+            ? graph_projection_scratch_arena->extent_count() : 0U;
+        const bool graph_projection_scratch_released = std::ranges::none_of(
+            work, [](const FunctionWork& item) { return item.graph != nullptr; });
+        if (graph_projection_scratch_released)
+            graph_projection_scratch_arena.reset();
         const auto released_storage_space_count = storage_space_pool.size();
         const auto released_storage_space_pool_bytes = storage_space_pool.estimated_payload_bytes();
         storage_space_pool.release();
@@ -25956,11 +26467,28 @@ public:
             "class_recovery.graph_projection_release.function_work_descriptor_capacity_bytes",
             bounded_telemetry_count(graph_staging_function_work_capacity_bytes));
         graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.graph_owner_ownership", "unique");
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.graph_owner_pointer_bytes_per_function",
+            static_cast<std::int64_t>(sizeof(decltype(FunctionWork::graph))));
+        graph_projection_release_span->attribute(
             "class_recovery.graph_projection_release.unique_storage_slot_capacity_bytes",
             bounded_telemetry_count(graph_staging_unique_slot_capacity_bytes));
         graph_projection_release_span->attribute(
             "class_recovery.graph_projection_release.tracked_graph_staging_capacity_bytes",
             bounded_telemetry_count(graph_staging_tracked_capacity_bytes));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.projection_scratch.allocated_bytes",
+            bounded_telemetry_count(projection_scratch_allocated_bytes));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.projection_scratch.mapped_bytes",
+            bounded_telemetry_count(projection_scratch_mapped_bytes));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.projection_scratch.extent_count",
+            bounded_telemetry_count(projection_scratch_extent_count));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.projection_scratch.released",
+            graph_projection_scratch_released);
         graph_projection_release_span->attribute(
             "class_recovery.graph_projection_release.tracked_capacity_scope",
             "disjoint_graph_vectors_profiles_and_guard_map_rows_plus_function_work_rows_and_unique_slot_arena; "
@@ -26011,7 +26539,14 @@ public:
                        telemetry::Field{"unique_storage_slot_capacity_bytes",
                                         bounded_telemetry_count(graph_staging_unique_slot_capacity_bytes)},
                        telemetry::Field{"tracked_graph_staging_capacity_bytes",
-                                        bounded_telemetry_count(graph_staging_tracked_capacity_bytes)}});
+                                        bounded_telemetry_count(graph_staging_tracked_capacity_bytes)},
+                       telemetry::Field{"projection_scratch_allocated_bytes",
+                                        bounded_telemetry_count(projection_scratch_allocated_bytes)},
+                       telemetry::Field{"projection_scratch_mapped_bytes",
+                                        bounded_telemetry_count(projection_scratch_mapped_bytes)},
+                       telemetry::Field{"projection_scratch_extent_count",
+                                        bounded_telemetry_count(projection_scratch_extent_count)},
+                       telemetry::Field{"projection_scratch_released", graph_projection_scratch_released}});
         graph_projection_release_span.reset();
         // Guard text needs only sorted unique-space alpha slots after graph processing has finished. Retain fixed
         // begin/count descriptors into the shared arena so large work records and per-function slot buffers can leave.
@@ -29950,7 +30485,8 @@ public:
     [[nodiscard]] Result<SemanticSnapshotPublication>
     build_and_publish_snapshot(IGlobalDataFlowService& global_dfg, std::string_view program_identity,
         ISemanticSnapshotStore& snapshot_store, const ClassRecoveryBuildPolicy& policy,
-        const SemanticProgramSourceManifest& source_manifest) override {
+        const SemanticProgramSourceManifest& source_manifest,
+        const std::function<Result<void>(const ProgramSemanticModel&)>& before_snapshot_publication) override {
         telemetry::Span span{"class_recovery.build_and_publish_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "class_recovery"};
         span.attribute("class_recovery.publication.snapshot_format", std::string_view{"compact_cbor_tables"});
@@ -29988,8 +30524,26 @@ public:
             return std::unexpected(error);
         }
 
+        if (before_snapshot_publication) {
+            telemetry::Span observer_span{"class_recovery.publication.before_snapshot_observer",
+                                          telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                          "class_recovery"};
+            observer_span.attribute("class_recovery.publication.model_id", (*built)->model_id);
+            observer_span.attribute("class_recovery.publication.observer_present", true);
+            auto observed = before_snapshot_publication(**built);
+            if (!observed) {
+                observer_span.fail(observed.error(), "materialize_prepublication_query_index");
+                span.fail(observed.error(), "before_snapshot_publication_observer");
+                return std::unexpected(observed.error());
+            }
+            observer_span.attribute("class_recovery.publication.occurrence_count",
+                                    static_cast<std::int64_t>((*built)->occurrences.size()));
+            observer_span.result("completed");
+        }
+
         std::optional<Error> encoding_error;
         std::uint64_t encoded_byte_count{};
+        notify_build_stage(policy, "snapshot_encoding");
         auto stored = snapshot_store.publish_snapshot_stream(
             [&](ISemanticSnapshotOutput& output) -> Result<void> {
                 auto encoded = encode_compact_semantic_snapshot_to(**built, output, policy.is_cancelled);

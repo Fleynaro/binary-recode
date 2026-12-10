@@ -550,7 +550,8 @@ private:
             return;
         }
         const bool retryable = result.error().code != core::DiagnosticCode::invalid_argument &&
-                               result.error().code != core::DiagnosticCode::unsupported;
+                               result.error().code != core::DiagnosticCode::unsupported &&
+                               result.error().code != core::DiagnosticCode::resource_limit_exceeded;
         const auto exponent = std::min<std::uint32_t>(record.attempt_count > 0U ? record.attempt_count - 1U : 0U,
                                                        8U);
         const auto retry_delay = std::chrono::milliseconds{250} * (std::uint64_t{1} << exponent);

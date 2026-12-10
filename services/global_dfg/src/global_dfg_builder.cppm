@@ -1234,23 +1234,34 @@ private:
     void build_call_boundaries() {
         telemetry::Span span{"global_dfg.index_call_boundaries", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg", nullptr, stage_telemetry_enabled_};
+        std::size_t direct_targets_recovered_from_instruction_flow{};
         for (const auto& operation : graph_.operations) {
             const auto opcode = operation.low_pcode.opcode;
             const auto raw_target = !operation.low_pcode.inputs.empty()
                                         ? std::optional<StorageLocation>{operation.low_pcode.inputs.front()}
                                         : std::nullopt;
+            const auto instruction_index = instruction_indices_.find(address_key(operation.instruction_address));
+            const Instruction* const source_instruction =
+                instruction_index != instruction_indices_.end() && instruction_index->second < instructions_.size()
+                    ? instructions_[instruction_index->second]
+                    : nullptr;
+            const bool has_flow_proven_direct_target = source_instruction && source_instruction->flow.target &&
+                source_instruction->flow.target->space == input_.function.key.entry.space &&
+                (source_instruction->flow.kind == FlowKind::call ||
+                 source_instruction->flow.kind == FlowKind::conditional_call);
             GlobalDfgCallBoundary boundary;
             bool is_call = opcode == PcodeOpcode::call || opcode == PcodeOpcode::call_ind;
             if (opcode == PcodeOpcode::call)
-                boundary.kind = raw_target && is_constant(*raw_target) ? GlobalDfgCallKind::direct
-                                                                       : GlobalDfgCallKind::unknown;
+                boundary.kind = (raw_target && is_constant(*raw_target)) || has_flow_proven_direct_target
+                                    ? GlobalDfgCallKind::direct
+                                    : GlobalDfgCallKind::unknown;
             else if (opcode == PcodeOpcode::call_ind)
                 boundary.kind = GlobalDfgCallKind::indirect;
             else if ((opcode == PcodeOpcode::branch || opcode == PcodeOpcode::branch_ind) &&
+                     source_instruction &&
                      operation.pcode_ordinal + 1U ==
-                         instructions_[instruction_indices_.at(address_key(operation.instruction_address))]
-                             ->pcode.operations.size()) {
-                const auto& instruction = *instructions_[instruction_indices_.at(address_key(operation.instruction_address))];
+                         source_instruction->pcode.operations.size()) {
+                const auto& instruction = *source_instruction;
                 const bool has_explicit_successors = std::ranges::any_of(
                     input_.explicit_successors, [&](const GlobalDfgControlSuccessor& successor) {
                         return successor.source_instruction == operation.instruction_address;
@@ -1283,12 +1294,22 @@ private:
             boundary.id = function_prefix + "/g:" + std::to_string(graph_.graph_version) + "/call:" +
                           std::to_string(operation.instruction_address.offset) + ":" +
                           std::to_string(operation.pcode_ordinal);
-            if (raw_target && is_constant(*raw_target))
+            if (raw_target && is_constant(*raw_target)) {
                 boundary.direct_target = raw_target->offset;
+            } else if (boundary.kind == GlobalDfgCallKind::direct && has_flow_proven_direct_target) {
+                // Some decoder/address-space adapters express the CALL P-code target as a non-const varnode even
+                // though instruction flow has the exact direct destination. Preserve that established control-flow
+                // fact so the global call graph and ABI input resolver can cross the boundary without guessing from
+                // the varnode bits. Indirect calls stay indirect because FlowInfo uses an indirect flow kind.
+                boundary.direct_target = source_instruction->flow.target->offset;
+                ++direct_targets_recovered_from_instruction_flow;
+            }
             graph_.call_site_index.emplace(boundary.id, graph_.call_boundaries.size());
             graph_.call_boundaries.push_back(std::move(boundary));
         }
         span.attribute("recode.global_dfg.call_count", static_cast<std::int64_t>(graph_.call_boundaries.size()));
+        span.attribute("recode.global_dfg.call_direct_targets_recovered_from_instruction_flow",
+                       static_cast<std::int64_t>(direct_targets_recovered_from_instruction_flow));
         span.result("ok");
     }
 

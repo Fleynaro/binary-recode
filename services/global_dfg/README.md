@@ -54,9 +54,21 @@ also carries a digest-only source-body manifest captured before the builder
 releases its decoded instructions. It reports exact-byte coverage, a complete-body digest only when every instruction
 encoding is present, and contiguous exact-byte ranges; raw encodings are not copied into the derived graph metadata.
 
+Runtime generation readers restore a cold graph through `IGlobalDataFlowService::restore_function_at_revision`, which
+rebuilds the canonical local graph with its exact persisted graph revision and preserves the separately recorded
+caller-assigned source-body revision. New source publications continue to use `build_function`/`build_functions` and
+receive new graph revisions. Exact restoration rejects a conflicting revision already installed for that function;
+function-qualified identities let a fresh service load immutable members in any revision order without rewriting their
+stable node IDs.
+
 Bulk consumers such as Class Recovery set `GlobalDfgGraphLeasePolicy::aggregate_telemetry` when the enclosing analysis
 records function and duration totals, avoiding one exported lease span and nested cold-body reload spans per function.
-Standalone leases retain detailed spans by default. Bulk call-boundary queries can use
+Class Recovery also requests `release_cached_body_after_acquire`: after the revision-pinned lease owns the graph, the
+service drops its own LRU reference so the compact PSM projection does not overlap with a second service-owned copy.
+The lease and any other active public handles remain valid; the release only affects the service cache and is reported
+by `recode.global_dfg.graph_body.cached_reference_released`. This limits duplicate residency by the configured graph
+cache budget during handoff, but later PSM queries can repopulate that cache, so it is not a whole-build memory cap.
+Standalone leases retain detailed spans and cache behavior by default. Bulk call-boundary queries can use
 `GlobalDfgQueryPolicy::aggregate_call_boundary_query_telemetry`; this also suppresses nested cold-body reload and
 per-record body-store spans. Storage behavior and failure diagnostics remain unchanged; standalone I/O stays detailed.
 
@@ -350,6 +362,15 @@ continuation cannot be retained, the response becomes incomplete and exposes a f
 foreign, altered, replayed, or stale-graph cursors return typed errors. Clients that stop early can call
 `release_value_flow_cursor` to return retained memory immediately. The existing `forward_value_flow` and
 `backward_value_flow` materialized APIs remain available.
+Both process-local cursor caches also expire abandoned sessions after
+`GlobalDfgServiceOptions::cursor_idle_timeout` (five minutes by default). Expiration is checked during cursor lookup
+and before new-session admission, releases the corresponding byte charge, and returns the existing typed expired
+cursor error when a client resumes too late. Cursor memory therefore remains bounded even if no later query arrives
+to trigger LRU pressure.
+An embedding runtime may report a bounded query-preparation limit (for example, a partial caller/callee body restore)
+through `GlobalDfgValueFlowPageRequest::query_preparation_incomplete_reason`. The first page records that limit as
+an unknown frontier at the requested origin, marks the result incomplete, and retains it in the service-owned cursor
+checkpoint so every continuation page preserves the same coverage warning.
 Slice and transparent value-flow results include a bounded set of structured frontiers alongside the legacy first
 `incomplete_reason`. Each record retains the nearest known node, selected bit ranges when applicable, route guard,
 call-site chain, certainty, and stable reason; `frontiers_truncated` distinguishes a bounded sample from an exhaustive

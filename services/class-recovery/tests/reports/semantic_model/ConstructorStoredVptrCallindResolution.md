@@ -15,7 +15,7 @@ The caller installs a runtime vptr with a local STORE, reloads it, then dispatch
 | Memory accesses / transparent queries | 5 / 3 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 37 / 6 / 42 / 4 |
+| Relations / fields / type uses / frontiers | 37 / 6 / 42 / 3 |
 | Source instructions / exact encodings / observed bytes | 9 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -76,7 +76,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 | CALLIND | Candidate function bodies | Candidate entries | Local flow edges | Residual unknown | Expression complete |
 |---|---|---|---:|---|---|
-| F2/O6 | constructor_dispatch_method | `ram:0xa51000` | 6 | yes | no |
+| F2/O6 | constructor_dispatch_method | `ram:0xa51000` | 6 | yes | yes |
 
 | Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |
 |---|---|---|---:|---:|---|---|---|---|
@@ -103,7 +103,7 @@ flowchart LR
   STATIC_FLOW_0_21 -->|SSA dependency / must| STATIC_FLOW_0_22
   STATIC_FLOW_0_22["constructor_dispatch_caller/O5 / LOAD"]
   STATIC_FLOW_0_23["constructor_dispatch_caller/O6 / CALLIND"]
-  STATIC_FLOW_0_22 -.->|indirect target / may| STATIC_FLOW_0_23
+  STATIC_FLOW_0_22 -->|indirect target / must| STATIC_FLOW_0_23
   STATIC_READ_0_0["ram:0xa60008 / 8 byte(s) / absolute relocation"]
   STATIC_READ_0_0 -->|image bytes consumed by LOAD| STATIC_FLOW_0_22
   STATIC_TARGET_0_0(["ram:0xa51000"])
@@ -489,7 +489,6 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **static_dispatch_symbolic_input** at `constructor_dispatch_caller/O6` / context C3: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `constructor_dispatch_caller/O6` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
 - **unknown_memory_endianness** at `constructor_dispatch_caller/O3` / G2 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
 - **local_store_not_proven_reaching** at `constructor_dispatch_caller/O5` / G3 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

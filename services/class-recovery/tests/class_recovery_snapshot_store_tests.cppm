@@ -989,6 +989,38 @@ TEST(ClassRecoverySnapshotStore, EnforcesRecordLimitsAndRejectsInvalidConfigurat
     EXPECT_EQ(invalid_limits.error().code, DiagnosticCode::invalid_argument);
 }
 
+/// Proves the runtime can keyset-scan snapshot metadata without reading encoded snapshot payloads.
+TEST(ClassRecoverySnapshotStore, SnapshotGenerationPagesAreOrderedAndBounded) {
+    ScopedSnapshotStoreDirectory directory{"generation-page"};
+    FileSemanticSnapshotStore store{directory.path()};
+    const auto empty_probe = store.has_indexed_snapshots_without_migration();
+    ASSERT_TRUE(empty_probe) << (empty_probe ? "" : empty_probe.error().message);
+    EXPECT_FALSE(*empty_probe);
+    const auto first = store.publish_snapshot("first snapshot payload");
+    const auto second = store.publish_snapshot("second snapshot payload");
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    ASSERT_TRUE(second) << (second ? "" : second.error().message);
+    ASSERT_NE(*first, *second);
+    const auto populated_probe = store.has_indexed_snapshots_without_migration();
+    ASSERT_TRUE(populated_probe) << (populated_probe ? "" : populated_probe.error().message);
+    EXPECT_TRUE(*populated_probe);
+
+    const auto first_page = store.snapshot_generation_page({}, 1U);
+    ASSERT_TRUE(first_page) << (first_page ? "" : first_page.error().message);
+    ASSERT_EQ(first_page->entries.size(), 1U);
+    EXPECT_TRUE(first_page->has_more);
+    EXPECT_EQ(first_page->entries.front().second.state, SnapshotQuotaGenerationState::committed);
+    const auto next_page = store.snapshot_generation_page(first_page->entries.front().first, 1U);
+    ASSERT_TRUE(next_page) << (next_page ? "" : next_page.error().message);
+    ASSERT_EQ(next_page->entries.size(), 1U);
+    EXPECT_FALSE(next_page->has_more);
+    EXPECT_GT(next_page->entries.front().first, first_page->entries.front().first);
+    const auto finished = store.snapshot_generation_page(next_page->entries.front().first, 1U);
+    ASSERT_TRUE(finished) << (finished ? "" : finished.error().message);
+    EXPECT_TRUE(finished->entries.empty());
+    EXPECT_FALSE(finished->has_more);
+}
+
 /// Proves concurrent same-byte callers converge on one immutable locator and a single readable generation.
 /// The repository lock protects quota measurement and prevents readers from racing publication within one process.
 TEST(ClassRecoverySnapshotStore, ConcurrentIdenticalPublicationsConverge) {

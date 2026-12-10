@@ -49,6 +49,10 @@ protected:
         fixture_path_for_general_tests_ = std::filesystem::path(RECODE_RUNTIME_RPC_FIXTURE_PATH);
         fixture_path_ = fixture_path_for_general_tests_;
         snapshot_fixture_path_ = std::filesystem::path(RECODE_RUNTIME_RPC_SNAPSHOT_FIXTURE_PATH);
+#ifdef RECODE_RUNTIME_RPC_PROGRAM_ANALYSIS_FIXTURE_PATH
+        program_analysis_fixture_path_ =
+            std::filesystem::path(RECODE_RUNTIME_RPC_PROGRAM_ANALYSIS_FIXTURE_PATH);
+#endif
         const auto process_id =
 #ifdef _WIN32
             static_cast<std::uint64_t>(GetCurrentProcessId());
@@ -69,9 +73,22 @@ protected:
         }
         project_roots_.push_back(project_root_);
         fixture_project_root_count_ = 0U;
-        if (!std::filesystem::is_regular_file(fixture_path_) || !std::filesystem::is_regular_file(snapshot_fixture_path_)) {
+        const bool missing_required_fixture = !std::filesystem::is_regular_file(fixture_path_) ||
+                                              !std::filesystem::is_regular_file(snapshot_fixture_path_);
+#ifdef RECODE_RUNTIME_RPC_PROGRAM_ANALYSIS_FIXTURE_PATH
+        const bool missing_program_analysis_fixture =
+            !std::filesystem::is_regular_file(program_analysis_fixture_path_);
+#else
+        constexpr bool missing_program_analysis_fixture = false;
+#endif
+        if (missing_required_fixture || missing_program_analysis_fixture) {
             setup_error_ = "A real RPC fixture is missing: compact='" + fixture_path_.string() + "', snapshot='" +
+#ifdef RECODE_RUNTIME_RPC_PROGRAM_ANALYSIS_FIXTURE_PATH
+                           snapshot_fixture_path_.string() + "', program-analysis='" +
+                           program_analysis_fixture_path_.string() + "'";
+#else
                            snapshot_fixture_path_.string() + "'";
+#endif
             return;
         }
         service_ = std::make_unique<BackendService>(DebuggerSessionHosting::managed_workers,
@@ -168,8 +185,20 @@ protected:
             test_name == "GenericSourceFileSharesTypeFunctionAndGlobalMembers" ||
             test_name == "RuntimePatchArtifactRpcCreatesCallbackSourceAndSnapshotAdapter" ||
             test_name == "GeneratedFunctionHeadersImportUsedPrimitiveAliases";
+#ifdef RECODE_RUNTIME_RPC_PROGRAM_ANALYSIS_FIXTURE_PATH
+        const bool needs_program_analysis_fixture =
+            test_name == "ProgramAnalysisRpcValueFlowTraversesPublishedGenerationAfterReopen" ||
+            test_name == "ProgramAnalysisRpcResolvesPersistedCallindAfterReopen";
+        const auto& desired_fixture = needs_program_analysis_fixture ? program_analysis_fixture_path_
+                                   : needs_expanded_fixture     ? snapshot_fixture_path_
+                                                                : fixture_path_for_general_tests_;
+#else
         const auto& desired_fixture = needs_expanded_fixture ? snapshot_fixture_path_ : fixture_path_for_general_tests_;
-        if (fixture_path_ == desired_fixture)
+#endif
+        // This case validates a concrete CALL instruction, so it must start from the binary's canonical Listing rows
+        // rather than a project previously refreshed or rewritten by another shared-fixture scenario.
+        const bool needs_clean_instruction_project = test_name == "GeneratedCallInstructionMapsToCallExpression";
+        if (fixture_path_ == desired_fixture && !needs_clean_instruction_project)
             return;
 
         try {
@@ -1259,47 +1288,63 @@ protected:
         }
     }
 
-    /// Finds one fixture global's canonical project identity through the same bounded search used by the editor.
-    /// @param name Exact case-sensitive data name from the fixture binary.
-    /// @return Stable symbol identity returned by Global Search.
-    /// @throws std::runtime_error When Global Search does not return the requested fixture symbol.
-    [[nodiscard]] static std::string global_id_for_export(std::string_view name) {
+    /// Finds one fixture global's bounded search result by its canonical name or exact exported address.
+    /// @param name Exact case-sensitive data export name from the fixture binary.
+    /// @return The result row whose identity belongs to that export, even if an earlier test changed its display name.
+    /// @throws std::runtime_error When Global Search cannot resolve the fixture export at its expected address.
+    [[nodiscard]] static JsonValue global_search_result_for_export(std::string_view name) {
         const auto search = service().handle(
             "search/global", object({{"query", std::string{name}},
                                      {"filter", "globals"},
                                      {"requestId", "test-global-search-" + std::string{name}}}));
-        const auto result = std::ranges::find_if(search.at("results").array(), [&](const auto& entry) {
+        const auto& results = search.at("results").array();
+        const auto named_result = std::ranges::find_if(results, [&](const auto& entry) {
             const auto& qualified_name = entry.at("name").string();
             const auto qualified_suffix = "::" + std::string{name};
             return entry.at("kind").string() == "globals" &&
                    (qualified_name == name || std::string_view{qualified_name}.ends_with(qualified_suffix));
         });
-        if (result == search.at("results").array().end())
+        if (named_result != results.end())
+            return *named_result;
+
+        // The suite intentionally mutates fixture symbol names in other tests while preserving address identity.
+        // Resolve this exported data symbol by its PE address when the old spelling is no longer searchable by name.
+        const auto preferred_base = preferred_image_base();
+        const auto export_rva = export_relative_address(name);
+        if (export_rva > (std::numeric_limits<std::uint64_t>::max)() - preferred_base)
+            throw std::runtime_error("Analyzer fixture export address overflows the preferred image base");
+        const auto exported_address = std::format("0x{:X}", preferred_base + export_rva);
+        const auto address_result = std::ranges::find_if(results, [&](const auto& entry) {
+            const auto* navigation = entry.find("navigation");
+            const auto* address = navigation == nullptr ? nullptr : navigation->find("address");
+            return entry.at("kind").string() == "globals" && address != nullptr && address->is_string() &&
+                   address->string() == exported_address;
+        });
+        if (address_result != results.end())
+            return *address_result;
+
+        if (results.empty())
             throw std::runtime_error("Analyzer fixture global '" + std::string{name} +
                                      "' is not searchable: " + search.stringify());
-        return result->at("id").string();
+        throw std::runtime_error("Analyzer fixture global '" + std::string{name} + "' at " + exported_address +
+                                 " is not represented by the bounded Global Search result: " + search.stringify());
+    }
+
+    /// Finds one fixture global's canonical project identity through the same bounded search used by the editor.
+    /// @param name Exact case-sensitive data export name from the fixture binary.
+    /// @return Stable symbol identity returned by Global Search.
+    [[nodiscard]] static std::string global_id_for_export(std::string_view name) {
+        return global_search_result_for_export(name).at("id").string();
     }
 
     /// Returns the address-backed dependency key retained for unresolved memory-reference edges.
     /// @param name Exact case-sensitive data name from the fixture binary.
     /// @return Dependency identity exposed by Global Search, or the canonical project ID as a fallback.
     [[nodiscard]] static std::string global_dependency_id_for_export(std::string_view name) {
-        const auto search = service().handle(
-            "search/global", object({{"query", std::string{name}},
-                                     {"filter", "globals"},
-                                     {"requestId", "test-global-search-" + std::string{name}}}));
-        const auto result = std::ranges::find_if(search.at("results").array(), [&](const auto& entry) {
-            const auto& qualified_name = entry.at("name").string();
-            const auto qualified_suffix = "::" + std::string{name};
-            return entry.at("kind").string() == "globals" &&
-                   (qualified_name == name || std::string_view{qualified_name}.ends_with(qualified_suffix));
-        });
-        if (result == search.at("results").array().end())
-            throw std::runtime_error("Analyzer fixture global '" + std::string{name} +
-                                     "' is not searchable: " + search.stringify());
-        const auto* dependency_id = result->find("dependencyEntityId");
+        const auto result = global_search_result_for_export(name);
+        const auto* dependency_id = result.find("dependencyEntityId");
         return dependency_id != nullptr && dependency_id->is_string() ? dependency_id->string()
-                                                                       : result->at("id").string();
+                                                                       : result.at("id").string();
     }
 
     /// Returns a valid instruction listing entry for marker and navigation tests.
@@ -1406,6 +1451,10 @@ protected:
     inline static std::filesystem::path fixture_path_for_general_tests_;
     /// Expanded static-CRT image paired with the snapshot universality TTD recording.
     inline static std::filesystem::path snapshot_fixture_path_;
+#ifdef RECODE_RUNTIME_RPC_PROGRAM_ANALYSIS_FIXTURE_PATH
+    /// Small exported caller/callee PE used to prove durable interprocedural DFG traversal over the RPC boundary.
+    inline static std::filesystem::path program_analysis_fixture_path_;
+#endif
     /// Temporary project directory currently used by the shared fixture.
     inline static std::filesystem::path project_root_;
     /// Temporary project directories that fixture cleanup must remove.

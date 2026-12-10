@@ -34,9 +34,9 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-fc088850bcef9419...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-184b199097589f71...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-d0ab5c346e233a43...` |
-| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-d5060b38becbd0d4...` |
+| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-f916d9baa3d96e1a...` |
 | Derived complete image-set identity | `unavailable` |
 | Known mapped bytes / regions / relocations | 112 B / 5 / 7 |
 | All provider-mapped modules fully covered | no / unknown coverage |
@@ -49,7 +49,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 | `ram:0x8d0000 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-af5570f5a1810b7a...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-ac43473c7e7faea1...` | read-only, non-executable | little-endian | absolute fallback |
 | `ram:0x8d0100 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-af5570f5a1810b7a...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-ac43473c7e7faea1...` | read-only, non-executable | little-endian | absolute fallback |
 | `ram:0x8d0200 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-af5570f5a1810b7a...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-ac43473c7e7faea1...` | read-only, non-executable | little-endian | absolute fallback |
-| `ram:0x8d0300 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-f976b84a6792a2ba...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-6e8c15034159b478...` | read-only, non-executable | little-endian | absolute fallback |
+| `ram:0x8d0300 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-f976b84a6792a2ba...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-f976b84a6792a2ba...` | read-only, non-executable | little-endian | absolute fallback |
 
 ### Loader relocation facts
 

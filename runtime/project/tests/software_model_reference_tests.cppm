@@ -26,6 +26,7 @@ namespace core = recode::core;
 namespace event_store = recode::runtime::event_store;
 namespace projections = recode::runtime::projections;
 namespace storage = recode::runtime::storage;
+namespace telemetry = recode::observability::telemetry;
 
 /// Creates a clean temporary directory for one SQLite-backed reference projection fixture.
 /// @param suffix Stable short suffix separating independent reference scenarios.
@@ -642,6 +643,53 @@ TEST(SoftwareModelReferenceProjection, AnalyzerReferenceSetsReplaceReplayAndFing
     const auto revision_before_invalid = projection.current_revision();
     EXPECT_FALSE(projection.apply(invalid_event));
     EXPECT_EQ(projection.current_revision(), revision_before_invalid);
+}
+
+/// Verifies indexed entity queries recover from a brief SQLite-ahead-of-reducer commit window.
+TEST(SoftwareModelEntityQuery, PinsTheCommittedCheckpointWhenTheReducerRevisionLags) {
+    const auto project = core::ProjectId{"entity-query-checkpoint-race-project"};
+    const auto ram = core::AddressSpaceId{"ram"};
+    const auto entry = core::Address{ram, 0x4400U};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"entity-query-checkpoint-function"}, entry};
+    function.name = "checkpointed_function";
+    function.body.add(core::AddressRange{entry, core::Address{ram, 0x440FU}});
+    std::vector<core::events::EventDraft> drafts;
+    drafts.push_back(core::events::function_state_changed(
+        project, function, core::CorrelationId{"entity-query-checkpoint-race"}));
+
+    const auto directory = reference_test_directory(
+        "entity-query-checkpoint-race-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto opened_log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(opened_log);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        directory / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *opened_log);
+    ASSERT_TRUE(projection_store->open(project));
+    projections::SoftwareModelProjection projection{project, projection_store};
+
+    // Model the normal commit window: SQLite has committed the event, and the reducer has not applied it yet.
+    const auto appended = (*opened_log)->append(project, drafts);
+    ASSERT_TRUE(appended) << (appended ? "" : appended.error().message);
+    ASSERT_TRUE(projection_store->persist_batch(appended->batch.events));
+    telemetry::SpanCaptureScope capture{"projection.entity_query_checkpoint_retry"};
+    const auto page = projection.project_model_enumeration_page(
+        core::contracts::ProjectModelEnumeration{core::contracts::ProjectModelEnumerationKind::functions}, 0U, 8U);
+    ASSERT_TRUE(page) << (page ? "" : page.error().message);
+    EXPECT_EQ(page->total_count, 1U);
+    const auto& rows = std::get<std::vector<core::FunctionSnapshot>>(page->rows);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows.front().key, function.key);
+    EXPECT_EQ(rows.front().name, function.name);
+
+    const auto spans = capture.snapshot_spans();
+    const auto retry_span = std::ranges::find(spans, "projection.entity_query_checkpoint_retry",
+                                               &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(retry_span, spans.end()) << "A lagging in-memory revision should use the indexed durable checkpoint";
+    EXPECT_NE(std::ranges::find_if(retry_span->attributes, [](const auto& attribute) {
+                  return attribute.key == "recode.projection.entity_query.durable_checkpoint";
+              }),
+              retry_span->attributes.end());
 }
 
 /// Verifies a large complete reference slice survives runtime-sized multi-row SQLite inserts without truncation.

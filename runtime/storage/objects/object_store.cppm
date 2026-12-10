@@ -35,6 +35,7 @@ enum class ObjectCodec : std::uint8_t {
 enum class ObjectStoreFaultPoint : std::uint8_t {
     after_temp_created,       ///< The staging file exists but no object segment has been written.
     after_segment_written,    ///< A complete encoded segment and its in-memory index entry are staged.
+    no_space_during_segment_write, ///< Simulates ENOSPC while a segment is appended to the staging pack.
     after_index_written,      ///< All segment bytes and the index have been appended to the staging file.
     after_temp_flush,         ///< The final header has been written and the staging stream has been flushed.
     after_integrity_verified, ///< The completed staging file passed full CRC and SHA-256 verification.
@@ -698,6 +699,67 @@ public:
         return verified->metadata;
     }
 
+    /// Removes one analysis-owned immutable object after its owner has proved it is unreachable and unpinned.
+    ///
+    /// ObjectStore intentionally does not decide reachability: generation catalogs own that policy. Callers must
+    /// hold their generation/reader exclusion barrier and recheck that no published, staged, or pinned product refers
+    /// to this object. Each content-addressed object is one physical `.objpack` file, so removing it cannot damage a
+    /// neighboring object's segments. Other namespaces, including project input and event data, are never accepted.
+    /// @param reference Exact namespace, schema, digest, and plaintext length recorded by the durable owner.
+    /// @return `true` when one physical pack was removed, `false` when it was already absent.
+    /// @errors Returns invalid_argument for malformed or non-analysis references and io_failure on filesystem errors.
+    /// @sideeffects Invalidates this store's bounded read caches for the removed object.
+    [[nodiscard]] core::Result<bool> erase_reclaimed_analysis_object(const ObjectReference& reference) {
+        telemetry::Span span{"storage.object_store.erase_reclaimed_analysis_object",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.storage.object.namespace", reference.object_namespace);
+        const bool supported_namespace = reference.object_namespace == "global-dfg-function-body" ||
+                                         reference.object_namespace == "global-dfg-graph-page";
+        if (!supported_namespace) {
+            auto error = core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Only Global DFG body and graph-page objects can be reclaimed through analysis GC");
+            return std::unexpected(fail(span, "erase_reclaimed_analysis_object", "validate_namespace",
+                                        std::move(error)));
+        }
+        if (const auto valid = validate_reference(reference); !valid)
+            return std::unexpected(fail(span, "erase_reclaimed_analysis_object", "validate_reference",
+                                        valid.error()));
+
+        // Serialize reclamation with content-addressed publication. The owning analysis catalog separately excludes
+        // active writers and readers before calling this low-level physical deletion primitive.
+        const std::scoped_lock publication_lock{publication_mutex_};
+        const auto path = object_path(reference);
+        std::error_code file_size_error;
+        const auto file_size = std::filesystem::file_size(path, file_size_error);
+        if (file_size_error && file_size_error != std::errc::no_such_file_or_directory)
+            return std::unexpected(fail(
+                span, "erase_reclaimed_analysis_object", "inspect_pack",
+                core::Error::make(core::DiagnosticCode::io_failure,
+                                  "Unable to inspect a reclaimed Global DFG object")));
+
+        std::error_code remove_error;
+        const bool removed = std::filesystem::remove(path, remove_error);
+        if (remove_error)
+            return std::unexpected(fail(
+                span, "erase_reclaimed_analysis_object", "remove_pack",
+                core::Error::make(core::DiagnosticCode::io_failure,
+                                  "Unable to remove an unreachable Global DFG object",
+                                  "Retry bounded analysis garbage collection after checking project storage permissions.")));
+
+        invalidate_object_caches(reference);
+        span.attribute("recode.storage.object.pack_removed", removed);
+        if (removed && !file_size_error)
+            span.attribute("recode.storage.object.reclaimed_bytes", bounded_metric(file_size));
+        span.result(removed ? "reclaimed" : "already_absent");
+        telemetry::log(telemetry::Severity::info, "storage", "Reclaimed unreachable Global DFG object",
+                       std::array{telemetry::Field{"recode.storage.object.namespace", reference.object_namespace},
+                                  telemetry::Field{"recode.storage.object.pack_removed", removed},
+                                  telemetry::Field{"recode.storage.object.reclaimed_bytes",
+                                                   removed && !file_size_error ? bounded_metric(file_size) : 0}});
+        return removed;
+    }
+
     /// Checks existence and structural metadata without decompressing every payload segment.
     /// @param reference Namespace, schema, content digest, and declared length used for lookup.
     /// @return False only when the immutable object is absent; malformed or incompatible existing files return errors.
@@ -1064,6 +1126,45 @@ private:
                reference.object_id.value();
     }
 
+    /// Drops all cache entries for one content identity before the owning GC publishes its deletion result.
+    ///
+    /// The cache capacities are independently bounded, so clearing these small directories is constant with respect
+    /// to the project corpus. Active reads retain their own shared entry handles until those reads return.
+    void invalidate_object_caches(const ObjectReference& reference) const {
+        const auto key = verified_object_cache_key(reference);
+        {
+            std::scoped_lock lock{verified_object_cache_mutex_};
+            const auto found = verified_object_cache_.find(key);
+            if (found != verified_object_cache_.end()) {
+                verified_object_cache_bytes_ -= found->second.entry->bytes.size();
+                verified_object_cache_lru_.erase(found->second.lru_position);
+                verified_object_cache_.erase(found);
+            }
+        }
+        {
+            std::scoped_lock lock{parsed_object_file_cache_mutex_};
+            const auto found = parsed_object_file_cache_.find(key);
+            if (found != parsed_object_file_cache_.end()) {
+                parsed_object_file_cache_bytes_ -= found->second.entry->retained_bytes;
+                parsed_object_file_cache_lru_.erase(found->second.lru_position);
+                parsed_object_file_cache_.erase(found);
+            }
+        }
+        {
+            std::scoped_lock lock{verified_object_segment_cache_mutex_};
+            const auto prefix = key + ":segment:";
+            for (auto entry = verified_object_segment_cache_.begin(); entry != verified_object_segment_cache_.end();) {
+                if (!entry->first.starts_with(prefix)) {
+                    ++entry;
+                    continue;
+                }
+                verified_object_segment_cache_bytes_ -= entry->second.entry->bytes.size();
+                verified_object_segment_cache_lru_.erase(entry->second.lru_position);
+                entry = verified_object_segment_cache_.erase(entry);
+            }
+        }
+    }
+
     /// Creates one indexed staging-file directory beneath the destination filesystem for atomic publication.
     /// @return Unique directory path or a sanitized storage error; the returned directory is removed after the write.
     [[nodiscard]] core::Result<std::filesystem::path> create_staging_directory() const {
@@ -1155,6 +1256,11 @@ private:
                         core::DiagnosticCode::resource_unavailable,
                         "An encoded immutable object segment exceeds the supported file offset or length"));
                 const auto file_offset = static_cast<std::uint64_t>(file_position);
+                if (should_inject(ObjectStoreFaultPoint::no_space_during_segment_write))
+                    return fail_write("write_segment", core::Error::make(
+                        core::DiagnosticCode::io_failure,
+                        "No space left on device while writing an immutable object segment",
+                        "Free project-storage space and retry the same content-addressed write."));
                 if (const auto written = detail::write_exact(output, *encoded); !written)
                     return fail_write("write_segment", written.error());
                 segments.push_back(detail::SegmentIndexEntry{

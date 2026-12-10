@@ -326,8 +326,8 @@
         },
         "kind": {
           "enum": [
-            "call",
             "unconditional",
+            "call",
             "return",
             "conditional-true",
             "conditional-false"
@@ -1543,10 +1543,10 @@
       "properties": {
         "action": {
           "enum": [
+            "forward",
             "into",
             "over",
             "out",
-            "forward",
             "back"
           ]
         },
@@ -1556,8 +1556,8 @@
         "granularity": {
           "description": "Generic virtual-machine stop boundary for P-Code snapshot sessions.",
           "enum": [
-            "instruction",
             "operation",
+            "instruction",
             "sourceLine"
           ]
         },
@@ -1592,12 +1592,12 @@
         "reason": {
           "enum": [
             "unknown",
+            "boundary",
             "error",
             "completed",
             "watchpoint",
             "exception",
-            "threadEvent",
-            "boundary"
+            "threadEvent"
           ]
         },
         "stepsExecuted": {
@@ -2294,9 +2294,9 @@
         "detailsAvailability": {
           "description": "Whether all fields decoded, only a bounded prefix decoded, or no known decoder was available.",
           "enum": [
+            "partial",
             "unsupported",
-            "available",
-            "partial"
+            "available"
           ]
         },
         "eventId": {
@@ -3159,6 +3159,13 @@
           },
           "type": "array"
         },
+        "publicationPending": {
+          "description": "True when the exact generated file invalidation is queued for background publication.",
+          "enum": [
+            false,
+            true
+          ]
+        },
         "removedFiles": {
           "items": {
             "type": "string"
@@ -3399,6 +3406,69 @@
     },
     "generated_source_tree": {
       "$ref": "#/$defs/workspace_initialize_result"
+    },
+    "global_dfg_bit_range": {
+      "$ref": "#/$defs/program_analysis_dfg_value_flow_page_params_ranges_item"
+    },
+    "global_dfg_block_page_row": {
+      "$ref": "#/$defs/program_analysis_dfg_function_page_result_rows_item_variant_1"
+    },
+    "global_dfg_call_boundary_page_row": {
+      "$ref": "#/$defs/program_analysis_dfg_function_page_result_rows_item_variant_6"
+    },
+    "global_dfg_cfg_edge_page_row": {
+      "$ref": "#/$defs/program_analysis_dfg_function_page_result_rows_item_variant_2"
+    },
+    "global_dfg_coverage": {
+      "$ref": "#/$defs/program_analysis_status_result_published_global_dfg_variant_2_coverage"
+    },
+    "global_dfg_function_identity": {
+      "$ref": "#/$defs/program_analysis_dfg_function_for_id_result"
+    },
+    "global_dfg_function_membership": {
+      "$ref": "#/$defs/program_analysis_dfg_functions_result_functions_item"
+    },
+    "global_dfg_function_page": {
+      "$ref": "#/$defs/program_analysis_dfg_functions_result"
+    },
+    "global_dfg_function_summary": {
+      "$ref": "#/$defs/program_analysis_dfg_function_summary_result"
+    },
+    "global_dfg_generation_summary": {
+      "$ref": "#/$defs/program_analysis_status_result_published_global_dfg_variant_2"
+    },
+    "global_dfg_graph_page": {
+      "$ref": "#/$defs/program_analysis_dfg_function_page_result"
+    },
+    "global_dfg_memory_access_page_row": {
+      "$ref": "#/$defs/program_analysis_dfg_function_page_result_rows_item_variant_5"
+    },
+    "global_dfg_node_reference": {
+      "$ref": "#/$defs/program_analysis_dfg_value_flow_page_result_nodes_item"
+    },
+    "global_dfg_operation_page_row": {
+      "$ref": "#/$defs/program_analysis_dfg_function_page_result_rows_item_variant_3"
+    },
+    "global_dfg_storage_range": {
+      "$ref": "#/$defs/program_analysis_dfg_function_page_result_rows_item_variant_4_storage_variant_2"
+    },
+    "global_dfg_traversal_frontier": {
+      "$ref": "#/$defs/program_analysis_dfg_value_flow_page_result_frontiers_item"
+    },
+    "global_dfg_value_flow_cursor": {
+      "$ref": "#/$defs/program_analysis_dfg_value_flow_page_params_cursor"
+    },
+    "global_dfg_value_flow_page": {
+      "$ref": "#/$defs/program_analysis_dfg_value_flow_page_result"
+    },
+    "global_dfg_value_flow_transition": {
+      "$ref": "#/$defs/program_analysis_dfg_value_flow_page_result_transitions_item"
+    },
+    "global_dfg_value_page_row": {
+      "$ref": "#/$defs/program_analysis_dfg_function_page_result_rows_item_variant_4"
+    },
+    "global_dfg_value_use": {
+      "$ref": "#/$defs/program_analysis_dfg_function_page_result_rows_item_variant_4_uses_item"
     },
     "global_get_params": {
       "additionalProperties": false,
@@ -4042,9 +4112,9 @@
         "kind": {
           "enum": [
             "unknown",
+            "constant",
             "parameter",
             "register",
-            "constant",
             "memory",
             "stack",
             "temporary"
@@ -4466,9 +4536,9 @@
       "properties": {
         "kind": {
           "enum": [
+            "constant",
             "register",
             "unique",
-            "constant",
             "memory",
             "stack",
             "other"
@@ -4778,10 +4848,10 @@
         },
         "kind": {
           "enum": [
+            "unconditional",
             "call",
             "fallthrough",
             "conditional",
-            "unconditional",
             "return"
           ]
         },
@@ -5484,6 +5554,7 @@
         "kind": {
           "description": "Compact Listing category retained for filtering and narrow display contexts.",
           "enum": [
+            "external",
             "parameter",
             "data",
             "stack",
@@ -5493,7 +5564,6 @@
             "branch",
             "read_write",
             "scalar",
-            "external",
             "indirection"
           ]
         },
@@ -5503,10 +5573,10 @@
         "locationKind": {
           "description": "Interpretation of the referenced location.",
           "enum": [
+            "external",
             "register",
             "memory",
             "stack",
-            "external",
             "offset_memory",
             "shifted_memory"
           ]
@@ -5533,6 +5603,7 @@
         "referenceKind": {
           "description": "Full relationship kind used for exact filtering and a type badge.",
           "enum": [
+            "external",
             "parameter",
             "data",
             "stack",
@@ -5540,7 +5611,6 @@
             "write",
             "read_write",
             "scalar",
-            "external",
             "indirection",
             "fallthrough",
             "conditional_jump",
@@ -5727,10 +5797,10 @@
         },
         "branchKind": {
           "enum": [
+            "unconditional",
             "call",
             "fallthrough",
             "conditional",
-            "unconditional",
             "return"
           ]
         },
@@ -6501,6 +6571,13 @@
           },
           "type": "array"
         },
+        "publicationPending": {
+          "description": "True when the exact generated file invalidation is queued for background publication.",
+          "enum": [
+            false,
+            true
+          ]
+        },
         "removedFiles": {
           "items": {
             "type": "string"
@@ -6544,6 +6621,27 @@
       "properties": {
         "method": {
           "enum": [
+            "programAnalysis/build",
+            "programAnalysis/status",
+            "programAnalysis/dfg/functions",
+            "programAnalysis/dfg/functionForId",
+            "programAnalysis/dfg/functionSummary",
+            "programAnalysis/dfg/functionPage",
+            "programAnalysis/dfg/valueFlowPage",
+            "programAnalysis/dfg/valueFlowReleaseCursor",
+            "programSemantics/functionGroups",
+            "programSemantics/nodeViews",
+            "programSemantics/group",
+            "programSemantics/context",
+            "programSemantics/frontiers",
+            "programSemantics/groupFields",
+            "programSemantics/fieldEvidence",
+            "programSemantics/groupRelations",
+            "programSemantics/relations",
+            "programSemantics/proofs",
+            "programSemantics/explain",
+            "programSemantics/dispatch",
+            "programSemantics/tags",
             "notifications/next",
             "debug/capabilities",
             "debug/processes",
@@ -7337,6 +7435,4839 @@
     "pcode_varnode": {
       "$ref": "#/$defs/instructions_get_result_instructions_item_pcode_item_varnodes_item"
     },
+    "program_analysis_attempt": {
+      "$ref": "#/$defs/program_analysis_status_result_attempt"
+    },
+    "program_analysis_build_params": {
+      "additionalProperties": false,
+      "properties": {
+        "products": {
+          "items": {
+            "enum": [
+              "global_dfg",
+              "program_semantic_model"
+            ]
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "program_analysis_build_result": {
+      "additionalProperties": false,
+      "properties": {
+        "coalesced": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "newRun": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "products": {
+          "items": {
+            "enum": [
+              "global_dfg",
+              "program_semantic_model"
+            ]
+          },
+          "type": "array"
+        },
+        "taskId": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "taskId",
+        "coalesced",
+        "newRun",
+        "products"
+      ],
+      "type": "object"
+    },
+    "program_analysis_bundle_summary": {
+      "$ref": "#/$defs/program_analysis_status_result_published_bundle_variant_2"
+    },
+    "program_analysis_dfg_function_for_id_params": {
+      "additionalProperties": false,
+      "properties": {
+        "functionId": {
+          "type": "string"
+        },
+        "generationId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "generationId",
+        "functionId"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_function_for_id_result": {
+      "additionalProperties": false,
+      "properties": {
+        "availability": {
+          "description": "Whether the local body has a graph, is external, or is unavailable.",
+          "enum": [
+            "built",
+            "external",
+            "unavailable"
+          ]
+        },
+        "entryAddress": {
+          "description": "Canonical entry address for display.",
+          "type": "string"
+        },
+        "frontierReason": {
+          "description": "Explicit reason when no local graph body was produced.",
+          "type": "string"
+        },
+        "functionId": {
+          "description": "Project function ID used to request the indexed point lookup.",
+          "type": "string"
+        },
+        "functionKey": {
+          "description": "Stable project function identity plus its address-space entry point.",
+          "type": "string"
+        },
+        "graphRevision": {
+          "description": "Immutable graph-body revision, zero for functions without a local graph.",
+          "type": "integer"
+        },
+        "name": {
+          "description": "Human-readable function name from the current project identity row.",
+          "type": "string"
+        },
+        "sourceBodyRevision": {
+          "description": "Revision of the durable Low P-code body used to build the graph.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "functionId",
+        "name",
+        "entryAddress",
+        "functionKey",
+        "availability",
+        "graphRevision",
+        "sourceBodyRevision",
+        "frontierReason"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_function_page_params": {
+      "additionalProperties": false,
+      "properties": {
+        "functionKey": {
+          "type": "string"
+        },
+        "generationId": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "pageSize": {
+          "type": "integer"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        },
+        "section": {
+          "enum": [
+            "values",
+            "blocks",
+            "cfgEdges",
+            "operations",
+            "memoryAccesses",
+            "callBoundaries"
+          ]
+        }
+      },
+      "required": [
+        "generationId",
+        "functionKey",
+        "section"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_function_page_result": {
+      "additionalProperties": false,
+      "properties": {
+        "functionKey": {
+          "description": "Stable function identity within that generation.",
+          "type": "string"
+        },
+        "generationId": {
+          "description": "Selected immutable DFG generation.",
+          "type": "string"
+        },
+        "graphRevision": {
+          "description": "Revision of the exact local graph body.",
+          "type": "integer"
+        },
+        "hasMore": {
+          "description": "True when another page remains.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "nextOffset": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Next inclusive row index, or null when exhausted."
+        },
+        "offset": {
+          "description": "Inclusive index of the first row in this response.",
+          "type": "integer"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        },
+        "rows": {
+          "description": "Bounded row slice in canonical order.",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/global_dfg_block_page_row"
+              },
+              {
+                "$ref": "#/$defs/global_dfg_cfg_edge_page_row"
+              },
+              {
+                "$ref": "#/$defs/global_dfg_operation_page_row"
+              },
+              {
+                "$ref": "#/$defs/global_dfg_value_page_row"
+              },
+              {
+                "$ref": "#/$defs/global_dfg_memory_access_page_row"
+              },
+              {
+                "$ref": "#/$defs/global_dfg_call_boundary_page_row"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "section": {
+          "description": "Section selected by the request.",
+          "enum": [
+            "values",
+            "blocks",
+            "cfgEdges",
+            "operations",
+            "memoryAccesses",
+            "callBoundaries"
+          ]
+        },
+        "total": {
+          "description": "Total row count in the selected graph section.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "generationId",
+        "functionKey",
+        "graphRevision",
+        "section",
+        "offset",
+        "total",
+        "rows",
+        "nextOffset",
+        "hasMore"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_function_page_result_rows_item_variant_1": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "description": "Stable basic block identity within the selected function revision.",
+          "type": "integer"
+        },
+        "instructionCount": {
+          "description": "Number of original machine instructions in this block.",
+          "type": "integer"
+        },
+        "loopHeader": {
+          "description": "True when the block is a loop header.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "operationIds": {
+          "description": "Ordered Low P-code operation IDs owned by this block.",
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "predecessorEdgeIds": {
+          "description": "Exact incoming CFG edge IDs, preserving parallel routes.",
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "successorEdgeIds": {
+          "description": "Exact outgoing CFG edge IDs.",
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "instructionCount",
+        "operationIds",
+        "predecessorEdgeIds",
+        "successorEdgeIds",
+        "loopHeader"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_function_page_result_rows_item_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "backEdge": {
+          "description": "True when the destination is earlier in canonical block order.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "caseValue": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Switch case value, when known."
+        },
+        "destinationBlock": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Known destination block, or null for an unresolved/out-of-function target."
+        },
+        "externalTarget": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Known external address for an edge with no local destination."
+        },
+        "guard": {
+          "description": "Bounded readable edge guard or unknown marker.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Stable edge occurrence ID.",
+          "type": "integer"
+        },
+        "incomingOrdinal": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Incoming edge slot on a local destination."
+        },
+        "outgoingOrdinal": {
+          "description": "Outgoing edge slot within the source block.",
+          "type": "integer"
+        },
+        "predicate": {
+          "description": "Branch/switch interpretation retained by the decoder.",
+          "enum": [
+            "unknown",
+            "unconditional",
+            "branch_taken",
+            "branch_not_taken",
+            "switch_case",
+            "switch_default"
+          ]
+        },
+        "sourceBlock": {
+          "description": "Source block identity.",
+          "type": "integer"
+        },
+        "transferKind": {
+          "description": "Exceptional, non-returning, or normal control transfer semantics.",
+          "enum": [
+            "normal",
+            "exceptional",
+            "non_returning"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "sourceBlock",
+        "outgoingOrdinal",
+        "destinationBlock",
+        "externalTarget",
+        "incomingOrdinal",
+        "predicate",
+        "transferKind",
+        "caseValue",
+        "guard",
+        "backEdge"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_function_page_result_rows_item_variant_3": {
+      "additionalProperties": false,
+      "properties": {
+        "address": {
+          "description": "Machine instruction address that emitted this operation.",
+          "type": "string"
+        },
+        "blockId": {
+          "description": "Owning basic block ID.",
+          "type": "integer"
+        },
+        "id": {
+          "description": "Stable operation identity.",
+          "type": "integer"
+        },
+        "inputs": {
+          "description": "Ordered consumed SSA value IDs.",
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "memoryAccessId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Linked LOAD/STORE memory access ID, if present."
+        },
+        "opcode": {
+          "description": "Readable Low P-code mnemonic.",
+          "type": "string"
+        },
+        "output": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Output SSA value ID, if present."
+        },
+        "pcodeOrdinal": {
+          "description": "Position within the instruction's Low P-code sequence.",
+          "type": "integer"
+        },
+        "synthetic": {
+          "description": "True for a synthetic operation preserving an architectural effect.",
+          "enum": [
+            false,
+            true
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "address",
+        "pcodeOrdinal",
+        "opcode",
+        "blockId",
+        "inputs",
+        "output",
+        "memoryAccessId",
+        "synthetic"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_function_page_result_rows_item_variant_4": {
+      "additionalProperties": false,
+      "properties": {
+        "callSiteId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Call-site identity for a symbolic call effect."
+        },
+        "constantValue": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Unsigned decimal constant bit-vector, when this is a literal."
+        },
+        "definingOperation": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Defining operation ID, absent for constants and implicit entry values."
+        },
+        "id": {
+          "description": "Stable value identity.",
+          "type": "integer"
+        },
+        "inputs": {
+          "description": "Ordered SSA source values.",
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "description": "Semantic value category.",
+          "enum": [
+            "unknown",
+            "constant",
+            "operation_output",
+            "local_entry",
+            "phi",
+            "call_effect",
+            "register_composition",
+            "memory_result"
+          ]
+        },
+        "persistent": {
+          "description": "False for ephemeral analysis query values.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "phiIncomingEdgeIds": {
+          "description": "Incoming CFG edge IDs paired with PHI inputs.",
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "registerComposition": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_dfg_function_page_result_rows_item_variant_4_register_composition_variant_2"
+            }
+          ],
+          "description": "Processor rule for a narrow write composed into a wider register."
+        },
+        "storage": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/global_dfg_storage_range"
+            }
+          ],
+          "description": "Physical storage slice, when the value represents machine state."
+        },
+        "uses": {
+          "description": "Ordered consumers and operand slots.",
+          "items": {
+            "$ref": "#/$defs/global_dfg_value_use"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "storage",
+        "definingOperation",
+        "constantValue",
+        "inputs",
+        "phiIncomingEdgeIds",
+        "uses",
+        "registerComposition",
+        "callSiteId",
+        "persistent"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_function_page_result_rows_item_variant_4_register_composition_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "description": "Architectural handling of untouched high bits.",
+          "enum": [
+            "preserve_unwritten_bits",
+            "zero_extend_high_bits"
+          ]
+        },
+        "writtenStorage": {
+          "$ref": "#/$defs/global_dfg_storage_range",
+          "description": "Exact byte slice written by the defining operation."
+        }
+      },
+      "required": [
+        "writtenStorage",
+        "mode"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_function_page_result_rows_item_variant_4_storage_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "offset": {
+          "description": "Byte offset within the address space.",
+          "type": "integer"
+        },
+        "sizeBytes": {
+          "description": "Width of the represented storage in bytes.",
+          "type": "integer"
+        },
+        "space": {
+          "description": "Processor or memory address-space name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "space",
+        "offset",
+        "sizeBytes"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_function_page_result_rows_item_variant_4_uses_item": {
+      "additionalProperties": false,
+      "properties": {
+        "consumer": {
+          "description": "Consuming operation or analysis-created value ID.",
+          "type": "integer"
+        },
+        "consumerIsValue": {
+          "description": "True when the consumer field names an analysis-created value.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "inputOrdinal": {
+          "description": "Zero-based operand slot, retaining duplicate input occurrences.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "consumer",
+        "inputOrdinal",
+        "consumerIsValue"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_function_page_result_rows_item_variant_5": {
+      "additionalProperties": false,
+      "properties": {
+        "addressValue": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "SSA address expression ID."
+        },
+        "atomic": {
+          "description": "True for atomic access without a modeled memory order.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "contentValue": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "SSA value loaded or stored."
+        },
+        "id": {
+          "description": "Stable access identity.",
+          "type": "integer"
+        },
+        "isWrite": {
+          "description": "True for a write.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "mayReachAccessIds": {
+          "description": "Immediate prior accesses that may supply this access.",
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "memorySpace": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Memory address space, when known."
+        },
+        "normalizedBase": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/global_dfg_storage_range"
+            }
+          ],
+          "description": "Recognized symbolic base storage, when present."
+        },
+        "normalizedOffset": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Signed byte displacement from the normalized base."
+        },
+        "operationId": {
+          "description": "Owning Low P-code operation ID.",
+          "type": "integer"
+        },
+        "sizeBytes": {
+          "description": "Physical access width in bytes.",
+          "type": "integer"
+        },
+        "unknownEffect": {
+          "description": "True when an unknown effect may alter this access.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "volatile": {
+          "description": "True for volatile access semantics.",
+          "enum": [
+            false,
+            true
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "operationId",
+        "memorySpace",
+        "addressValue",
+        "contentValue",
+        "sizeBytes",
+        "isWrite",
+        "volatile",
+        "atomic",
+        "mayReachAccessIds",
+        "normalizedBase",
+        "normalizedOffset",
+        "unknownEffect"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_function_page_result_rows_item_variant_6": {
+      "additionalProperties": false,
+      "properties": {
+        "afterOperation": {
+          "description": "Program point after executing the call.",
+          "type": "integer"
+        },
+        "beforeOperation": {
+          "description": "Program point before executing the call.",
+          "type": "integer"
+        },
+        "blockId": {
+          "description": "Owning basic block ID.",
+          "type": "integer"
+        },
+        "callSiteId": {
+          "description": "Stable call-site identity.",
+          "type": "string"
+        },
+        "directTarget": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Constant direct address value, when statically present."
+        },
+        "kind": {
+          "description": "Call-transfer class.",
+          "enum": [
+            "unknown",
+            "direct",
+            "indirect",
+            "tail"
+          ]
+        },
+        "operationId": {
+          "description": "Low P-code call operation ID.",
+          "type": "integer"
+        },
+        "residualUnknownTarget": {
+          "description": "True while an unknown target/effect alternative remains possible.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "targetSetVersion": {
+          "description": "Call-target overlay revision captured by the graph.",
+          "type": "integer"
+        },
+        "targetValue": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Target expression value ID."
+        }
+      },
+      "required": [
+        "callSiteId",
+        "operationId",
+        "blockId",
+        "kind",
+        "targetValue",
+        "directTarget",
+        "beforeOperation",
+        "afterOperation",
+        "residualUnknownTarget",
+        "targetSetVersion"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_function_summary_params": {
+      "additionalProperties": false,
+      "properties": {
+        "functionKey": {
+          "type": "string"
+        },
+        "generationId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "generationId",
+        "functionKey"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_function_summary_result": {
+      "additionalProperties": false,
+      "properties": {
+        "cfgIncomplete": {
+          "description": "True when some CFG successors are unresolved.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "counts": {
+          "$ref": "#/$defs/program_analysis_dfg_function_summary_result_counts",
+          "description": "Counts for each graph section, without materializing its rows."
+        },
+        "functionKey": {
+          "description": "Stable graph identity in the generation.",
+          "type": "string"
+        },
+        "generationId": {
+          "description": "Immutable DFG generation pin.",
+          "type": "string"
+        },
+        "graphRevision": {
+          "description": "Graph body revision.",
+          "type": "integer"
+        },
+        "hasUnmodeledControlFlow": {
+          "description": "True when the source has a control transfer the graph model does not represent.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "schemaVersion": {
+          "description": "Stable local graph wire schema revision.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "generationId",
+        "functionKey",
+        "graphRevision",
+        "schemaVersion",
+        "counts",
+        "cfgIncomplete",
+        "hasUnmodeledControlFlow"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_function_summary_result_counts": {
+      "additionalProperties": false,
+      "properties": {
+        "blocks": {
+          "description": "Basic blocks.",
+          "type": "integer"
+        },
+        "callBoundaries": {
+          "description": "Call-site boundaries.",
+          "type": "integer"
+        },
+        "cfgEdges": {
+          "description": "Individual CFG edge occurrences.",
+          "type": "integer"
+        },
+        "memoryAccesses": {
+          "description": "LOAD/STORE access facts.",
+          "type": "integer"
+        },
+        "operations": {
+          "description": "Machine-derived and synthetic Low P-code operations.",
+          "type": "integer"
+        },
+        "values": {
+          "description": "Constants, entries, SSA outputs, joins, and effect values.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "blocks",
+        "cfgEdges",
+        "operations",
+        "values",
+        "memoryAccesses",
+        "callBoundaries"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_functions_params": {
+      "additionalProperties": false,
+      "properties": {
+        "afterFunctionKey": {
+          "type": "string"
+        },
+        "generationId": {
+          "type": "string"
+        },
+        "pageSize": {
+          "type": "integer"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        }
+      },
+      "required": [
+        "generationId"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_functions_params_reader_pin_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "bundleId": {
+          "description": "Immutable bundle identity pinned by this capability.",
+          "type": "string"
+        },
+        "ownerId": {
+          "description": "Per-reader ownership token required to renew or release the pin.",
+          "type": "string"
+        },
+        "pinId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Durable catalog pin identity; large values use canonical decimal text."
+        }
+      },
+      "required": [
+        "pinId",
+        "ownerId",
+        "bundleId"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_functions_result": {
+      "additionalProperties": false,
+      "properties": {
+        "functions": {
+          "description": "Bounded coverage rows in stable function-key order.",
+          "items": {
+            "$ref": "#/$defs/global_dfg_function_membership"
+          },
+          "type": "array"
+        },
+        "generationId": {
+          "description": "Generation identity that pins the membership rows.",
+          "type": "string"
+        },
+        "hasMore": {
+          "description": "True when another membership page exists.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "nextFunctionKey": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Exclusive keyset continuation, null when the inventory is exhausted."
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        }
+      },
+      "required": [
+        "generationId",
+        "functions",
+        "nextFunctionKey",
+        "hasMore"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_functions_result_functions_item": {
+      "additionalProperties": false,
+      "properties": {
+        "availability": {
+          "description": "Whether the local body has a graph, is external, or is unavailable.",
+          "enum": [
+            "built",
+            "external",
+            "unavailable"
+          ]
+        },
+        "frontierReason": {
+          "description": "Explicit reason when no local graph body was produced.",
+          "type": "string"
+        },
+        "functionKey": {
+          "description": "Stable project function identity plus its address-space entry point.",
+          "type": "string"
+        },
+        "graphRevision": {
+          "description": "Immutable graph-body revision, zero for functions without a local graph.",
+          "type": "integer"
+        },
+        "sourceBodyRevision": {
+          "description": "Revision of the durable Low P-code body used to build the graph.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "functionKey",
+        "availability",
+        "graphRevision",
+        "sourceBodyRevision",
+        "frontierReason"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_value_flow_page_params": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "$ref": "#/$defs/global_dfg_value_flow_cursor"
+        },
+        "direction": {
+          "enum": [
+            "forward",
+            "backward"
+          ]
+        },
+        "functionKey": {
+          "type": "string"
+        },
+        "generationId": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "ranges": {
+          "items": {
+            "$ref": "#/$defs/global_dfg_bit_range"
+          },
+          "type": "array"
+        },
+        "valueId": {
+          "type": "integer"
+        },
+        "workItems": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "generationId",
+        "functionKey"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_value_flow_page_params_cursor": {
+      "additionalProperties": false,
+      "properties": {
+        "forward": {
+          "description": "Direction captured by the traversal.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "functionKey": {
+          "description": "Root function identity wrapping the service cursor.",
+          "type": "string"
+        },
+        "generationId": {
+          "description": "Generation pin wrapping the service cursor.",
+          "type": "string"
+        },
+        "nextFrontierIndex": {
+          "description": "Decimal continuation offset for structured frontiers.",
+          "type": "string"
+        },
+        "nextNodeIndex": {
+          "description": "Decimal continuation offset for canonical node records.",
+          "type": "string"
+        },
+        "nextTransitionIndex": {
+          "description": "Decimal continuation offset for semantic transitions.",
+          "type": "string"
+        },
+        "pageSequence": {
+          "description": "Decimal one-time page sequence.",
+          "type": "string"
+        },
+        "serviceInstance": {
+          "description": "Decimal service identity to preserve the full unsigned 64-bit token.",
+          "type": "string"
+        },
+        "sessionIdentity": {
+          "description": "Decimal retained traversal identity.",
+          "type": "string"
+        },
+        "targetSnapshotVersion": {
+          "description": "Target-link snapshot revision captured by the traversal.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "generationId",
+        "functionKey",
+        "serviceInstance",
+        "sessionIdentity",
+        "targetSnapshotVersion",
+        "forward",
+        "nextNodeIndex",
+        "nextTransitionIndex",
+        "nextFrontierIndex",
+        "pageSequence"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_value_flow_page_params_ranges_item": {
+      "additionalProperties": false,
+      "properties": {
+        "beginBit": {
+          "description": "Inclusive first selected bit.",
+          "type": "integer"
+        },
+        "endBit": {
+          "description": "Exclusive bit immediately after the selected range.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "beginBit",
+        "endBit"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_value_flow_page_result": {
+      "additionalProperties": false,
+      "properties": {
+        "continuationUnavailableReason": {
+          "description": "Reason a cursor is unavailable despite pending work.",
+          "type": "string"
+        },
+        "direction": {
+          "description": "Direction requested for this page sequence.",
+          "enum": [
+            "forward",
+            "backward"
+          ]
+        },
+        "frontiers": {
+          "description": "Newly discovered bounded stopping points.",
+          "items": {
+            "$ref": "#/$defs/global_dfg_traversal_frontier"
+          },
+          "type": "array"
+        },
+        "frontiersTruncated": {
+          "description": "True when more unique frontiers existed than the service returned.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "functionKey": {
+          "description": "Root function identity.",
+          "type": "string"
+        },
+        "generationId": {
+          "description": "Generation and function that anchor the initial traversal.",
+          "type": "string"
+        },
+        "hasMore": {
+          "description": "True while exact pending states remain.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "incomplete": {
+          "description": "True when a semantic/resource boundary limited the traversal.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "incompleteReason": {
+          "description": "Stable reason for incompleteness, empty for a complete traversal.",
+          "type": "string"
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/global_dfg_value_flow_cursor"
+            }
+          ],
+          "description": "Opaque next page cursor, or null when traversal work is exhausted."
+        },
+        "nodes": {
+          "description": "Newly discovered graph values.",
+          "items": {
+            "$ref": "#/$defs/global_dfg_node_reference"
+          },
+          "type": "array"
+        },
+        "targetSnapshotVersion": {
+          "description": "Coherent call-target snapshot used by this page sequence.",
+          "type": "integer"
+        },
+        "totalFrontierCount": {
+          "description": "Cumulative number of frontiers discovered.",
+          "type": "integer"
+        },
+        "totalNodeCount": {
+          "description": "Cumulative number of nodes discovered.",
+          "type": "integer"
+        },
+        "totalTransitionCount": {
+          "description": "Cumulative number of transitions discovered.",
+          "type": "integer"
+        },
+        "transitions": {
+          "description": "Newly discovered source-to-destination range transitions.",
+          "items": {
+            "$ref": "#/$defs/global_dfg_value_flow_transition"
+          },
+          "type": "array"
+        },
+        "visitedStates": {
+          "description": "Cumulative normalized traversal states examined.",
+          "type": "integer"
+        },
+        "workItemsProcessed": {
+          "description": "Unique states expanded in the current RPC request.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "generationId",
+        "functionKey",
+        "direction",
+        "nodes",
+        "transitions",
+        "frontiers",
+        "frontiersTruncated",
+        "hasMore",
+        "nextCursor",
+        "totalNodeCount",
+        "totalTransitionCount",
+        "totalFrontierCount",
+        "incomplete",
+        "incompleteReason",
+        "continuationUnavailableReason",
+        "visitedStates",
+        "workItemsProcessed",
+        "targetSnapshotVersion"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_value_flow_page_result_frontiers_item": {
+      "additionalProperties": false,
+      "properties": {
+        "callChain": {
+          "description": "Matched outer-to-inner call route.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "callChainTruncated": {
+          "description": "True when the callChain field was intentionally truncated.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "callContextId": {
+          "description": "Result-local interned route identity, or zero when absent.",
+          "type": "integer"
+        },
+        "certainty": {
+          "description": "Certainty that this stopping route is reachable.",
+          "enum": [
+            "unknown",
+            "proven_no",
+            "may",
+            "must"
+          ]
+        },
+        "guard": {
+          "description": "Guard accumulated along this route.",
+          "type": "string"
+        },
+        "node": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/global_dfg_node_reference"
+            }
+          ],
+          "description": "Nearest known graph node, or null when no node identity can be retained."
+        },
+        "ranges": {
+          "description": "Selected bit ranges affected by the frontier.",
+          "items": {
+            "$ref": "#/$defs/global_dfg_bit_range"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "description": "Stable reason code.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node",
+        "ranges",
+        "reason",
+        "guard",
+        "callChain",
+        "certainty",
+        "callContextId",
+        "callChainTruncated"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_value_flow_page_result_nodes_item": {
+      "additionalProperties": false,
+      "properties": {
+        "functionKey": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Local graph identity, or null for an absolute shared-memory node."
+        },
+        "globalMemory": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_dfg_value_flow_page_result_nodes_item_global_memory_variant_2"
+            }
+          ],
+          "description": "Absolute shared-memory range for global-memory nodes."
+        },
+        "graphRevision": {
+          "description": "Local graph revision, zero for an absolute shared-memory node.",
+          "type": "integer"
+        },
+        "id": {
+          "description": "Local operation/value identity, zero for an absolute shared-memory node.",
+          "type": "integer"
+        },
+        "isOperation": {
+          "description": "True when id names a Low P-code operation.",
+          "enum": [
+            false,
+            true
+          ]
+        }
+      },
+      "required": [
+        "functionKey",
+        "graphRevision",
+        "id",
+        "isOperation",
+        "globalMemory"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_value_flow_page_result_nodes_item_global_memory_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "sizeBytes": {
+          "type": "integer"
+        },
+        "space": {
+          "type": "string"
+        },
+        "startAddress": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "space",
+        "startAddress",
+        "sizeBytes"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_value_flow_page_result_transitions_item": {
+      "additionalProperties": false,
+      "properties": {
+        "callChain": {
+          "description": "Static call sites crossed by this transition.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "certainty": {
+          "description": "Route certainty.",
+          "enum": [
+            "unknown",
+            "proven_no",
+            "may",
+            "must"
+          ]
+        },
+        "constantBitValue": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "boolean"
+            }
+          ],
+          "description": "Repeated fill bit for a constant-fill mapping."
+        },
+        "destination": {
+          "$ref": "#/$defs/global_dfg_node_reference",
+          "description": "Destination SSA node or terminal memory operation."
+        },
+        "destinationRanges": {
+          "description": "Destination bit intervals in LSB coordinates.",
+          "items": {
+            "$ref": "#/$defs/global_dfg_bit_range"
+          },
+          "type": "array"
+        },
+        "detail": {
+          "description": "Human-readable transformation or frontier detail.",
+          "type": "string"
+        },
+        "guard": {
+          "description": "Guard under which this transition is possible.",
+          "type": "string"
+        },
+        "inputOrdinal": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Consumed input slot, when present."
+        },
+        "operation": {
+          "description": "Original Low P-code opcode responsible for the transformation.",
+          "type": "string"
+        },
+        "precision": {
+          "description": "Precision of the source-to-destination mapping.",
+          "enum": [
+            "exact_mapping",
+            "conservative_support",
+            "unresolved"
+          ]
+        },
+        "role": {
+          "description": "Payload, address, selector, control, or unknown dependency role.",
+          "enum": [
+            "unknown",
+            "payload",
+            "address",
+            "selector",
+            "control"
+          ]
+        },
+        "semantics": {
+          "description": "Transformation semantics; computed influence is never an exact-copy claim.",
+          "enum": [
+            "exact_identity",
+            "extraction_or_composition",
+            "inversion",
+            "sign_replication",
+            "constant_fill",
+            "computed_dependency",
+            "unresolved_dependency"
+          ]
+        },
+        "source": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/global_dfg_node_reference"
+            }
+          ],
+          "description": "Source SSA node, null only for literal/external-memory sources."
+        },
+        "sourceRanges": {
+          "description": "Source bit intervals in LSB coordinates.",
+          "items": {
+            "$ref": "#/$defs/global_dfg_bit_range"
+          },
+          "type": "array"
+        },
+        "witnesses": {
+          "description": "Canonical graph nodes that explain hidden transparent operations.",
+          "items": {
+            "$ref": "#/$defs/global_dfg_node_reference"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "source",
+        "destination",
+        "sourceRanges",
+        "destinationRanges",
+        "semantics",
+        "precision",
+        "constantBitValue",
+        "role",
+        "operation",
+        "inputOrdinal",
+        "guard",
+        "certainty",
+        "callChain",
+        "witnesses",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_value_flow_release_cursor_params": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "$ref": "#/$defs/global_dfg_value_flow_cursor"
+        }
+      },
+      "required": [
+        "cursor"
+      ],
+      "type": "object"
+    },
+    "program_analysis_dfg_value_flow_release_cursor_result": {
+      "additionalProperties": false,
+      "properties": {
+        "functionKey": {
+          "type": "string"
+        },
+        "generationId": {
+          "type": "string"
+        },
+        "releasedOrAlreadyExpired": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "generationId",
+        "functionKey",
+        "releasedOrAlreadyExpired"
+      ],
+      "type": "object"
+    },
+    "program_analysis_reader_pin": {
+      "$ref": "#/$defs/program_analysis_dfg_functions_params_reader_pin_variant_2"
+    },
+    "program_analysis_status": {
+      "$ref": "#/$defs/program_analysis_status_result"
+    },
+    "program_analysis_status_result": {
+      "additionalProperties": false,
+      "properties": {
+        "attempt": {
+          "$ref": "#/$defs/program_analysis_attempt",
+          "description": "Durable attempt state independent of last-good publication."
+        },
+        "currentProjectRevision": {
+          "description": "Current project revision used to evaluate product freshness.",
+          "type": "integer"
+        },
+        "published": {
+          "$ref": "#/$defs/program_analysis_status_result_published",
+          "description": "Currently published products and their shared atomic bundle."
+        }
+      },
+      "required": [
+        "currentProjectRevision",
+        "attempt",
+        "published"
+      ],
+      "type": "object"
+    },
+    "program_analysis_status_result_attempt": {
+      "additionalProperties": false,
+      "properties": {
+        "activeRunId": {
+          "description": "Active worker run identity, omitted before a run exists.",
+          "type": "string"
+        },
+        "currentRunId": {
+          "description": "Most recently admitted run identity, omitted before a run exists.",
+          "type": "string"
+        },
+        "lastError": {
+          "description": "Sanitized error from the latest unsuccessful attempt.",
+          "type": "string"
+        },
+        "paused": {
+          "description": "Whether the worker is paused or has a pause request in flight.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "phase": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Current task checkpoint stage, null when no task exists."
+        },
+        "progressCompleted": {
+          "description": "Completed durable work units for the current task.",
+          "type": "integer"
+        },
+        "progressTotal": {
+          "description": "Total known work units for the current task.",
+          "type": "integer"
+        },
+        "state": {
+          "description": "Durable task state such as completed, running, failed, or not_requested.",
+          "type": "string"
+        },
+        "taskId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Stable task identity, null before a build is requested."
+        }
+      },
+      "required": [
+        "state",
+        "taskId",
+        "phase",
+        "paused",
+        "progressCompleted",
+        "progressTotal",
+        "lastError"
+      ],
+      "type": "object"
+    },
+    "program_analysis_status_result_published": {
+      "additionalProperties": false,
+      "properties": {
+        "bundle": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_bundle_summary"
+            }
+          ],
+          "description": "Shared publication manifest, or null before the first successful product."
+        },
+        "freshness": {
+          "description": "Freshness of the current DFG product against project revision.",
+          "enum": [
+            "not_built",
+            "current",
+            "stale"
+          ]
+        },
+        "globalDfg": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/global_dfg_generation_summary"
+            }
+          ],
+          "description": "Active Global DFG generation, or null before a successful build."
+        },
+        "programSemanticModel": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantic_model_generation_summary"
+            }
+          ],
+          "description": "Active PSM generation, or null when only DFG has been built."
+        },
+        "psmFreshness": {
+          "description": "Freshness of the PSM product against project revision.",
+          "enum": [
+            "not_built",
+            "current",
+            "stale"
+          ]
+        }
+      },
+      "required": [
+        "globalDfg",
+        "programSemanticModel",
+        "bundle",
+        "freshness",
+        "psmFreshness"
+      ],
+      "type": "object"
+    },
+    "program_analysis_status_result_published_bundle_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "bundleId": {
+          "description": "Immutable bundle identity.",
+          "type": "string"
+        },
+        "globalDfgGenerationId": {
+          "description": "DFG generation selected by the bundle.",
+          "type": "string"
+        },
+        "programSemanticModelGenerationId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "PSM generation selected by the bundle, or null for DFG-only publication."
+        },
+        "publicationRevision": {
+          "description": "Project revision when the bundle became visible.",
+          "type": "integer"
+        },
+        "sourceRevision": {
+          "description": "Project source revision covered by the bundle.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bundleId",
+        "globalDfgGenerationId",
+        "programSemanticModelGenerationId",
+        "sourceRevision",
+        "publicationRevision"
+      ],
+      "type": "object"
+    },
+    "program_analysis_status_result_published_global_dfg_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "coverage": {
+          "$ref": "#/$defs/global_dfg_coverage",
+          "description": "Function coverage split by built, external, and unavailable outcomes."
+        },
+        "generationId": {
+          "description": "Immutable generation identity used to pin every graph query.",
+          "type": "string"
+        },
+        "partial": {
+          "description": "True when at least one function is external or unavailable.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "publicationRevision": {
+          "description": "Project revision at which the generation pointer was published.",
+          "type": "integer"
+        },
+        "sourceRevision": {
+          "description": "Project revision whose machine inputs were consumed by this generation.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "generationId",
+        "sourceRevision",
+        "publicationRevision",
+        "partial",
+        "coverage"
+      ],
+      "type": "object"
+    },
+    "program_analysis_status_result_published_global_dfg_variant_2_coverage": {
+      "additionalProperties": false,
+      "properties": {
+        "externalFunctions": {
+          "description": "Imported or external function declarations without local bodies.",
+          "type": "integer"
+        },
+        "functionsSeen": {
+          "description": "Project functions inventoried for this generation.",
+          "type": "integer"
+        },
+        "graphsBuilt": {
+          "description": "Local graph bodies successfully built and published.",
+          "type": "integer"
+        },
+        "unavailableFunctions": {
+          "description": "Local functions whose graph body could not be built.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "functionsSeen",
+        "graphsBuilt",
+        "externalFunctions",
+        "unavailableFunctions"
+      ],
+      "type": "object"
+    },
+    "program_analysis_status_result_published_program_semantic_model_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "complete": {
+          "description": "True only when the recorded build policy reported no unresolved frontier.",
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "dfgGenerationId": {
+          "description": "DFG generation whose machine facts this model analyzed.",
+          "type": "string"
+        },
+        "encodedBytes": {
+          "description": "Exact encoded byte count of the immutable PSM snapshot.",
+          "type": "integer"
+        },
+        "freshness": {
+          "description": "Product-level freshness copied from the atomic analysis bundle.",
+          "enum": [
+            "not_built",
+            "current",
+            "stale"
+          ]
+        },
+        "functionCount": {
+          "description": "Number of inventoried source functions represented by the model.",
+          "type": "integer"
+        },
+        "generationId": {
+          "description": "Immutable PSM generation identity.",
+          "type": "string"
+        },
+        "modelId": {
+          "description": "Stable semantic model identity from the Class Recovery service.",
+          "type": "string"
+        },
+        "occurrenceCount": {
+          "description": "Number of canonical operation/value occurrences retained by the model.",
+          "type": "integer"
+        },
+        "publicationRevision": {
+          "description": "Project revision at which the PSM pointer was published.",
+          "type": "integer"
+        },
+        "snapshotLocator": {
+          "description": "Durable compact snapshot locator; implementation details stay backend-owned.",
+          "type": "string"
+        },
+        "sourceRevision": {
+          "description": "Project revision whose machine inputs were analyzed.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "generationId",
+        "modelId",
+        "dfgGenerationId",
+        "sourceRevision",
+        "publicationRevision",
+        "snapshotLocator",
+        "encodedBytes",
+        "functionCount",
+        "occurrenceCount",
+        "complete",
+        "freshness"
+      ],
+      "type": "object"
+    },
+    "program_semantic_address": {
+      "$ref": "#/$defs/program_semantics_dispatch_result_dispatches_item_fact_candidate_functions_item_entry"
+    },
+    "program_semantic_context": {
+      "$ref": "#/$defs/program_semantics_context_result_context_variant_2"
+    },
+    "program_semantic_context_node_reference": {
+      "$ref": "#/$defs/program_semantics_context_result_context_variant_2_subject_variant_2"
+    },
+    "program_semantic_context_response": {
+      "$ref": "#/$defs/program_semantics_context_result"
+    },
+    "program_semantic_dispatch_candidate": {
+      "$ref": "#/$defs/program_semantics_dispatch_result_dispatches_item_fact_candidate_functions_item"
+    },
+    "program_semantic_dispatch_entry": {
+      "$ref": "#/$defs/program_semantics_dispatch_result_dispatches_item"
+    },
+    "program_semantic_dispatch_fact": {
+      "$ref": "#/$defs/program_semantics_dispatch_result_dispatches_item_fact"
+    },
+    "program_semantic_dispatch_flow_edge": {
+      "$ref": "#/$defs/program_semantics_dispatch_result_dispatches_item_fact_value_flow_item"
+    },
+    "program_semantic_dispatch_image_read": {
+      "$ref": "#/$defs/program_semantics_dispatch_result_dispatches_item_fact_image_reads_item"
+    },
+    "program_semantic_dispatch_page": {
+      "$ref": "#/$defs/program_semantics_dispatch_result"
+    },
+    "program_semantic_explanation_page": {
+      "$ref": "#/$defs/program_semantics_explain_result"
+    },
+    "program_semantic_field_anchor_cursor": {
+      "$ref": "#/$defs/program_semantics_field_evidence_params_cursor_variant_2"
+    },
+    "program_semantic_field_anchor_evidence": {
+      "$ref": "#/$defs/program_semantics_field_evidence_result_fields_item"
+    },
+    "program_semantic_field_anchor_page": {
+      "$ref": "#/$defs/program_semantics_field_evidence_result"
+    },
+    "program_semantic_field_evidence": {
+      "$ref": "#/$defs/program_semantics_group_fields_result_fields_item"
+    },
+    "program_semantic_field_page": {
+      "$ref": "#/$defs/program_semantics_group_fields_result"
+    },
+    "program_semantic_frontier": {
+      "$ref": "#/$defs/program_semantics_frontiers_result_frontiers_item"
+    },
+    "program_semantic_frontier_page": {
+      "$ref": "#/$defs/program_semantics_frontiers_result"
+    },
+    "program_semantic_group_inspection_page": {
+      "$ref": "#/$defs/program_semantics_group_result"
+    },
+    "program_semantic_group_page": {
+      "$ref": "#/$defs/program_semantics_function_groups_result"
+    },
+    "program_semantic_group_relation_page": {
+      "$ref": "#/$defs/program_semantics_group_relations_result"
+    },
+    "program_semantic_group_summary": {
+      "$ref": "#/$defs/program_semantics_function_groups_result_groups_item"
+    },
+    "program_semantic_guard_predicate": {
+      "$ref": "#/$defs/program_semantics_context_result_context_variant_2_typed_predicates_item"
+    },
+    "program_semantic_model_generation_summary": {
+      "$ref": "#/$defs/program_analysis_status_result_published_program_semantic_model_variant_2"
+    },
+    "program_semantic_node_view_page": {
+      "$ref": "#/$defs/program_semantics_node_views_result"
+    },
+    "program_semantic_occurrence_reference": {
+      "$ref": "#/$defs/program_semantics_group_fields_result_fields_item_operation_reference"
+    },
+    "program_semantic_proof_item": {
+      "$ref": "#/$defs/program_semantics_proofs_result_proofs_item"
+    },
+    "program_semantic_proof_page": {
+      "$ref": "#/$defs/program_semantics_proofs_result"
+    },
+    "program_semantic_relation": {
+      "$ref": "#/$defs/program_semantics_relations_result_relations_item"
+    },
+    "program_semantic_relation_page": {
+      "$ref": "#/$defs/program_semantics_relations_result"
+    },
+    "program_semantic_tag_assignment": {
+      "$ref": "#/$defs/program_semantics_tags_result_assignments_item"
+    },
+    "program_semantic_tag_assignment_page": {
+      "$ref": "#/$defs/program_semantics_tags_result"
+    },
+    "program_semantics_context_params": {
+      "additionalProperties": false,
+      "properties": {
+        "contextId": {
+          "type": "integer"
+        },
+        "psmGenerationId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "contextId"
+      ],
+      "type": "object"
+    },
+    "program_semantics_context_result": {
+      "additionalProperties": false,
+      "properties": {
+        "context": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantic_context"
+            }
+          ]
+        },
+        "contextId": {
+          "type": "integer"
+        },
+        "found": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "psmGenerationId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "contextId",
+        "found",
+        "context"
+      ],
+      "type": "object"
+    },
+    "program_semantics_context_result_context_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "alternativeContexts": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "conjunctiveContexts": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "contextId": {
+          "type": "integer"
+        },
+        "evidence": {
+          "enum": [
+            "unknown",
+            "may",
+            "must",
+            "hypothesis"
+          ]
+        },
+        "functionKey": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "guardAlternatives": {
+          "items": {
+            "$ref": "#/$defs/program_semantics_context_result_context_variant_2_guard_alternatives_item"
+          },
+          "type": "array"
+        },
+        "predicate": {
+          "type": "string"
+        },
+        "subject": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantic_context_node_reference"
+            }
+          ]
+        },
+        "typedPredicates": {
+          "items": {
+            "$ref": "#/$defs/program_semantic_guard_predicate"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "contextId",
+        "predicate",
+        "evidence",
+        "functionKey",
+        "subject",
+        "alternativeContexts",
+        "conjunctiveContexts",
+        "typedPredicates",
+        "guardAlternatives"
+      ],
+      "type": "object"
+    },
+    "program_semantics_context_result_context_variant_2_guard_alternatives_item": {
+      "additionalProperties": false,
+      "properties": {
+        "complete": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "predicates": {
+          "items": {
+            "$ref": "#/$defs/program_semantic_guard_predicate"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "complete",
+        "predicates"
+      ],
+      "type": "object"
+    },
+    "program_semantics_context_result_context_variant_2_subject_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "functionKey": {
+          "type": "string"
+        },
+        "nodeKind": {
+          "enum": [
+            "unknown",
+            "operation",
+            "value",
+            "global_memory",
+            "implicit_entry_port"
+          ]
+        },
+        "stableAnchor": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "functionKey",
+        "nodeKind",
+        "stableAnchor"
+      ],
+      "type": "object"
+    },
+    "program_semantics_context_result_context_variant_2_typed_predicates_item": {
+      "additionalProperties": false,
+      "properties": {
+        "alternativeGroup": {
+          "type": "integer"
+        },
+        "branchCondition": {
+          "$ref": "#/$defs/program_semantic_context_node_reference"
+        },
+        "comparisonOperation": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantic_context_node_reference"
+            }
+          ]
+        },
+        "controllingEdge": {
+          "type": "integer"
+        },
+        "evidence": {
+          "enum": [
+            "unknown",
+            "may",
+            "must",
+            "hypothesis"
+          ]
+        },
+        "left": {
+          "$ref": "#/$defs/program_semantic_context_node_reference"
+        },
+        "leftMask": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "leftWidthBits": {
+          "type": "integer"
+        },
+        "operator": {
+          "enum": [
+            "unknown",
+            "equal",
+            "not_equal",
+            "signed_less",
+            "signed_less_equal",
+            "signed_greater",
+            "signed_greater_equal",
+            "unsigned_less",
+            "unsigned_less_equal",
+            "unsigned_greater",
+            "unsigned_greater_equal",
+            "nonzero",
+            "zero"
+          ]
+        },
+        "right": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantic_context_node_reference"
+            }
+          ]
+        },
+        "rightMask": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "rightWidthBits": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "left",
+        "right",
+        "branchCondition",
+        "comparisonOperation",
+        "alternativeGroup",
+        "controllingEdge",
+        "operator",
+        "evidence",
+        "leftWidthBits",
+        "rightWidthBits",
+        "leftMask",
+        "rightMask"
+      ],
+      "type": "object"
+    },
+    "program_semantics_dispatch_params": {
+      "additionalProperties": false,
+      "properties": {
+        "afterCallsiteAnchor": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "callsiteAnchor": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "functionKey": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "functionKey"
+      ],
+      "type": "object"
+    },
+    "program_semantics_dispatch_result": {
+      "additionalProperties": false,
+      "properties": {
+        "dispatches": {
+          "items": {
+            "$ref": "#/$defs/program_semantic_dispatch_entry"
+          },
+          "type": "array"
+        },
+        "functionKey": {
+          "type": "string"
+        },
+        "hasMore": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "nextCallsiteAnchor": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "functionKey",
+        "dispatches",
+        "nextCallsiteAnchor",
+        "hasMore"
+      ],
+      "type": "object"
+    },
+    "program_semantics_dispatch_result_dispatches_item": {
+      "additionalProperties": false,
+      "properties": {
+        "callsiteAnchor": {
+          "type": "string"
+        },
+        "fact": {
+          "$ref": "#/$defs/program_semantic_dispatch_fact"
+        },
+        "functionKey": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "functionKey",
+        "callsiteAnchor",
+        "fact"
+      ],
+      "type": "object"
+    },
+    "program_semantics_dispatch_result_dispatches_item_fact": {
+      "additionalProperties": false,
+      "properties": {
+        "callsite": {
+          "$ref": "#/$defs/program_semantic_occurrence_reference"
+        },
+        "candidateEntries": {
+          "items": {
+            "$ref": "#/$defs/program_semantic_address"
+          },
+          "type": "array"
+        },
+        "candidateFunctions": {
+          "items": {
+            "$ref": "#/$defs/program_semantic_dispatch_candidate"
+          },
+          "type": "array"
+        },
+        "expressionResolutionComplete": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "imageReads": {
+          "items": {
+            "$ref": "#/$defs/program_semantic_dispatch_image_read"
+          },
+          "type": "array"
+        },
+        "residualUnknown": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "valueFlow": {
+          "items": {
+            "$ref": "#/$defs/program_semantic_dispatch_flow_edge"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "callsite",
+        "candidateFunctions",
+        "candidateEntries",
+        "imageReads",
+        "valueFlow",
+        "residualUnknown",
+        "expressionResolutionComplete"
+      ],
+      "type": "object"
+    },
+    "program_semantics_dispatch_result_dispatches_item_fact_candidate_functions_item": {
+      "additionalProperties": false,
+      "properties": {
+        "entry": {
+          "$ref": "#/$defs/program_semantic_address"
+        },
+        "functionKey": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "functionKey",
+        "entry"
+      ],
+      "type": "object"
+    },
+    "program_semantics_dispatch_result_dispatches_item_fact_candidate_functions_item_entry": {
+      "additionalProperties": false,
+      "properties": {
+        "offset": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Values beyond JavaScript's exact-integer range are decimal strings."
+        },
+        "space": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "space",
+        "offset"
+      ],
+      "type": "object"
+    },
+    "program_semantics_dispatch_result_dispatches_item_fact_image_reads_item": {
+      "additionalProperties": false,
+      "properties": {
+        "address": {
+          "$ref": "#/$defs/program_semantic_address"
+        },
+        "executable": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "imageContentId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "load": {
+          "$ref": "#/$defs/program_semantic_occurrence_reference"
+        },
+        "mappedBytes": {
+          "type": "integer"
+        },
+        "readOnly": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "relocationKind": {
+          "type": "string"
+        },
+        "resolution": {
+          "type": "string"
+        },
+        "widthBytes": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "load",
+        "address",
+        "widthBytes",
+        "mappedBytes",
+        "readOnly",
+        "executable",
+        "relocationKind",
+        "resolution",
+        "imageContentId"
+      ],
+      "type": "object"
+    },
+    "program_semantics_dispatch_result_dispatches_item_fact_value_flow_item": {
+      "additionalProperties": false,
+      "properties": {
+        "certainty": {
+          "enum": [
+            "unknown",
+            "may",
+            "must",
+            "hypothesis"
+          ]
+        },
+        "destination": {
+          "$ref": "#/$defs/program_semantic_occurrence_reference"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/program_semantic_occurrence_reference"
+        }
+      },
+      "required": [
+        "source",
+        "destination",
+        "kind",
+        "certainty"
+      ],
+      "type": "object"
+    },
+    "program_semantics_explain_params": {
+      "additionalProperties": false,
+      "properties": {
+        "afterProofIndex": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        },
+        "relationIndex": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "relationIndex"
+      ],
+      "type": "object"
+    },
+    "program_semantics_explain_result": {
+      "additionalProperties": false,
+      "properties": {
+        "hasMore": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "proofItems": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "item": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/program_semantics_proofs_result_proofs_item_item_variant_1"
+                  },
+                  {
+                    "$ref": "#/$defs/program_semantics_proofs_result_proofs_item_item_variant_2"
+                  },
+                  {
+                    "$ref": "#/$defs/program_semantics_proofs_result_proofs_item_item_variant_3"
+                  }
+                ]
+              },
+              "parent": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/program_semantics_explain_result_proof_items_item_parent_variant_1"
+                  },
+                  {
+                    "$ref": "#/$defs/program_semantics_explain_result_proof_items_item_parent_variant_2"
+                  }
+                ]
+              },
+              "proofIndex": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "proofIndex",
+              "item",
+              "parent"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        },
+        "relation": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantics_explain_result_relation_variant_2"
+            }
+          ]
+        },
+        "relationIndex": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "relationIndex",
+        "relation",
+        "proofItems",
+        "nextCursor",
+        "hasMore"
+      ],
+      "type": "object"
+    },
+    "program_semantics_explain_result_proof_items_item_parent_variant_1": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "relationIndex": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "relationIndex"
+      ],
+      "type": "object"
+    },
+    "program_semantics_explain_result_proof_items_item_parent_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "bundleIndex": {
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "bundleIndex"
+      ],
+      "type": "object"
+    },
+    "program_semantics_explain_result_relation_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "claim": {
+          "$ref": "#/$defs/program_semantic_relation"
+        },
+        "destinationFunctionKey": {
+          "type": "string"
+        },
+        "destinationLocalId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "destinationNodeKind": {
+          "enum": [
+            "operation",
+            "value",
+            "global_memory",
+            "implicit_entry_port"
+          ]
+        },
+        "relationIndex": {
+          "type": "integer"
+        },
+        "relationKind": {
+          "type": "integer"
+        },
+        "sourceFunctionKey": {
+          "type": "string"
+        },
+        "sourceLocalId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "sourceNodeKind": {
+          "enum": [
+            "operation",
+            "value",
+            "global_memory",
+            "implicit_entry_port"
+          ]
+        }
+      },
+      "required": [
+        "relationIndex",
+        "sourceFunctionKey",
+        "sourceNodeKind",
+        "sourceLocalId",
+        "destinationFunctionKey",
+        "destinationNodeKind",
+        "destinationLocalId",
+        "relationKind",
+        "claim"
+      ],
+      "type": "object"
+    },
+    "program_semantics_field_evidence_params": {
+      "additionalProperties": false,
+      "properties": {
+        "anchorKind": {
+          "enum": [
+            "operation",
+            "content"
+          ]
+        },
+        "cursor": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantic_field_anchor_cursor"
+            }
+          ]
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        },
+        "stableAnchor": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "anchorKind",
+        "stableAnchor"
+      ],
+      "type": "object"
+    },
+    "program_semantics_field_evidence_params_cursor_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "fieldIndex": {
+          "type": "integer"
+        },
+        "groupId": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "groupId",
+        "fieldIndex"
+      ],
+      "type": "object"
+    },
+    "program_semantics_field_evidence_result": {
+      "additionalProperties": false,
+      "properties": {
+        "anchorKind": {
+          "enum": [
+            "operation",
+            "content"
+          ]
+        },
+        "fields": {
+          "items": {
+            "$ref": "#/$defs/program_semantic_field_anchor_evidence"
+          },
+          "type": "array"
+        },
+        "hasMore": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantic_field_anchor_cursor"
+            }
+          ]
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        },
+        "stableAnchor": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "anchorKind",
+        "stableAnchor",
+        "fields",
+        "nextCursor",
+        "hasMore"
+      ],
+      "type": "object"
+    },
+    "program_semantics_field_evidence_result_fields_item": {
+      "additionalProperties": false,
+      "properties": {
+        "accessWidthBytes": {
+          "type": "integer"
+        },
+        "addressTerms": {
+          "items": {
+            "$ref": "#/$defs/program_semantics_group_fields_result_fields_item_address_terms_item"
+          },
+          "type": "array"
+        },
+        "arrayStrideBytes": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "bitMappings": {
+          "items": {
+            "$ref": "#/$defs/program_semantics_group_fields_result_fields_item_bit_mappings_item"
+          },
+          "type": "array"
+        },
+        "byteOffset": {
+          "type": "integer"
+        },
+        "contentAnchor": {
+          "type": "string"
+        },
+        "contentReference": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantic_occurrence_reference"
+            }
+          ],
+          "description": "Optional function-local DFG value or memory endpoint that supplied the field contents."
+        },
+        "contextId": {
+          "type": "integer"
+        },
+        "evidenceStrength": {
+          "enum": [
+            "unknown",
+            "may",
+            "must",
+            "hypothesis"
+          ]
+        },
+        "fieldIndex": {
+          "type": "integer"
+        },
+        "groupId": {
+          "type": "integer"
+        },
+        "guard": {
+          "type": "string"
+        },
+        "isWrite": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "logicalBits": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantics_group_fields_result_fields_item_logical_bits_variant_2"
+            }
+          ]
+        },
+        "operationAnchor": {
+          "type": "string"
+        },
+        "operationReference": {
+          "$ref": "#/$defs/program_semantic_occurrence_reference",
+          "description": "Exact function-local Global DFG operation occurrence used to navigate to field evidence."
+        }
+      },
+      "required": [
+        "groupId",
+        "fieldIndex",
+        "byteOffset",
+        "accessWidthBytes",
+        "logicalBits",
+        "bitMappings",
+        "arrayStrideBytes",
+        "addressTerms",
+        "operationAnchor",
+        "contentAnchor",
+        "operationReference",
+        "contentReference",
+        "guard",
+        "evidenceStrength",
+        "contextId",
+        "isWrite"
+      ],
+      "type": "object"
+    },
+    "program_semantics_frontiers_params": {
+      "additionalProperties": false,
+      "properties": {
+        "afterFrontierIndex": {
+          "type": "integer"
+        },
+        "functionKey": {
+          "type": "string"
+        },
+        "groupId": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "psmGenerationId"
+      ],
+      "type": "object"
+    },
+    "program_semantics_frontiers_result": {
+      "additionalProperties": false,
+      "properties": {
+        "frontiers": {
+          "items": {
+            "$ref": "#/$defs/program_semantic_frontier"
+          },
+          "type": "array"
+        },
+        "hasMore": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "nextFrontierIndex": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "frontiers",
+        "nextFrontierIndex",
+        "hasMore"
+      ],
+      "type": "object"
+    },
+    "program_semantics_frontiers_result_frontiers_item": {
+      "additionalProperties": false,
+      "properties": {
+        "bitRange": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantics_frontiers_result_frontiers_item_bit_range_variant_2"
+            }
+          ]
+        },
+        "contextId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "explanation": {
+          "type": "string"
+        },
+        "frontierIndex": {
+          "type": "integer"
+        },
+        "objectGroup": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "occurrence": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantic_context_node_reference"
+            }
+          ]
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "frontierIndex",
+        "reason",
+        "explanation",
+        "occurrence",
+        "objectGroup",
+        "contextId",
+        "bitRange"
+      ],
+      "type": "object"
+    },
+    "program_semantics_frontiers_result_frontiers_item_bit_range_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "beginBit": {
+          "type": "integer"
+        },
+        "endBit": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "beginBit",
+        "endBit"
+      ],
+      "type": "object"
+    },
+    "program_semantics_function_groups_params": {
+      "additionalProperties": false,
+      "properties": {
+        "afterGroupId": {
+          "type": "integer"
+        },
+        "functionKey": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "functionKey"
+      ],
+      "type": "object"
+    },
+    "program_semantics_function_groups_result": {
+      "additionalProperties": false,
+      "properties": {
+        "functionKey": {
+          "type": "string"
+        },
+        "groups": {
+          "items": {
+            "$ref": "#/$defs/program_semantic_group_summary"
+          },
+          "type": "array"
+        },
+        "hasMore": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "nextGroupId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ],
+          "description": "Echo this opaque capability on the next keyset page; null after the terminal page."
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "functionKey",
+        "groups",
+        "nextGroupId",
+        "hasMore"
+      ],
+      "type": "object"
+    },
+    "program_semantics_function_groups_result_groups_item": {
+      "additionalProperties": false,
+      "properties": {
+        "abstractRegion": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "fieldCount": {
+          "type": "integer"
+        },
+        "functionRootCount": {
+          "type": "integer"
+        },
+        "groupId": {
+          "type": "integer"
+        },
+        "incomplete": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "observedLayoutShape": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "relatedGroupCount": {
+          "type": "integer"
+        },
+        "rootCount": {
+          "type": "integer"
+        },
+        "stackActivationAmbiguous": {
+          "enum": [
+            false,
+            true
+          ]
+        }
+      },
+      "required": [
+        "groupId",
+        "functionRootCount",
+        "rootCount",
+        "fieldCount",
+        "relatedGroupCount",
+        "incomplete",
+        "stackActivationAmbiguous",
+        "observedLayoutShape",
+        "abstractRegion"
+      ],
+      "type": "object"
+    },
+    "program_semantics_group_fields_params": {
+      "additionalProperties": false,
+      "properties": {
+        "afterFieldIndex": {
+          "type": "integer"
+        },
+        "groupId": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "groupId"
+      ],
+      "type": "object"
+    },
+    "program_semantics_group_fields_result": {
+      "additionalProperties": false,
+      "properties": {
+        "fields": {
+          "items": {
+            "$ref": "#/$defs/program_semantic_field_evidence"
+          },
+          "type": "array"
+        },
+        "groupId": {
+          "type": "integer"
+        },
+        "hasMore": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "nextFieldIndex": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "groupId",
+        "fields",
+        "nextFieldIndex",
+        "hasMore"
+      ],
+      "type": "object"
+    },
+    "program_semantics_group_fields_result_fields_item": {
+      "additionalProperties": false,
+      "properties": {
+        "accessWidthBytes": {
+          "type": "integer"
+        },
+        "addressTerms": {
+          "items": {
+            "$ref": "#/$defs/program_semantics_group_fields_result_fields_item_address_terms_item"
+          },
+          "type": "array"
+        },
+        "arrayStrideBytes": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "bitMappings": {
+          "items": {
+            "$ref": "#/$defs/program_semantics_group_fields_result_fields_item_bit_mappings_item"
+          },
+          "type": "array"
+        },
+        "byteOffset": {
+          "type": "integer"
+        },
+        "contentAnchor": {
+          "type": "string"
+        },
+        "contentReference": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantic_occurrence_reference"
+            }
+          ],
+          "description": "Optional function-local DFG value or memory endpoint that supplied the field contents."
+        },
+        "contextId": {
+          "type": "integer"
+        },
+        "evidenceStrength": {
+          "enum": [
+            "unknown",
+            "may",
+            "must",
+            "hypothesis"
+          ]
+        },
+        "fieldIndex": {
+          "type": "integer"
+        },
+        "guard": {
+          "type": "string"
+        },
+        "isWrite": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "logicalBits": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantics_group_fields_result_fields_item_logical_bits_variant_2"
+            }
+          ]
+        },
+        "operationAnchor": {
+          "type": "string"
+        },
+        "operationReference": {
+          "$ref": "#/$defs/program_semantic_occurrence_reference",
+          "description": "Exact function-local Global DFG operation occurrence used to navigate to field evidence."
+        }
+      },
+      "required": [
+        "fieldIndex",
+        "byteOffset",
+        "accessWidthBytes",
+        "logicalBits",
+        "bitMappings",
+        "arrayStrideBytes",
+        "addressTerms",
+        "operationAnchor",
+        "contentAnchor",
+        "operationReference",
+        "contentReference",
+        "guard",
+        "evidenceStrength",
+        "contextId",
+        "isWrite"
+      ],
+      "type": "object"
+    },
+    "program_semantics_group_fields_result_fields_item_address_terms_item": {
+      "additionalProperties": false,
+      "properties": {
+        "indexOccurrence": {
+          "type": "integer"
+        },
+        "strideBytes": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "indexOccurrence",
+        "strideBytes"
+      ],
+      "type": "object"
+    },
+    "program_semantics_group_fields_result_fields_item_bit_mappings_item": {
+      "additionalProperties": false,
+      "properties": {
+        "memoryBeginBit": {
+          "type": "integer"
+        },
+        "memoryEndBit": {
+          "type": "integer"
+        },
+        "valueBeginBit": {
+          "type": "integer"
+        },
+        "valueEndBit": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "valueBeginBit",
+        "valueEndBit",
+        "memoryBeginBit",
+        "memoryEndBit"
+      ],
+      "type": "object"
+    },
+    "program_semantics_group_fields_result_fields_item_logical_bits_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "beginBit": {
+          "type": "integer"
+        },
+        "endBit": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "beginBit",
+        "endBit"
+      ],
+      "type": "object"
+    },
+    "program_semantics_group_fields_result_fields_item_operation_reference": {
+      "additionalProperties": false,
+      "properties": {
+        "functionKey": {
+          "type": "string"
+        },
+        "localId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "nodeKind": {
+          "enum": [
+            "operation",
+            "value",
+            "global_memory",
+            "implicit_entry_port"
+          ]
+        },
+        "stableAnchor": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "functionKey",
+        "nodeKind",
+        "localId"
+      ],
+      "type": "object"
+    },
+    "program_semantics_group_params": {
+      "additionalProperties": false,
+      "properties": {
+        "afterFunctionKey": {
+          "type": "string"
+        },
+        "groupId": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "groupId"
+      ],
+      "type": "object"
+    },
+    "program_semantics_group_relations_params": {
+      "additionalProperties": false,
+      "properties": {
+        "afterRelatedGroupId": {
+          "type": "integer"
+        },
+        "groupId": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "groupId"
+      ],
+      "type": "object"
+    },
+    "program_semantics_group_relations_result": {
+      "additionalProperties": false,
+      "properties": {
+        "groupId": {
+          "type": "integer"
+        },
+        "hasMore": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "nextRelatedGroupId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        },
+        "relatedGroupIds": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "groupId",
+        "relatedGroupIds",
+        "nextRelatedGroupId",
+        "hasMore"
+      ],
+      "type": "object"
+    },
+    "program_semantics_group_result": {
+      "additionalProperties": false,
+      "properties": {
+        "contributors": {
+          "items": {
+            "$ref": "#/$defs/program_semantics_group_result_contributors_item"
+          },
+          "type": "array"
+        },
+        "group": {
+          "$ref": "#/$defs/program_semantics_group_result_group"
+        },
+        "hasMore": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "nextFunctionKey": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "group",
+        "contributors",
+        "nextFunctionKey",
+        "hasMore"
+      ],
+      "type": "object"
+    },
+    "program_semantics_group_result_contributors_item": {
+      "additionalProperties": false,
+      "properties": {
+        "functionKey": {
+          "type": "string"
+        },
+        "functionRootCount": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "functionKey",
+        "functionRootCount"
+      ],
+      "type": "object"
+    },
+    "program_semantics_group_result_group": {
+      "additionalProperties": false,
+      "properties": {
+        "abstractRegion": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "fieldCount": {
+          "type": "integer"
+        },
+        "groupId": {
+          "type": "integer"
+        },
+        "incomplete": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "observedLayoutShape": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "relatedGroupCount": {
+          "type": "integer"
+        },
+        "rootCount": {
+          "type": "integer"
+        },
+        "stackActivationAmbiguous": {
+          "enum": [
+            false,
+            true
+          ]
+        }
+      },
+      "required": [
+        "incomplete",
+        "groupId",
+        "rootCount",
+        "fieldCount",
+        "relatedGroupCount",
+        "stackActivationAmbiguous",
+        "observedLayoutShape",
+        "abstractRegion"
+      ],
+      "type": "object"
+    },
+    "program_semantics_node_views_params": {
+      "additionalProperties": false,
+      "properties": {
+        "afterGroupId": {
+          "type": "integer"
+        },
+        "functionKey": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "localId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "nodeKind": {
+          "enum": [
+            "operation",
+            "value",
+            "global_memory",
+            "implicit_entry_port"
+          ]
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "functionKey",
+        "nodeKind",
+        "localId"
+      ],
+      "type": "object"
+    },
+    "program_semantics_node_views_result": {
+      "additionalProperties": false,
+      "properties": {
+        "functionKey": {
+          "type": "string"
+        },
+        "groups": {
+          "items": {
+            "$ref": "#/$defs/program_semantic_group_summary"
+          },
+          "type": "array"
+        },
+        "hasMore": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "localId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "nextGroupId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "nodeKind": {
+          "enum": [
+            "operation",
+            "value",
+            "global_memory",
+            "implicit_entry_port"
+          ]
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "functionKey",
+        "nodeKind",
+        "localId",
+        "groups",
+        "nextGroupId",
+        "hasMore"
+      ],
+      "type": "object"
+    },
+    "program_semantics_proofs_params": {
+      "additionalProperties": false,
+      "properties": {
+        "afterProofIndex": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        },
+        "relationIndex": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "relationIndex"
+      ],
+      "type": "object"
+    },
+    "program_semantics_proofs_result": {
+      "additionalProperties": false,
+      "properties": {
+        "hasMore": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "proofs": {
+          "items": {
+            "$ref": "#/$defs/program_semantic_proof_item"
+          },
+          "type": "array"
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        },
+        "relationIndex": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "relationIndex",
+        "proofs",
+        "nextCursor",
+        "hasMore"
+      ],
+      "type": "object"
+    },
+    "program_semantics_proofs_result_proofs_item": {
+      "additionalProperties": false,
+      "properties": {
+        "item": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/program_semantics_proofs_result_proofs_item_item_variant_1"
+            },
+            {
+              "$ref": "#/$defs/program_semantics_proofs_result_proofs_item_item_variant_2"
+            },
+            {
+              "$ref": "#/$defs/program_semantics_proofs_result_proofs_item_item_variant_3"
+            }
+          ]
+        },
+        "proofIndex": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "proofIndex",
+        "item"
+      ],
+      "type": "object"
+    },
+    "program_semantics_proofs_result_proofs_item_item_variant_1": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "occurrence": {
+          "$ref": "#/$defs/program_semantic_occurrence_reference"
+        }
+      },
+      "required": [
+        "kind",
+        "occurrence"
+      ],
+      "type": "object"
+    },
+    "program_semantics_proofs_result_proofs_item_item_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "bundleIndex": {
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "premiseComposition": {
+          "type": "integer"
+        },
+        "ruleId": {
+          "type": "integer"
+        },
+        "ruleVersion": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "bundleIndex",
+        "ruleId",
+        "ruleVersion",
+        "premiseComposition"
+      ],
+      "type": "object"
+    },
+    "program_semantics_proofs_result_proofs_item_item_variant_3": {
+      "additionalProperties": false,
+      "properties": {
+        "bundleIndex": {
+          "type": "integer"
+        },
+        "kind": {
+          "enum": [
+            "bundle_premise",
+            "bundle_provenance"
+          ]
+        },
+        "occurrence": {
+          "$ref": "#/$defs/program_semantic_occurrence_reference"
+        },
+        "ordinal": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "bundleIndex",
+        "ordinal",
+        "occurrence"
+      ],
+      "type": "object"
+    },
+    "program_semantics_relations_params": {
+      "additionalProperties": false,
+      "properties": {
+        "afterCursor": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantics_relations_params_after_cursor_variant_2"
+            }
+          ]
+        },
+        "direction": {
+          "enum": [
+            "incoming",
+            "outgoing"
+          ]
+        },
+        "functionKey": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "localId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "nodeKind": {
+          "enum": [
+            "operation",
+            "value",
+            "global_memory",
+            "implicit_entry_port"
+          ]
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        },
+        "relationKind": {
+          "enum": [
+            "computed_dependency",
+            "exact_bits",
+            "same_object",
+            "may_alias",
+            "subobject",
+            "points_to",
+            "same_type",
+            "compatible_type",
+            "semantic_tag",
+            "call_argument",
+            "call_return",
+            "phi_alternative",
+            "memory_value",
+            "address_expression",
+            "semantic_quantity",
+            "external_callback_capture",
+            "external_callback_event",
+            "type_assignability"
+          ]
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "functionKey",
+        "nodeKind",
+        "localId",
+        "direction"
+      ],
+      "type": "object"
+    },
+    "program_semantics_relations_params_after_cursor_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "relationIndex": {
+          "type": "integer"
+        },
+        "relationKind": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "relationKind",
+        "relationIndex"
+      ],
+      "type": "object"
+    },
+    "program_semantics_relations_result": {
+      "additionalProperties": false,
+      "properties": {
+        "direction": {
+          "enum": [
+            "incoming",
+            "outgoing"
+          ]
+        },
+        "functionKey": {
+          "type": "string"
+        },
+        "hasMore": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "localId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantics_relations_result_next_cursor_variant_2"
+            }
+          ]
+        },
+        "nodeKind": {
+          "enum": [
+            "operation",
+            "value",
+            "global_memory",
+            "implicit_entry_port"
+          ]
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        },
+        "relations": {
+          "items": {
+            "$ref": "#/$defs/program_semantic_relation"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "functionKey",
+        "nodeKind",
+        "localId",
+        "direction",
+        "relations",
+        "nextCursor",
+        "hasMore"
+      ],
+      "type": "object"
+    },
+    "program_semantics_relations_result_next_cursor_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "relationIndex": {
+          "type": "integer"
+        },
+        "relationKind": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "relationKind",
+        "relationIndex"
+      ],
+      "type": "object"
+    },
+    "program_semantics_relations_result_relations_item": {
+      "additionalProperties": false,
+      "properties": {
+        "boundary": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantic_occurrence_reference"
+            }
+          ]
+        },
+        "byteDisplacement": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "certainty": {
+          "enum": [
+            "unknown",
+            "may",
+            "must",
+            "hypothesis"
+          ]
+        },
+        "contextId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "destination": {
+          "$ref": "#/$defs/program_semantic_occurrence_reference"
+        },
+        "destinationBits": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantics_relations_result_relations_item_destination_bits_variant_2"
+            }
+          ]
+        },
+        "environmentContractId": {
+          "type": "integer"
+        },
+        "guard": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "computed_dependency",
+            "exact_bits",
+            "same_object",
+            "may_alias",
+            "subobject",
+            "points_to",
+            "same_type",
+            "compatible_type",
+            "semantic_tag",
+            "call_argument",
+            "call_return",
+            "phi_alternative",
+            "memory_value",
+            "address_expression",
+            "semantic_quantity",
+            "external_callback_capture",
+            "external_callback_event",
+            "type_assignability"
+          ]
+        },
+        "kindId": {
+          "type": "integer"
+        },
+        "proofItemCount": {
+          "type": "integer"
+        },
+        "relationIndex": {
+          "type": "integer"
+        },
+        "source": {
+          "$ref": "#/$defs/program_semantic_occurrence_reference"
+        },
+        "sourceBits": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_semantics_relations_result_relations_item_source_bits_variant_2"
+            }
+          ]
+        },
+        "supportBundleCount": {
+          "type": "integer"
+        },
+        "supportBundlesComplete": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "supportOccurrenceCount": {
+          "type": "integer"
+        },
+        "transformation": {
+          "type": "string"
+        },
+        "transformationId": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "relationIndex",
+        "kind",
+        "kindId",
+        "source",
+        "destination",
+        "sourceBits",
+        "destinationBits",
+        "boundary",
+        "contextId",
+        "proofItemCount",
+        "supportOccurrenceCount",
+        "supportBundleCount",
+        "supportBundlesComplete",
+        "certainty",
+        "guard",
+        "transformation",
+        "transformationId",
+        "byteDisplacement",
+        "environmentContractId"
+      ],
+      "type": "object"
+    },
+    "program_semantics_relations_result_relations_item_destination_bits_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "beginBit": {
+          "type": "integer"
+        },
+        "endBit": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "beginBit",
+        "endBit"
+      ],
+      "type": "object"
+    },
+    "program_semantics_relations_result_relations_item_source_bits_variant_2": {
+      "additionalProperties": false,
+      "properties": {
+        "beginBit": {
+          "type": "integer"
+        },
+        "endBit": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "beginBit",
+        "endBit"
+      ],
+      "type": "object"
+    },
+    "program_semantics_tags_params": {
+      "additionalProperties": false,
+      "properties": {
+        "afterAssignmentIndex": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        },
+        "tag": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "required": [
+        "psmGenerationId"
+      ],
+      "type": "object"
+    },
+    "program_semantics_tags_result": {
+      "additionalProperties": false,
+      "properties": {
+        "assignments": {
+          "items": {
+            "$ref": "#/$defs/program_semantic_tag_assignment"
+          },
+          "type": "array"
+        },
+        "hasMore": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "nextAssignmentIndex": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "overlayId": {
+          "type": "null"
+        },
+        "psmGenerationId": {
+          "type": "string"
+        },
+        "readerPin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/program_analysis_reader_pin"
+            }
+          ]
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "psmGenerationId",
+        "assignments",
+        "nextAssignmentIndex",
+        "hasMore",
+        "source",
+        "overlayId"
+      ],
+      "type": "object"
+    },
+    "program_semantics_tags_result_assignments_item": {
+      "additionalProperties": false,
+      "properties": {
+        "assignmentIndex": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Stable zero-based position in the immutable snapshot's assignment table."
+        },
+        "contextId": {
+          "description": "UINT32_MAX means the assignment applies across all execution contexts.",
+          "type": "integer"
+        },
+        "semanticDomain": {
+          "type": "integer"
+        },
+        "strength": {
+          "enum": [
+            "unknown",
+            "may",
+            "must",
+            "hypothesis"
+          ]
+        },
+        "tag": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "assignmentIndex",
+        "tag",
+        "semanticDomain",
+        "contextId",
+        "strength"
+      ],
+      "type": "object"
+    },
     "project_create_params": {
       "additionalProperties": false,
       "properties": {
@@ -7742,9 +12673,9 @@
         "kind": {
           "enum": [
             "functions",
+            "fields",
             "globals",
             "types",
-            "fields",
             "strings",
             "bookmarks",
             "breakpoints",
@@ -7782,11 +12713,11 @@
         "categoryFilter": {
           "description": "Restricts the first page to a selected function/type subtype.",
           "enum": [
-            "all",
             "functions",
+            "fields",
+            "all",
             "globals",
             "types",
-            "fields",
             "strings",
             "bookmarks",
             "breakpoints",
@@ -7810,11 +12741,11 @@
         },
         "filter": {
           "enum": [
-            "all",
             "functions",
+            "fields",
+            "all",
             "globals",
             "types",
-            "fields",
             "strings",
             "bookmarks",
             "breakpoints",
@@ -7829,9 +12760,9 @@
           "description": "Requests a subsequent page for one visual result group.",
           "enum": [
             "functions",
+            "fields",
             "globals",
             "types",
-            "fields",
             "strings",
             "bookmarks",
             "breakpoints",
@@ -7963,9 +12894,9 @@
           "description": "Mirrors `kind` for consumers that refer to result categories as entity kinds.",
           "enum": [
             "functions",
+            "fields",
             "globals",
             "types",
-            "fields",
             "strings",
             "bookmarks",
             "breakpoints",
@@ -7978,9 +12909,9 @@
         "kind": {
           "enum": [
             "functions",
+            "fields",
             "globals",
             "types",
-            "fields",
             "strings",
             "bookmarks",
             "breakpoints",
@@ -8482,9 +13413,9 @@
         }
       },
       "required": [
+        "role",
         "entityKind",
-        "entityId",
-        "role"
+        "entityId"
       ],
       "type": "object"
     },
@@ -8702,10 +13633,10 @@
         "editTarget": {
           "description": "Selects the in-place F2 operation for the exact generated token.",
           "enum": [
-            "type",
             "name",
-            "comment",
             "value",
+            "type",
+            "comment",
             "bit-size",
             "prototype",
             "calling-convention"
@@ -8942,6 +13873,10 @@
           "description": "Complete `namespace::name` for functions, globals, and types; member/local names remain leaf identifiers.",
           "type": "string"
         },
+        "ownerTypeId": {
+          "description": "Exact owning data type for one field, enum value, or signature parameter.",
+          "type": "string"
+        },
         "symbolId": {
           "type": "string"
         }
@@ -9044,10 +13979,10 @@
         "editTarget": {
           "description": "Selects the in-place F2 operation for the exact token under the cursor.",
           "enum": [
-            "type",
             "name",
-            "comment",
             "value",
+            "type",
+            "comment",
             "bit-size",
             "prototype",
             "calling-convention"
@@ -9130,6 +14065,10 @@
         "bitSize": {
           "type": "integer"
         },
+        "ownerTypeId": {
+          "description": "Exact owning structure identity used to load one descriptor instead of searching the project type catalog.",
+          "type": "string"
+        },
         "symbolId": {
           "type": "string"
         }
@@ -9162,6 +14101,10 @@
     "source_set_enum_value_params": {
       "additionalProperties": false,
       "properties": {
+        "ownerTypeId": {
+          "description": "Exact owning enum identity used to load one descriptor instead of searching the project type catalog.",
+          "type": "string"
+        },
         "symbolId": {
           "type": "string"
         },
@@ -10913,6 +15856,13 @@
           },
           "type": "array"
         },
+        "publicationPending": {
+          "description": "True when the exact generated file invalidation is queued for background publication.",
+          "enum": [
+            false,
+            true
+          ]
+        },
         "removedFiles": {
           "items": {
             "type": "string"
@@ -10969,6 +15919,42 @@
           },
           "type": "array"
         },
+        "hasMoreAffectedFunctions": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "hasMoreAffectedTypes": {
+          "enum": [
+            false,
+            true
+          ]
+        },
+        "limit": {
+          "description": "Maximum dependent owners requested per type/function page; the current type is included separately.",
+          "type": "integer"
+        },
+        "nextFunctionCursor": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "nextTypeCursor": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
         "references": {
           "items": {
             "$ref": "#/$defs/type_reference"
@@ -10985,7 +15971,12 @@
         "affectedFunctionIds",
         "affectedFileIds",
         "affectedFiles",
-        "references"
+        "references",
+        "limit",
+        "hasMoreAffectedTypes",
+        "hasMoreAffectedFunctions",
+        "nextTypeCursor",
+        "nextFunctionCursor"
       ],
       "type": "object"
     },
@@ -11380,6 +16371,18 @@
         },
         "expectedRevision": {
           "type": "integer"
+        },
+        "functionCursor": {
+          "description": "Exclusive cursor from `nextFunctionCursor`.",
+          "type": "string"
+        },
+        "limit": {
+          "description": "Maximum dependent identities returned per owner kind; defaults to 200, maximum 1,000.",
+          "type": "integer"
+        },
+        "typeCursor": {
+          "description": "Exclusive cursor from `nextTypeCursor`.",
+          "type": "string"
         },
         "typeId": {
           "type": "string"
@@ -11975,11 +16978,11 @@
         "state": {
           "description": "Current queue state; partial means all eligible work finished with at least one per-function failure.",
           "enum": [
-            "queued",
             "partial",
+            "complete",
+            "queued",
             "running",
-            "idle",
-            "complete"
+            "idle"
           ]
         },
         "totalFunctions": {
@@ -13929,6 +18932,13 @@
             },
             "type": "array"
           },
+          "publicationPending": {
+            "description": "True when the exact generated file invalidation is queued for background publication.",
+            "enum": [
+              false,
+              true
+            ]
+          },
           "removedFiles": {
             "items": {
               "type": "string"
@@ -13989,6 +18999,13 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "publicationPending": {
+            "description": "True when the exact generated file invalidation is queued for background publication.",
+            "enum": [
+              false,
+              true
+            ]
           },
           "removedFiles": {
             "items": {
@@ -14053,6 +19070,13 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "publicationPending": {
+            "description": "True when the exact generated file invalidation is queued for background publication.",
+            "enum": [
+              false,
+              true
+            ]
           },
           "removedFiles": {
             "items": {
@@ -14165,8 +19189,8 @@
     },
     {
       "documentation": {
-        "behavior": "`MutationResponse`: entity ID, changed/removed/invalidated files, new source version. The selected owner file is queued immediately when it can be regenerated without a direct function artifact refresh; indexed dependent-file discovery continues in the durable coordinator.",
-        "parameters": "`RenameSymbolRequest`: `symbolId`, `newName`."
+        "behavior": "`MutationResponse`: entity ID, changed/removed/invalidated files, new source version, and optional `publicationPending`. Function/type/global identities use direct indexed lookup. A field, enum value, or signature parameter is resolved only inside its supplied owner descriptor; the request does not enumerate the project type catalog. Type-member renames enqueue the exact owner header for durable regeneration and return before rendering it; global renames enqueue their exact generated header as well. The source-change notification follows publication. Cost is O(log N + selected owner members) plus one bounded mutation and one queued file seed.",
+        "parameters": "`RenameSymbolRequest`: `symbolId`, `newName`; type-member edits also supply `ownerTypeId` from `source/resolveSymbol`."
       },
       "method": "source/renameSymbol",
       "params": {
@@ -14199,8 +19223,8 @@
     },
     {
       "documentation": {
-        "behavior": "`MutationResponse`. For `targetKind: global`, `symbolId` is the stable global ID; the selected type is applied to its declaration in `globals/default.h` and the header is invalidated. For a mapped single-storage `targetKind: local`, `symbolId` is a function-scoped local ID derived from storage and first use; the selected variable facts are committed, then the owning function's source is regenerated and published by the durable task queue. The RPC returns invalidation paths without waiting for decompilation or file publication. Mapped locals in `unique` space are supported when their stable mapped identity includes a first-use address. Dynamic-only and split-storage local type assignments are rejected because their storage cannot be represented by the native variable provider. Global and local source presentation overlays are process-local. Use `source/resolveSymbol` or source-map data to get the exact editable entity ID.",
-        "parameters": "`SetSymbolTypeRequest`: `symbolId`, `typeId`; optional `ownerTypeId`, `targetKind` (`field`, `parameter`, `local`, `return-type`, `typedef`, `global`)."
+        "behavior": "`MutationResponse`. For `targetKind: global`, `symbolId` is the stable global ID; the selected type is applied to its declaration in `globals/default.h` and the header is invalidated. For a mapped single-storage `targetKind: local`, `symbolId` is a function-scoped local ID derived from storage and first use; the selected variable facts are committed, then the owning function's source is regenerated and published by the durable task queue. The RPC returns invalidation paths without waiting for decompilation or file publication. Mapped locals in `unique` space are supported when their stable mapped identity includes a first-use address. Dynamic-only and split-storage local type assignments are rejected because their storage cannot be represented by the native variable provider. Global and local source presentation overlays are process-local. Use `source/resolveSymbol` to get the exact editable entity ID and owner.",
+        "parameters": "`SetSymbolTypeRequest`: `symbolId`, `typeId`; `ownerTypeId` is required for type fields, signature members, parameters, typedefs, and returns; `targetKind` may be `field`, `parameter`, `local`, `return-type`, `typedef`, or `global`."
       },
       "method": "source/setSymbolType",
       "params": {
@@ -14216,8 +19240,8 @@
     },
     {
       "documentation": {
-        "behavior": "`MutationResponse`.",
-        "parameters": "`SetEnumValueRequest`: `symbolId`, signed 64-bit enum `value` encoded as a decimal string."
+        "behavior": "`MutationResponse`. Loads and validates only the selected enum descriptor, commits its mutation, and queues its exact owner header. Work is O(log N + selected enum members); publication does not block the RPC.",
+        "parameters": "`SetEnumValueRequest`: `symbolId`, signed 64-bit enum `value` encoded as a decimal string, and `ownerTypeId` from `source/resolveSymbol`."
       },
       "method": "source/setEnumValue",
       "params": {
@@ -14233,8 +19257,8 @@
     },
     {
       "documentation": {
-        "behavior": "`MutationResponse`. Updates an existing structure bit-field, rejecting ordinary fields, widths that exceed the field's integer storage, and invalid overlapping layouts.",
-        "parameters": "`SetBitFieldSizeRequest`: `symbolId`, positive integer `bitSize`."
+        "behavior": "`MutationResponse`. Loads only the selected structure, rejecting ordinary fields, widths that exceed the field's integer storage, and invalid overlapping layouts; commits the descriptor and queues its exact owner header. Work is O(log N + selected structure fields); publication does not block the RPC.",
+        "parameters": "`SetBitFieldSizeRequest`: `symbolId`, positive integer `bitSize`, and `ownerTypeId` from `source/resolveSymbol`."
       },
       "method": "source/setBitFieldSize",
       "params": {
@@ -14356,7 +19380,7 @@
     },
     {
       "documentation": {
-        "behavior": "`TypeMutationResponse`. `expectedRevision` enables optimistic concurrency. Physical file ownership is managed independently through `source/entity/location/set`, so changing a type descriptor never creates a special file binding.",
+        "behavior": "`TypeMutationResponse`. `expectedRevision` enables optimistic concurrency. Physical file ownership is managed independently through `source/entity/location/set`. Updating an assigned type queues its exact declaration header and returns before materialization; the worker sends the source-change notification after publication. The write cost is the selected descriptor plus bounded dependency invalidation and one file seed, independent of unrelated project types or files.",
         "parameters": "`TypeUpdateRequest`: required `typeId`; optional `expectedRevision` and editable type fields from `TypeCreateRequest`, including field bit ranges."
       },
       "method": "type/update",
@@ -14373,7 +19397,7 @@
     },
     {
       "documentation": {
-        "behavior": "`TypeMutationResponse`; dependent types/functions and generic source-file changes are reported. The type's current declaration membership is removed from its owning file, and affected function work is queued.",
+        "behavior": "`TypeMutationResponse`; type dependents are checked with one reverse-index page instead of enumerating the full type catalog. The type's current declaration membership is removed from its owning file, and affected function work is queued.",
         "parameters": "`TypeDeleteRequest`: `typeId`; optional `expectedRevision`, `dependencyPolicy` (`reject` or `replace-with-undefined`)."
       },
       "method": "type/delete",
@@ -14390,8 +19414,8 @@
     },
     {
       "documentation": {
-        "behavior": "`TypeImpact`: affected type/function/file IDs, generated paths, and typed references without applying the proposed change.",
-        "parameters": "`TypeImpactRequest`: `typeId`; optional `expectedRevision` and proposed `change: TypeUpdateRequest`."
+        "behavior": "",
+        "parameters": "`TypeImpactRequest`: `typeId`; optional `expectedRevision`, proposed `change: TypeUpdateRequest`, `limit` (default 200, maximum 1,000), `typeCursor`, and `functionCursor`."
       },
       "method": "type/impact",
       "params": {
@@ -14491,6 +19515,369 @@
       ],
       "result": {
         "$ref": "#/$defs/source_file_dependents_response"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "Admits or coalesces the durable program-analysis task and returns `{ taskId, coalesced, newRun, products }` with the effective product set. Building and publication run asynchronously; use `programAnalysis/status` and task queue controls for progress and lifecycle.",
+        "parameters": "`{ products? }`; `products` is a nonempty unique subset of `global_dfg` and `program_semantic_model`, omitted to request Global DFG only. Requesting PSM automatically includes its DFG prerequisite."
+      },
+      "method": "programAnalysis/build",
+      "params": {
+        "$ref": "#/$defs/program_analysis_build_params"
+      },
+      "path": [
+        "program_analysis",
+        "build"
+      ],
+      "result": {
+        "$ref": "#/$defs/program_analysis_build_result"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "O(1) active DFG/PSM generation summaries, bundle identity, current/stale freshness and the durable build attempt (`state`, `taskId`, phase, progress, pause state and last error). It does not enumerate functions or hydrate graph/model contents.",
+        "parameters": "`{}`"
+      },
+      "method": "programAnalysis/status",
+      "params": {
+        "$ref": "#/$defs/debug_capabilities_params"
+      },
+      "path": [
+        "program_analysis",
+        "status"
+      ],
+      "result": {
+        "$ref": "#/$defs/program_analysis_status"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "A keyset page of generation membership rows with built/external/unavailable state and graph/body revisions. `nextFunctionKey` is exclusive for the next request.",
+        "parameters": "`{ generationId, afterFunctionKey?, pageSize?, readerPin? }`; page size defaults to 64 and is bounded to 128."
+      },
+      "method": "programAnalysis/dfg/functions",
+      "params": {
+        "$ref": "#/$defs/program_analysis_dfg_functions_params"
+      },
+      "path": [
+        "program_analysis",
+        "dfg",
+        "functions"
+      ],
+      "result": {
+        "$ref": "#/$defs/global_dfg_function_page"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "Exact project function metadata and its stable membership key in the active fresh generation. The function identity lookup and generation membership are indexed point reads; no membership scan is performed.",
+        "parameters": "`{ generationId, functionId }`"
+      },
+      "method": "programAnalysis/dfg/functionForId",
+      "params": {
+        "$ref": "#/$defs/program_analysis_dfg_function_for_id_params"
+      },
+      "path": [
+        "program_analysis",
+        "dfg",
+        "function_for_id"
+      ],
+      "result": {
+        "$ref": "#/$defs/global_dfg_function_identity"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "Exact graph identity/revision and bounded renderer counts/completeness flags. The generation must be the active fresh generation.",
+        "parameters": "`{ generationId, functionKey }`"
+      },
+      "method": "programAnalysis/dfg/functionSummary",
+      "params": {
+        "$ref": "#/$defs/program_analysis_dfg_function_summary_params"
+      },
+      "path": [
+        "program_analysis",
+        "dfg",
+        "function_summary"
+      ],
+      "result": {
+        "$ref": "#/$defs/global_dfg_function_summary"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "A stable-offset page of one immutable local graph section with total count, graph revision, and `nextOffset` when more rows remain, capped to 1 MiB serialized JSON. Each row retains local IDs and explicit adjacency/operand references; storage ranges and addresses use structured values. The runtime verifies the active generation, source revision, and function membership, then reads the overlapping 64-row ObjectStore page objects through the SQLite section directory; it does not lease or restore the whole graph body for this endpoint. Stored objects are capped at 8 MiB and their checksum/integrity is verified by ObjectStore. A generation built before durable section pages were introduced must be rebuilt if its page directory is absent; the endpoint does not fall back to whole-body serialization. Invalid section paging arguments return `-32602`; stale generation, missing page, and corrupt object errors remain server-side product errors.",
+        "parameters": "`{ generationId, functionKey, section, offset?, pageSize?, readerPin? }`; page size defaults to 64 and is bounded to 128. Sections are `blocks`, `cfgEdges`, `operations`, `values`, `memoryAccesses`, and `callBoundaries`."
+      },
+      "method": "programAnalysis/dfg/functionPage",
+      "params": {
+        "$ref": "#/$defs/program_analysis_dfg_function_page_params"
+      },
+      "path": [
+        "program_analysis",
+        "dfg",
+        "function_page"
+      ],
+      "result": {
+        "$ref": "#/$defs/global_dfg_graph_page"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "One page of canonical nodes, transparent source-to-destination value-flow transitions, half-open bit-range mappings, operation witnesses, guards, call chains and structured frontiers. `nextCursor` is process-local service state wrapped with generation/root identity and a durable reader pin for its exact published DFG/PSM bundle; pass it back unchanged. The pin lease lasts five minutes and is renewed on each continuation. Exact copies, computed influence and unresolved relations remain separately labeled. Traversal is delegated to the existing Global DFG `value_flow_page` implementation. On a new cursorless request, runtime uses the generation-local indexed entry-address catalog and the pinned bundle's PSM dispatch index to restore direct and resolved indirect callees up to 128 graphs, 256 unique target-entry lookups, 4096 call boundaries, and depth 8 before pinning the traversal snapshot; cursor continuations do not repeat this expansion. If one of those bounds is reached, runtime passes a `call_target_expansion_limit` query-preparation reason into Global DFG; every cursor page is marked incomplete and carries a structured frontier for that omitted call-graph coverage. A process restart or bounded-cache eviction expires the process-local cursor; its durable reader pin is released explicitly, on terminal continuation, or after its lease expires.",
+        "parameters": "`{ generationId, functionKey, valueId, direction?, ranges?, limit?, workItems? }` to start, or `{ generationId, functionKey, cursor, direction?, limit?, workItems? }` to continue. Direction is `forward` or `backward`; limits are capped at 256 returned rows, 512 expanded work items, and 1 MiB serialized JSON per request."
+      },
+      "method": "programAnalysis/dfg/valueFlowPage",
+      "params": {
+        "$ref": "#/$defs/program_analysis_dfg_value_flow_page_params"
+      },
+      "path": [
+        "program_analysis",
+        "dfg",
+        "value_flow_page"
+      ],
+      "result": {
+        "$ref": "#/$defs/global_dfg_value_flow_page"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "Idempotently discards the cursor's retained service-local worklist/result buffer and releases the durable reader pin for the exact bundle. The response reports `releasedOrAlreadyExpired`; process restart and bounded-cache eviction still expire continuations, while an abandoned pin becomes reclaimable after its five-minute lease. This endpoint does not change persisted analysis products.",
+        "parameters": "`{ cursor }`, using the exact cursor returned by `valueFlowPage`."
+      },
+      "method": "programAnalysis/dfg/valueFlowReleaseCursor",
+      "params": {
+        "$ref": "#/$defs/program_analysis_dfg_value_flow_release_cursor_params"
+      },
+      "path": [
+        "program_analysis",
+        "dfg",
+        "value_flow_release_cursor"
+      ],
+      "result": {
+        "$ref": "#/$defs/program_analysis_dfg_value_flow_release_cursor_result"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "A keyset page of semantic object-group summaries contributed by one function. Reads the normalized SQLite PSM index under the immutable generation key; it does not deserialize the whole snapshot. Group rows include root/field counts, related groups, incompleteness, stack ambiguity, layout shape, and abstract region.",
+        "parameters": "`{ psmGenerationId, functionKey, afterGroupId?, limit?, readerPin? }`; limit defaults to 64 and is bounded to 128."
+      },
+      "method": "programSemantics/functionGroups",
+      "params": {
+        "$ref": "#/$defs/program_semantics_function_groups_params"
+      },
+      "path": [
+        "program_semantics",
+        "function_groups"
+      ],
+      "result": {
+        "$ref": "#/$defs/program_semantic_group_page"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "Finds semantic object groups where this exact full-width local DFG identity is a group root or a directly observed field operation/content endpoint. The response echoes `localId` as a JSON number when exact in JavaScript and otherwise as its canonical decimal string. The normalized posting table stores the exact uint64 identity as decimal text in `(psmGenerationId,functionKey,nodeKind,localId,groupId)`; equality lookup remains a composite primary-key seek and group continuation is keyset bounded. Other response and publication semantics are unchanged: the endpoint does not deserialize the PSM snapshot, and a generation without sealed node-view postings returns rebuild-required.",
+        "parameters": "`{ psmGenerationId, functionKey, nodeKind, localId, afterGroupId?, limit?, readerPin? }`; `nodeKind` is `value`, `operation`, `global_memory`, or `implicit_entry_port`; `localId` is either a nonnegative JavaScript-safe integer or a canonical decimal uint64 string, required for IDs above `2^53-1`; `afterGroupId` is an exclusive unsigned-32-bit keyset cursor; `limit` defaults to 64 and is bounded to 128."
+      },
+      "method": "programSemantics/nodeViews",
+      "params": {
+        "$ref": "#/$defs/program_semantics_node_views_params"
+      },
+      "path": [
+        "program_semantics",
+        "node_views"
+      ],
+      "result": {
+        "$ref": "#/$defs/program_semantic_node_view_page"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "One persisted group summary plus a keyset page of contributing function identities and per-function root counts. The header is read by `(generation, group)` primary key; contributors use the covering `(generation, group, function)` index. It does not deserialize the PSM snapshot or enumerate unrelated groups/functions. A 32-row cap keeps the response under 1 MiB even when function keys approach their maximum stored size.",
+        "parameters": "`{ psmGenerationId, groupId, afterFunctionKey?, limit?, readerPin? }`; limit defaults to 32 and is bounded to 32."
+      },
+      "method": "programSemantics/group",
+      "params": {
+        "$ref": "#/$defs/program_semantics_group_params"
+      },
+      "path": [
+        "program_semantics",
+        "group"
+      ],
+      "result": {
+        "$ref": "#/$defs/program_semantic_group_inspection_page"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "One deduplicated context record containing caller alternatives, conjunctive context references, stable operand anchors, typed branch predicates, bit widths/masks, and route-specific AND/OR guards. The lookup uses `(generation, context)` primary key and is available only after both the context projection and PSM query index are sealed. Contexts are projected once from the model during publication; the request never loads the PSM snapshot. The response is capped at 1 MiB.",
+        "parameters": "`{ psmGenerationId, contextId }`."
+      },
+      "method": "programSemantics/context",
+      "params": {
+        "$ref": "#/$defs/program_semantics_context_params"
+      },
+      "path": [
+        "program_semantics",
+        "context"
+      ],
+      "result": {
+        "$ref": "#/$defs/program_semantic_context_response"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "Keyset page of unresolved PSM prerequisites with reason, explanation, stable occurrence anchor, optional object group/context and exact bit interval. Uses the generation primary key or one of the `(generation,function,frontier)`, `(generation,group,frontier)`, `(generation,reason,frontier)` indexes; `limit` is 1–128 and the response is capped at 1 MiB. The query reads only the selected PSM generation and returns the continuation index when more matching rows remain.",
+        "parameters": "`{ psmGenerationId, functionKey?, groupId?, reason?, afterFrontierIndex?, limit?, readerPin? }`; choose at most one selector."
+      },
+      "method": "programSemantics/frontiers",
+      "params": {
+        "$ref": "#/$defs/program_semantics_frontiers_params"
+      },
+      "path": [
+        "program_semantics",
+        "frontiers"
+      ],
+      "result": {
+        "$ref": "#/$defs/program_semantic_frontier_page"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "A keyset page of byte/bit field observations for one semantic object group, including packed-bit source/destination mappings, array stride terms, guards, evidence strength, context ID, and stable Global DFG operation/content anchors. Responses are capped at 1 MiB.",
+        "parameters": "`{ psmGenerationId, groupId, afterFieldIndex?, limit?, readerPin? }`; limit defaults to 64 and is bounded to 128."
+      },
+      "method": "programSemantics/groupFields",
+      "params": {
+        "$ref": "#/$defs/program_semantics_group_fields_params"
+      },
+      "path": [
+        "program_semantics",
+        "group_fields"
+      ],
+      "result": {
+        "$ref": "#/$defs/program_semantic_field_page"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "Reverse lookup from one stable Low P-code operation or value anchor to every matching field observation, without requiring a group ID. Results are ordered by `(groupId, fieldIndex)` and use a dedicated generation/anchor composite index for each anchor kind. The response preserves byte/bit ranges, guards, evidence strength, contexts, and both provenance anchors; `nextCursor` carries the composite continuation key. Responses are capped at 1 MiB.",
+        "parameters": "`{ psmGenerationId, anchorKind, stableAnchor, cursor?, limit?, readerPin? }`; `anchorKind` is `operation` or `content`; `cursor` is `{ groupId, fieldIndex }`; limit defaults to 64 and is bounded to 128."
+      },
+      "method": "programSemantics/fieldEvidence",
+      "params": {
+        "$ref": "#/$defs/program_semantics_field_evidence_params"
+      },
+      "path": [
+        "program_semantics",
+        "field_evidence"
+      ],
+      "result": {
+        "$ref": "#/$defs/program_semantic_field_anchor_page"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "A keyset page of outgoing semantic object-group relation targets. The normalized SQLite index stores each directed edge once; callers can follow a target by requesting its own group page. Responses are capped at 1 MiB.",
+        "parameters": "`{ psmGenerationId, groupId, afterRelatedGroupId?, limit?, readerPin? }`; limit defaults to 64 and is bounded to 128."
+      },
+      "method": "programSemantics/groupRelations",
+      "params": {
+        "$ref": "#/$defs/program_semantics_group_relations_params"
+      },
+      "path": [
+        "program_semantics",
+        "group_relations"
+      ],
+      "result": {
+        "$ref": "#/$defs/program_semantic_group_relation_page"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "Reads typed relations adjacent to one exact function-local DFG node. Rows retain full-width source/destination identities, stable anchors, exact bit ranges, boundary/context, certainty, guard, transformation and a proof-item count. SQLite stores endpoint local IDs as decimal text and seeks the composite `(generation,function,nodeKind,localId,relationKind,relationIndex)` source/destination indexes by exact equality. Large endpoint local IDs and proof occurrence local IDs cross JSON as canonical decimal strings; safe ones remain numbers. `afterCursor` carries `{ relationKind, relationIndex }`. Publication remains generation-pinned and sealed; responses are capped at 1 MiB.",
+        "parameters": "`{ psmGenerationId, functionKey, nodeKind, localId, direction, relationKind?, afterCursor?, limit?, readerPin? }`; `localId` follows the exact safe-integer/decimal-uint64 rule used by `nodeViews`; direction is `incoming` or `outgoing`, relationKind is a supported semantic relation name, and limit defaults to 8 with a maximum of 16."
+      },
+      "method": "programSemantics/relations",
+      "params": {
+        "$ref": "#/$defs/program_semantics_relations_params"
+      },
+      "path": [
+        "program_semantics",
+        "relations"
+      ],
+      "result": {
+        "$ref": "#/$defs/program_semantic_relation_page"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "Reads one keyset page of proof-DAG items for exactly one semantic relation, including support occurrences, rule/composition headers, provenance and premises. The query seeks by `(generation,relationIndex,proofIndex)` and never materializes neighboring relations. Proof items are stored separately from compact relation rows; each item is capped at 8 KiB and a response at 1 MiB. Missing relation identities return an empty page, while an unsealed generation is not readable.",
+        "parameters": "`{ psmGenerationId, relationIndex, afterProofIndex?, limit?, readerPin? }`; the proof cursor is the last returned zero-based `proofIndex`; `limit` defaults to 8 and is bounded to 16."
+      },
+      "method": "programSemantics/proofs",
+      "params": {
+        "$ref": "#/$defs/program_semantics_proofs_params"
+      },
+      "path": [
+        "program_semantics",
+        "proofs"
+      ],
+      "result": {
+        "$ref": "#/$defs/program_semantic_proof_page"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "Reads one indexed relation claim and one keyset page of its proof DAG in a single catalog operation. Each proof item has an explicit parent reference to the relation or a relation-local support bundle, so clients can render the AND/OR structure without guessing links from item order. `nextCursor` continues the proof stream; this is a bounded single-relation explanation and does not recursively expand arbitrary related claims. The relation row uses `(generation,relationIndex)` and proof rows use `(generation,relationIndex,proofIndex)`; only the requested claim and at most 16 proof items are read. Large local IDs preserve the canonical decimal uint64 wire representation; responses are capped at 1 MiB. Missing relation identities return `relation: null` with an empty proof page; an unsealed generation is not readable.",
+        "parameters": "`{ psmGenerationId, relationIndex, afterProofIndex?, limit?, readerPin? }`; limit defaults to 8 and is bounded to 16."
+      },
+      "method": "programSemantics/explain",
+      "params": {
+        "$ref": "#/$defs/program_semantics_explain_params"
+      },
+      "path": [
+        "program_semantics",
+        "explain"
+      ],
+      "result": {
+        "$ref": "#/$defs/program_semantic_explanation_page"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "afterCallsiteAnchor?, limit?, readerPin? }`; choose at most one selector; limit defaults to 32 and is bounded to 128. | Reads one function-scoped keyset page of CALLIND target facts with candidate functions/entries, image reads, relocation resolution, value-flow witnesses and explicit residual uncertainty. Address-space offsets preserve uint64 exactly: safe values are JSON numbers and larger offsets are decimal strings. The `(generation,function,callsite)` primary key supports exact lookup and continuation. Facts are projected during PSM publication, hidden until the generation seals, and returned without decoding the PSM snapshot; response cap is 1 MiB.",
+        "parameters": "`{ psmGenerationId, functionKey, callsiteAnchor?"
+      },
+      "method": "programSemantics/dispatch",
+      "params": {
+        "$ref": "#/$defs/program_semantics_dispatch_params"
+      },
+      "path": [
+        "program_semantics",
+        "dispatch"
+      ],
+      "result": {
+        "$ref": "#/$defs/program_semantic_dispatch_page"
+      }
+    },
+    {
+      "documentation": {
+        "behavior": "Reads persisted semantic-tag assignments that belong to the immutable PSM snapshot, returning tag, semantic domain, context, and MUST/MAY/HYPOTHESIS/UNKNOWN strength. This is not a user-seeded `TagOverlay`: responses state `source: \"psm_generation\"` and `overlayId: null`. Rows are projected during PSM publication and read from `(generation, assignment)` or the `(generation, tag, assignment)` index after sealing. The keyset cursor is exact uint64 and the response cap is 1 MiB.",
+        "parameters": "`{ psmGenerationId, tag?, afterAssignmentIndex?, limit?, readerPin? }`; `tag` is an exact optional filter, `afterAssignmentIndex` is a safe integer or canonical uint64 decimal string, and `limit` defaults to 64 (maximum 128)."
+      },
+      "method": "programSemantics/tags",
+      "params": {
+        "$ref": "#/$defs/program_semantics_tags_params"
+      },
+      "path": [
+        "program_semantics",
+        "tags"
+      ],
+      "result": {
+        "$ref": "#/$defs/program_semantic_tag_assignment_page"
       }
     },
     {

@@ -1022,9 +1022,14 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     }
     EXPECT_TRUE(resolved_type_symbol);
 
+    const auto type_rename_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                   std::chrono::system_clock::now().time_since_epoch())
+                                                   .count();
     const auto renamed_type = service().handle(
         "source/renameSymbol", object({{"symbolId", "type.player_kind"}, {"newName", "PlayerCategory"}}));
     ASSERT_EQ(renamed_type.at("entityId").string(), "type.player_kind");
+    static_cast<void>(wait_for_source_file_regeneration(
+        service(), type_file->at("fileId").string(), type_rename_requested_unix_ms));
     const auto updated_type_map =
         service().handle("source/map", object({{"documentPath", type_file->at("absolutePath")}}));
     const auto renamed_type_entry = std::ranges::find_if(updated_type_map.at("entries").array(), [](const auto& entry) {
@@ -1112,20 +1117,30 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         service(), object({{"documentPath", recursive_file->at("absolutePath")},
                            {"includeHighPcodeSourceNodes", true}}),
         recursive_function_id);
+    const auto recursive_high_pcode =
+        service().handle("highPcode/get", object({{"functionId", recursive_function_id}}));
     const auto& recursive_mappings = recursive_source_map.at("instructionMappings").array();
-    /// Finds the conditional branch mapping that also carries the adjacent native comparison address.
-    /// @param candidate Source mapping being examined for the comparison and branch addresses.
-    /// @return Whether this mapping owns both native instructions for the recursive condition.
+    /// Finds the source mapping for the normalized comparison and branch at their shared native address.
+    /// @param candidate Source mapping being examined for the conditional instruction address.
+    /// @return Whether this mapping owns the native address of the recursive condition.
     const auto recursive_condition_mapping = std::ranges::find_if(recursive_mappings, [](const auto& candidate) {
-        bool has_comparison = false;
-        bool has_branch = false;
-        for (const auto& address : candidate.at("addresses").array()) {
-            has_comparison = has_comparison || address.string() == "0x140001158";
-            has_branch = has_branch || address.string() == "0x14000115B";
-        }
-        return has_comparison && has_branch;
+        return std::ranges::any_of(candidate.at("addresses").array(), [](const auto& address) {
+            return address.string() == "0x14000115B";
+        });
     });
-    ASSERT_NE(recursive_condition_mapping, recursive_mappings.end());
+    ASSERT_NE(recursive_condition_mapping, recursive_mappings.end()) << recursive_source_map.stringify()
+                                                                    << "\nHigh P-code operations:\n"
+                                                                    << recursive_high_pcode.at("operations").stringify()
+                                                                    << "\nSource:\n"
+                                                                    << recursive_source;
+    // High P-code retains separate comparison and CBRANCH operations even though both normalize to one native address.
+    const auto& recursive_operations = recursive_high_pcode.at("operations").array();
+    EXPECT_TRUE(std::ranges::any_of(recursive_operations, [](const auto& operation) {
+        return operation.at("address").string() == "0x14000115B" && operation.at("opcode").string() == "<";
+    })) << recursive_operations.size();
+    EXPECT_TRUE(std::ranges::any_of(recursive_operations, [](const auto& operation) {
+        return operation.at("address").string() == "0x14000115B" && operation.at("opcode").string() == "goto";
+    })) << recursive_operations.size();
     const auto predicate_offset = recursive_source.find("param_1 < 2");
     ASSERT_NE(predicate_offset, std::string::npos) << recursive_source;
     const auto predicate_line_start = recursive_source.rfind('\n', predicate_offset);

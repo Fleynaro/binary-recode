@@ -15,7 +15,7 @@ A separate CALLIND caller uses an unconstrained incoming target after the same c
 | Memory accesses / transparent queries | 12 / 9 |
 | Current memory-state facts | 3 |
 | Call input / return queries | 0 / 4 |
-| Relations / fields / type uses / frontiers | 163 / 12 / 220 / 13 |
+| Relations / fields / type uses / frontiers | 163 / 12 / 220 / 15 |
 | Source instructions / exact encodings / observed bytes | 23 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -1474,6 +1474,8 @@ flowchart LR
 ## Unresolved frontiers
 
 - **lifetime_history_join_is_ambiguous** at `conditional_constructor_unknown_caller/O27` / G4 / context C5: The CFG merge combines paths with different possible lifetime-boundary histories. This field view keeps their observations queryable, but object-instance continuity is unknown.
+- **static_dispatch_symbolic_input** at `conditional_constructor_unknown_caller/O17`: Static CALLIND evaluation found no concrete target and could not resolve every target-expression dependency.
+- **static_dispatch_symbolic_input** at `conditional_constructor_unknown_caller/O22`: Static CALLIND evaluation found no concrete target and could not resolve every target-expression dependency.
 - **call_target_unresolved** at `conditional_constructor_unknown_caller/O17`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `conditional_constructor_unknown_caller/V1`: Callee return binding includes an unresolved target, clobber, or execution path.
 - **call_target_unresolved** at `conditional_constructor_unknown_caller/O22`: The call has an unresolved target alternative; known targets remain indexed separately.

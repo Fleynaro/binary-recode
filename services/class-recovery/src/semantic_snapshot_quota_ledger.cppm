@@ -98,8 +98,10 @@ using Statement = std::unique_ptr<sqlite3_stmt, StatementCloser>;
 /// @param value Canonical SHA-256 locator, never an arbitrary filesystem path.
 /// @return Success when SQLite copied the value.
 [[nodiscard]] recode::core::Result<void> bind_text(sqlite3_stmt* statement, int index, std::string_view value) {
-    if (sqlite3_bind_text(statement, index, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT) !=
-        SQLITE_OK)
+    // SQLite interprets a null pointer as SQL NULL even when the requested length is zero. Bind an actual empty
+    // string so the first keyset page (`locator > ''`) has the same semantics as every later continuation.
+    const char* data = value.empty() ? "" : value.data();
+    if (sqlite3_bind_text(statement, index, data, static_cast<int>(value.size()), SQLITE_TRANSIENT) != SQLITE_OK)
         return std::unexpected(recode::core::Error::make(
             recode::core::DiagnosticCode::resource_unavailable,
             "Semantic snapshot quota index parameter could not be bound"));
@@ -188,6 +190,14 @@ struct SnapshotQuotaGeneration final {
     std::uint64_t snapshot_bytes{};
     /// Current durable publication phase used for crash recovery.
     SnapshotQuotaGenerationState state{SnapshotQuotaGenerationState::committed};
+};
+
+/// One small ordered range of quota-indexed snapshot generations.
+struct SnapshotQuotaGenerationPage final {
+    /// Content-addressed locators in strict lexical order, with no snapshot payload bytes loaded.
+    std::vector<std::pair<std::string, SnapshotQuotaGeneration>> entries;
+    /// True when another bounded page follows this one.
+    bool has_more{};
 };
 
 /// Describes the single filesystem mutation that may need reconciliation after a process exits.
@@ -470,6 +480,51 @@ public:
         return bytes;
     }
 
+    /// Performs an O(1) read-only probe without triggering legacy directory migration or journal repair.
+    /// @return True when an already-initialized quota index contains at least one candidate generation row.
+    [[nodiscard]] recode::core::Result<bool> has_indexed_generations_if_initialized() const {
+        std::error_code filesystem_error;
+        const bool index_exists = std::filesystem::exists(database_path_, filesystem_error);
+        if (filesystem_error)
+            return std::unexpected(index_error("Semantic snapshot quota index could not be inspected"));
+        if (!index_exists)
+            return false;
+        auto database = snapshot_quota_detail::open_database(database_path_, true);
+        if (!database)
+            return std::unexpected(database.error());
+        auto schema = snapshot_quota_detail::prepare(
+            database->get(),
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='semantic_snapshot_store_state' LIMIT 1");
+        if (!schema)
+            return std::unexpected(schema.error());
+        const int schema_row = sqlite3_step(schema->get());
+        if (schema_row == SQLITE_DONE)
+            return false;
+        if (schema_row != SQLITE_ROW)
+            return std::unexpected(index_error("Semantic snapshot quota schema probe failed"));
+        auto state = snapshot_quota_detail::prepare(
+            database->get(), "SELECT initialized FROM semantic_snapshot_store_state WHERE singleton=1");
+        if (!state)
+            return std::unexpected(state.error());
+        const int state_row = sqlite3_step(state->get());
+        if (state_row == SQLITE_DONE)
+            return false;
+        if (state_row != SQLITE_ROW)
+            return std::unexpected(index_error("Semantic snapshot quota initialization probe failed"));
+        if (sqlite3_column_int(state->get(), 0) != 1)
+            return false;
+        auto generations = snapshot_quota_detail::prepare(
+            database->get(), "SELECT EXISTS(SELECT 1 FROM semantic_snapshot_store_generations LIMIT 1)");
+        if (!generations)
+            return std::unexpected(generations.error());
+        if (sqlite3_step(generations->get()) != SQLITE_ROW)
+            return std::unexpected(index_error("Semantic snapshot generation-existence probe failed"));
+        const int exists = sqlite3_column_int(generations->get(), 0);
+        if (exists != 0 && exists != 1)
+            return std::unexpected(index_error("Semantic snapshot generation-existence result is invalid"));
+        return exists == 1;
+    }
+
     /// Looks up one content locator through the primary-key index without reading its payload.
     /// @param locator Validated stable SHA-256 content locator.
     /// @return Generation size and state when indexed, otherwise no value.
@@ -499,6 +554,55 @@ public:
             return std::unexpected(index_error("Semantic snapshot generation state is invalid"));
         return std::optional<SnapshotQuotaGeneration>{SnapshotQuotaGeneration{
             bytes, static_cast<SnapshotQuotaGenerationState>(state)}};
+    }
+
+    /// Reads a bounded keyset page from the quota index for background reachability reconciliation.
+    /// @param after_locator Exclusive lexical cursor; empty starts from the first indexed locator.
+    /// @param limit Maximum returned rows, restricted to a small maintenance batch.
+    /// @return Ordered locator/state metadata only; encoded snapshot files remain on disk.
+    [[nodiscard]] recode::core::Result<SnapshotQuotaGenerationPage> generation_page(
+        std::string_view after_locator, std::uint32_t limit = 64U) const {
+        if (after_locator.size() > 128U || limit == 0U || limit > 256U)
+            return std::unexpected(index_error("Semantic snapshot locator page is outside its bounds"));
+        auto database = snapshot_quota_detail::open_database(database_path_, true);
+        if (!database)
+            return std::unexpected(database.error());
+        auto statement = snapshot_quota_detail::prepare(
+            database->get(),
+            "SELECT locator,snapshot_bytes,state FROM semantic_snapshot_store_generations "
+            "WHERE locator>?1 ORDER BY locator LIMIT ?2");
+        if (!statement)
+            return std::unexpected(statement.error());
+        const auto bound_locator = snapshot_quota_detail::bind_text(statement->get(), 1, after_locator);
+        const auto bound_limit = snapshot_quota_detail::bind_integer(statement->get(), 2,
+                                                                      static_cast<std::int64_t>(limit) + 1);
+        if (!bound_locator || !bound_limit)
+            return std::unexpected(!bound_locator ? bound_locator.error() : bound_limit.error());
+
+        SnapshotQuotaGenerationPage page;
+        page.entries.reserve(limit);
+        while (true) {
+            const int result = sqlite3_step(statement->get());
+            if (result == SQLITE_DONE)
+                break;
+            if (result != SQLITE_ROW)
+                return std::unexpected(index_error("Semantic snapshot locator page query failed"));
+            if (page.entries.size() == limit) {
+                page.has_more = true;
+                break;
+            }
+            const auto* locator_text = reinterpret_cast<const char*>(sqlite3_column_text(statement->get(), 0));
+            const int locator_length = sqlite3_column_bytes(statement->get(), 0);
+            const auto bytes = nonnegative_column(statement->get(), 1);
+            const int state = sqlite3_column_int(statement->get(), 2);
+            if (!locator_text || locator_length <= 0 || locator_length > 128 ||
+                has_invalid_nonnegative_column(bytes) || state < 0 || state > 2)
+                return std::unexpected(index_error("Semantic snapshot locator page contains an invalid row"));
+            page.entries.emplace_back(
+                std::string{locator_text, static_cast<std::size_t>(locator_length)},
+                SnapshotQuotaGeneration{bytes, static_cast<SnapshotQuotaGenerationState>(state)});
+        }
+        return page;
     }
 
     /// Atomically reserves quota and records a pending publish before any staging file is created.

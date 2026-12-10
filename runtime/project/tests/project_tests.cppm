@@ -15,18 +15,38 @@ import recode.runtime.project.state;
 import recode.runtime.project.session;
 import recode.runtime.project.analysis.legacy_analysis_adapter;
 import recode.runtime.project.runtime_core;
+import recode.runtime.program_analysis.source_provider;
+import recode.runtime.program_analysis.graph_page_codec;
+import recode.runtime.program_analysis.analysis_catalog;
+import recode.runtime.program_analysis.psm_build_admission;
+import recode.runtime.program_analysis.process_memory_sampler;
+import recode.runtime.storage.sqlite_connection;
 import recode.runtime.workers.task;
 import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.workers.pool;
+import recode.observability.telemetry;
+import recode.service.class_recovery.snapshot_store;
+import recode.service.global_dfg;
 import analyzer;
 import std;
 
 namespace recode::runtime::project::tests {
 namespace {
+/// Leaves one GiB beyond the runtime reserve for transient fixture and PSM model growth.
+inline constexpr std::uint64_t psm_build_test_additional_headroom_bytes{1024ULL * 1024ULL * 1024ULL};
+inline constexpr std::uint64_t psm_build_test_minimum_available_physical_bytes{
+    recode::runtime::program_analysis::runtime_psm_minimum_available_physical_reserve_bytes +
+    psm_build_test_additional_headroom_bytes};
 
 /// Creates a deterministic copy-on-test project path under the platform temp directory.
 [[nodiscard]] std::filesystem::path test_directory() {
-    const auto path = std::filesystem::temp_directory_path() / "recode-end-to-end-project";
+    // Keep concurrent CTest runs in separate worktrees from deleting each other's live SQLite projections.
+    static const auto process_scoped_name = [] {
+        const auto clock_token = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto thread_token = std::hash<std::thread::id>{}(std::this_thread::get_id());
+        return "recode-end-to-end-project-" + std::to_string(clock_token) + "-" + std::to_string(thread_token);
+    }();
+    const auto path = std::filesystem::temp_directory_path() / process_scoped_name;
     std::error_code error;
     std::filesystem::remove_all(path, error);
     std::filesystem::create_directories(path, error);
@@ -54,8 +74,9 @@ void set_primary_test_artifact_identity(recode::runtime::project::ProjectConfig&
 }
 
 /// Registers bounded test-only function source layouts so project-session coordinators can discover physical files.
-[[nodiscard]] core::Result<core::Revision> prepare_test_function_source_layouts(
-    ProjectSession& session, std::span<const core::FunctionSnapshot> functions, core::Revision expected_revision) {
+[[nodiscard]] core::Result<core::Revision>
+prepare_test_function_source_layouts(ProjectSession& session, std::span<const core::FunctionSnapshot> functions,
+                                     core::Revision expected_revision) {
     std::vector<core::GeneratedSourceFile> files;
     files.reserve(functions.size() * 2U);
     for (const auto& function : functions) {
@@ -65,21 +86,43 @@ void set_primary_test_artifact_identity(recode::runtime::project::ProjectConfig&
         header.id = "test-function-header:" + token;
         header.relative_path = "functions/test/" + token + ".h";
         header.kind = core::GeneratedSourceFileKind::header;
-        header.members.push_back({core::GeneratedSourceEntityKind::function, identity,
-                                  core::GeneratedSourceEntityRole::declaration});
+        header.members.push_back(
+            {core::GeneratedSourceEntityKind::function, identity, core::GeneratedSourceEntityRole::declaration});
         files.push_back(std::move(header));
 
         core::GeneratedSourceFile implementation;
         implementation.id = "test-function-implementation:" + token;
         implementation.relative_path = "functions/test/" + token + ".cpp";
         implementation.kind = core::GeneratedSourceFileKind::implementation;
-        implementation.members.push_back({core::GeneratedSourceEntityKind::function, identity,
-                                          core::GeneratedSourceEntityRole::definition});
+        implementation.members.push_back(
+            {core::GeneratedSourceEntityKind::function, identity, core::GeneratedSourceEntityRole::definition});
         files.push_back(std::move(implementation));
     }
     if (files.empty())
         return expected_revision;
     return session.mutate_generated_source_files(std::move(files), {}, expected_revision, false);
+}
+
+/// Adds source-navigation-only memberships without changing any function or instruction input rows.
+[[nodiscard]] core::Result<core::Revision> prepare_test_metadata_only_source_layouts(
+    recode::runtime::api::ProjectFacade& facade, std::span<const core::FunctionSnapshot> functions,
+    core::Revision expected_revision) {
+    std::vector<core::GeneratedSourceFile> files;
+    files.reserve(functions.size());
+    for (const auto& function : functions) {
+        const auto identity = function.key.entity.value();
+        const auto token = core::sha256_digest_hex(identity);
+        core::GeneratedSourceFile header;
+        header.id = "test-dfg-reuse-source-map:" + token;
+        header.relative_path = "functions/reuse-metadata/" + token + ".h";
+        header.kind = core::GeneratedSourceFileKind::header;
+        header.members.push_back({core::GeneratedSourceEntityKind::function, identity,
+                                  core::GeneratedSourceEntityRole::declaration});
+        files.push_back(std::move(header));
+    }
+    if (files.empty())
+        return expected_revision;
+    return facade.mutate_generated_source_files(std::move(files), {}, expected_revision, false);
 }
 
 /// Waits until the committed-event analysis drain has returned the project to a stable idle state.
@@ -893,6 +936,10 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
     ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
     auto facade = *opened;
+    const auto initial_dfg_generation = facade->active_global_dfg_generation();
+    ASSERT_TRUE(initial_dfg_generation)
+        << (initial_dfg_generation ? "" : initial_dfg_generation.error().message);
+    EXPECT_FALSE(initial_dfg_generation->has_value());
     const auto loaded = facade->load();
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
     EXPECT_GT(loaded->memory_regions, 0U);
@@ -1007,6 +1054,104 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
         return selected.body.contains(instruction.key.address);
     }));
 
+    // Whole-program analysis must start from the persisted Low P-code rows exposed by the same pinned project query.
+    const recode::runtime::program_analysis::GlobalDfgProjectSourceProvider source_provider{
+        *facade->query(), [&](const core::Instruction& instruction, const core::ProcessorContext& context) {
+            return facade->decode_instruction(
+                core::contracts::DecodeRequest{instruction.key.address, instruction.bytes, context});
+        }, core::ProcessorContext{{{"addrsize", 2U}, {"opsize", 1U}, {"rexprefix", 0U}, {"longMode", 1U}}}};
+    core::contracts::ProjectModelFunctionCursorPageRequest function_page_request{std::nullopt, 8U};
+    std::optional<core::FunctionSnapshot> source_function;
+    std::uint64_t source_function_row_sequence{};
+    std::optional<core::contracts::GlobalDfgFunctionInput> global_dfg_input;
+    std::vector<recode::observability::telemetry::CapturedSpanRecord> source_spans;
+    {
+        recode::observability::telemetry::SpanCaptureScope spans;
+        while (true) {
+            auto page = source_provider.function_page(function_page_request);
+            ASSERT_TRUE(page) << (page ? "" : page.error().message);
+            ASSERT_FALSE(page->functions.empty());
+            for (std::size_t index{}; index < page->functions.size(); ++index) {
+                const auto& candidate = page->functions[index];
+                const bool has_listing_instruction = std::ranges::any_of(
+                    *promoted_listing_instructions, [&](const auto& instruction) {
+                        return candidate.body.contains(instruction.key.address);
+                    });
+                if (!has_listing_instruction)
+                    continue;
+                source_function = candidate;
+                source_function_row_sequence = page->row_sequences[index];
+                break;
+            }
+            if (source_function || !page->has_more)
+                break;
+            ASSERT_TRUE(page->next_cursor);
+            function_page_request.cursor = std::move(page->next_cursor);
+        }
+        ASSERT_TRUE(source_function) << "The project fixture should contain at least one function with Listing rows";
+        auto input = source_provider.load_function_input(*source_function, source_function_row_sequence);
+        ASSERT_TRUE(input) << (input ? "" : input.error().message);
+        global_dfg_input = std::move(*input);
+        source_spans = spans.spans();
+    }
+    ASSERT_TRUE(global_dfg_input);
+    EXPECT_EQ(global_dfg_input->function.key, source_function->key);
+    EXPECT_FALSE(global_dfg_input->instructions.empty());
+    EXPECT_TRUE(std::ranges::all_of(global_dfg_input->instructions, [&](const auto& instruction) {
+        return source_function->body.contains(instruction.key.address);
+    }));
+    for (const auto& listing_instruction : *promoted_listing_instructions) {
+        if (!source_function->body.contains(listing_instruction.key.address))
+            continue;
+        EXPECT_TRUE(std::ranges::any_of(global_dfg_input->instructions, [&](const auto& source_instruction) {
+            return source_instruction.key.address == listing_instruction.key.address &&
+                   source_instruction.bytes == listing_instruction.bytes;
+        })) << "The runtime Low P-code source must include chunk-backed Listing instruction "
+            << core::format_address(listing_instruction.key.address);
+    }
+    EXPECT_TRUE(std::ranges::any_of(global_dfg_input->instructions, [](const auto& instruction) {
+        return !instruction.pcode.operations.empty();
+    })) << "The runtime Global DFG adapter must preserve decoded Low P-code rather than substitute High P-code";
+    EXPECT_GT(global_dfg_input->body_revision, 0U);
+    EXPECT_TRUE(std::ranges::any_of(source_spans, [](const auto& span) {
+        return span.name == "program_analysis.source.function_page";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(source_spans, [](const auto& span) {
+        return span.name == "program_analysis.source.load_function_input";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(source_spans, [](const auto& span) {
+        return span.name == "projection.instructions_in_cursor_page";
+    })) << "The bounded merge of direct and chunk-backed instruction sources must be observable";
+
+    // Build through ProjectSession so this checks the durable ObjectStore body adapter, architecture-derived ABI, and
+    // revision fence in addition to the canonical Low P-code graph builder.
+    std::shared_ptr<const core::contracts::GlobalDfgLocalGraph> project_graph;
+    std::vector<recode::observability::telemetry::CapturedSpanRecord> graph_build_spans;
+    {
+        recode::observability::telemetry::SpanCaptureScope spans;
+        auto built = facade->build_global_dfg_function(*source_function, source_function_row_sequence);
+        ASSERT_TRUE(built) << (built ? "" : built.error().message);
+        project_graph = std::move(*built);
+        graph_build_spans = spans.spans();
+    }
+    ASSERT_TRUE(project_graph);
+    EXPECT_EQ(project_graph->function, source_function->key);
+    EXPECT_FALSE(project_graph->operations.empty());
+    EXPECT_TRUE(std::ranges::any_of(graph_build_spans, [](const auto& span) {
+        return span.name == "program_analysis.runtime.build_local_graph";
+    })) << "The native project input must pass through the runtime's revision-fenced graph path";
+    EXPECT_TRUE(std::ranges::any_of(graph_build_spans, [](const auto& span) {
+        return span.name == "global_dfg.service.build_function";
+    })) << "The runtime must call the canonical Global DFG builder";
+    EXPECT_TRUE(std::ranges::any_of(graph_build_spans, [](const auto& span) {
+        return span.name == "program_analysis.dfg_body_store.write";
+    })) << "The canonical input must be published to the durable ObjectStore body repository";
+    const auto generation_after_local_build = facade->active_global_dfg_generation();
+    ASSERT_TRUE(generation_after_local_build)
+        << (generation_after_local_build ? "" : generation_after_local_build.error().message);
+    EXPECT_FALSE(generation_after_local_build->has_value())
+        << "A local function build must not publish a whole-program DFG generation";
+
     // Reopening an imported project may seed a bounded native entry/export window, but it must not unpublish the
     // other canonical listing scopes produced by the complete project analysis.
     const auto before_reload = collect_listing_instructions(facade->query());
@@ -1095,6 +1240,594 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     EXPECT_FALSE(error) << error.message();
 }
 
+/// Exercises the end-to-end orphan sweep after project open without a retired bundle to trigger catalog cleanup.
+TEST(ProjectRuntimeTest, StartupGcRemovesUnreferencedPsmSnapshotThroughBoundedSweep) {
+    const auto fixture = std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "analyzers" / "tests" /
+                         "data" / "test_analyzers_integration_core.exe";
+    const auto specification =
+        std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    ProjectConfig config;
+    config.id = core::ProjectId{"psm-orphan-sweep-project"};
+    config.directory = test_directory();
+    config.automatic_analysis_enabled = false;
+    config.primary_artifact = core::BinaryArtifact{
+        core::ArtifactId{"primary"}, "test.exe", "PE", fixture.string(), 0, "fixture", "x86-64", true};
+    set_primary_test_artifact_identity(config);
+    config.sleigh_specification = specification;
+
+    recode::core::contracts::SemanticSnapshotStoreLimits snapshot_limits;
+    snapshot_limits.maximum_snapshot_bytes = 1024U * 1024U;
+    snapshot_limits.maximum_store_bytes = 4U * 1024U * 1024U;
+    recode::services::class_recovery::FileSemanticSnapshotStore snapshot_store{
+        config.directory / "program-analysis" / "psm-snapshots", snapshot_limits};
+    const auto orphan = snapshot_store.publish_snapshot("snapshot published before its catalog mapping");
+    ASSERT_TRUE(orphan) << (orphan ? "" : orphan.error().message);
+
+    auto runtime = std::make_shared<RuntimeCore>(RuntimeConfig{recode::runtime::workers::WorkerPoolConfig{2U, 64U}});
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = *opened;
+    const auto loaded = facade->load();
+    ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};
+    std::string gc_status;
+    std::string gc_error;
+    bool completed{};
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto tasks = facade->runtime_task_page(0, 16U, std::nullopt, std::nullopt, std::nullopt,
+                                                     "reclaim_program_analysis");
+        ASSERT_TRUE(tasks) << (tasks ? "" : tasks.error().message);
+        const auto gc_task = std::ranges::find_if(*tasks, [](const auto& task) {
+            return task.deduplication_key == "program_analysis_gc";
+        });
+        if (gc_task != tasks->end()) {
+            gc_status = gc_task->status;
+            gc_error = gc_task->last_error;
+            if (gc_status == "completed") {
+                completed = gc_task->result_key == "analysis_gc_pass_complete";
+                break;
+            }
+            if (gc_status == "failed" || gc_status == "cancelled" || gc_status == "superseded")
+                break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    ASSERT_TRUE(completed) << "Snapshot orphan sweep status=" << gc_status << "; error=" << gc_error;
+    const auto missing = snapshot_store.load_snapshot(*orphan);
+    ASSERT_FALSE(missing);
+    EXPECT_EQ(missing.error().code, core::DiagnosticCode::resource_unavailable);
+    const auto page = snapshot_store.snapshot_generation_page({}, 1U);
+    ASSERT_TRUE(page) << (page ? "" : page.error().message);
+    EXPECT_TRUE(page->entries.empty());
+    EXPECT_FALSE(page->has_more);
+}
+
+TEST(ProjectRuntimeTest, DurableProgramSemanticsTaskPublishesPagedDfgGeneration) {
+    const auto fixture = std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "analyzers" / "tests" /
+                         "data" / "test_analyzers_integration_core.exe";
+    const auto specification =
+        std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    ProjectConfig config;
+    config.id = core::ProjectId{"durable-program-semantics-project"};
+    config.directory = test_directory();
+    config.automatic_analysis_enabled = false;
+    config.primary_artifact = core::BinaryArtifact{
+        core::ArtifactId{"primary"}, "test.exe", "PE", fixture.string(), 0, "fixture", "x86-64", true};
+    set_primary_test_artifact_identity(config);
+    config.sleigh_specification = specification;
+
+    auto runtime = std::make_shared<RuntimeCore>(RuntimeConfig{recode::runtime::workers::WorkerPoolConfig{2U, 64U}});
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = *opened;
+    const auto loaded = facade->load();
+    ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    ASSERT_GT(facade->query()->functions().size(), 0U);
+
+    const auto started = facade->start_program_semantics_dfg_build();
+    ASSERT_TRUE(started) << (started ? "" : started.error().message);
+    EXPECT_TRUE(started->new_run);
+    const auto task_id = started->task_id;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes{3};
+    bool completed{};
+    std::string terminal_status;
+    std::string terminal_error;
+    std::string terminal_payload;
+    std::string terminal_parameters;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto task = facade->runtime_program_semantics_task();
+        ASSERT_TRUE(task) << (task ? "" : task.error().message);
+        ASSERT_TRUE(task->has_value());
+        if (task->value().task_id != task_id) {
+            terminal_error = "The stable program-semantic task identity changed while it was running";
+            break;
+        }
+        terminal_status = task->value().status;
+        terminal_error = task->value().last_error;
+        terminal_payload = task->value().payload_json;
+        terminal_parameters = task->value().parameters_json;
+        if (terminal_status == "completed") {
+            completed = task->value().result_key == "dfg_generation_published";
+            break;
+        }
+        if (terminal_status == "failed" || terminal_status == "cancelled" || terminal_status == "superseded")
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    ASSERT_TRUE(completed) << "DFG task status=" << terminal_status << "; error=" << terminal_error
+                           << "; payload=" << terminal_payload << "; parameters=" << terminal_parameters;
+
+    const auto active = facade->active_global_dfg_generation();
+    ASSERT_TRUE(active) << (active ? "" : active.error().message);
+    ASSERT_TRUE(active->has_value());
+    EXPECT_EQ(active->value().source_revision, facade->state().revision.value);
+    EXPECT_GT(active->value().coverage.functions_seen, 0U);
+    EXPECT_GT(active->value().coverage.graphs_built, 0U);
+    EXPECT_EQ(active->value().coverage.functions_seen,
+              active->value().coverage.graphs_built + active->value().coverage.external_functions +
+                  active->value().coverage.unavailable_functions);
+    const auto first_page = facade->global_dfg_generation_function_page(active->value().generation_id,
+                                                                         std::nullopt, 16U);
+    ASSERT_TRUE(first_page) << (first_page ? "" : first_page.error().message);
+    ASSERT_FALSE(first_page->functions.empty());
+    EXPECT_LE(first_page->functions.size(), 16U);
+    const auto first_built_function = std::find_if(
+        first_page->functions.begin(), first_page->functions.end(), [](const auto& function) {
+            return function.availability == recode::runtime::program_analysis::DfgFunctionAvailability::built;
+        });
+    ASSERT_NE(first_built_function, first_page->functions.end());
+    const auto first_operation_page = facade->global_dfg_generation_function_section_page(
+        active->value().generation_id, first_built_function->function_key,
+        recode::runtime::program_analysis::DfgGraphSection::operations, 0U, 2U);
+    ASSERT_TRUE(first_operation_page) << (first_operation_page ? "" : first_operation_page.error().message);
+    ASSERT_FALSE(first_operation_page->rows_json.empty());
+    EXPECT_GT(first_operation_page->total_rows, 0U);
+    EXPECT_NE(first_operation_page->rows_json.front().find("\"opcode\""), std::string::npos);
+    if (first_operation_page->total_rows > 1U) {
+        const auto second_operation_page = facade->global_dfg_generation_function_section_page(
+            active->value().generation_id, first_built_function->function_key,
+            recode::runtime::program_analysis::DfgGraphSection::operations, 1U, 1U);
+        ASSERT_TRUE(second_operation_page) << (second_operation_page ? "" : second_operation_page.error().message);
+        ASSERT_EQ(second_operation_page->rows_json.size(), 1U);
+        EXPECT_EQ(second_operation_page->offset, 1U);
+        EXPECT_EQ(second_operation_page->total_rows, first_operation_page->total_rows);
+    }
+
+    facade->close();
+    runtime->shutdown();
+
+    auto reopened_runtime =
+        std::make_shared<RuntimeCore>(RuntimeConfig{recode::runtime::workers::WorkerPoolConfig{2U, 64U}});
+    const auto reopened = recode::runtime::api::ProjectFacade::open(reopened_runtime, config);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    const auto reopened_loaded = (*reopened)->load();
+    ASSERT_TRUE(reopened_loaded) << (reopened_loaded ? "" : reopened_loaded.error().message);
+    const auto reopened_active = (*reopened)->active_global_dfg_generation();
+    ASSERT_TRUE(reopened_active) << (reopened_active ? "" : reopened_active.error().message);
+    ASSERT_TRUE(reopened_active->has_value());
+    EXPECT_EQ(reopened_active->value().generation_id, active->value().generation_id);
+    EXPECT_EQ(reopened_active->value().source_revision, active->value().source_revision);
+    const auto reopened_page = (*reopened)->global_dfg_generation_function_page(
+        reopened_active->value().generation_id, std::nullopt, 16U);
+    ASSERT_TRUE(reopened_page) << (reopened_page ? "" : reopened_page.error().message);
+    EXPECT_EQ(reopened_page->functions.size(), first_page->functions.size());
+    const auto persisted_task = (*reopened)->runtime_program_semantics_task();
+    ASSERT_TRUE(persisted_task) << (persisted_task ? "" : persisted_task.error().message);
+    ASSERT_TRUE(persisted_task->has_value());
+    EXPECT_EQ(persisted_task->value().task_id, task_id);
+
+    // Reopening can replay or publish additional source facts after the last DFG publication. Keep serving the
+    // durable last-good generation, then wait for the coalesced task to publish the newest project revision.
+    const auto reopen_deadline = std::chrono::steady_clock::now() + std::chrono::minutes{3};
+    bool reopened_current_generation{};
+    std::string reopen_task_status;
+    std::string reopen_task_error;
+    while (std::chrono::steady_clock::now() < reopen_deadline) {
+        const auto latest_task = (*reopened)->runtime_program_semantics_task();
+        ASSERT_TRUE(latest_task) << (latest_task ? "" : latest_task.error().message);
+        ASSERT_TRUE(latest_task->has_value());
+        reopen_task_status = latest_task->value().status;
+        reopen_task_error = latest_task->value().last_error;
+        const auto latest_generation = (*reopened)->active_global_dfg_generation();
+        ASSERT_TRUE(latest_generation) << (latest_generation ? "" : latest_generation.error().message);
+        ASSERT_TRUE(latest_generation->has_value());
+        if (reopen_task_status == "completed" &&
+            latest_generation->value().source_revision == (*reopened)->state().revision.value &&
+            latest_task->value().requested_revision == (*reopened)->state().revision.value &&
+            latest_task->value().result_key == "dfg_generation_published") {
+            reopened_current_generation = true;
+            break;
+        }
+        if (reopen_task_status == "failed" || reopen_task_status == "cancelled")
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    ASSERT_TRUE(reopened_current_generation)
+        << "Reopened DFG did not catch up: task_status=" << reopen_task_status << "; error=" << reopen_task_error
+        << "; project_revision=" << (*reopened)->state().revision.value;
+    const auto current_generation = (*reopened)->active_global_dfg_generation();
+    ASSERT_TRUE(current_generation) << (current_generation ? "" : current_generation.error().message);
+    ASSERT_TRUE(current_generation->has_value());
+    const auto current_members =
+        (*reopened)->global_dfg_generation_function_page(current_generation->value().generation_id, std::nullopt, 16U);
+    ASSERT_TRUE(current_members) << (current_members ? "" : current_members.error().message);
+    const auto current_built_function =
+        std::find_if(current_members->functions.begin(), current_members->functions.end(), [](const auto& function) {
+            return function.availability == recode::runtime::program_analysis::DfgFunctionAvailability::built;
+        });
+    ASSERT_NE(current_built_function, current_members->functions.end());
+    const auto cold_operation_page = (*reopened)->global_dfg_generation_function_section_page(
+        current_generation->value().generation_id, current_built_function->function_key,
+        recode::runtime::program_analysis::DfgGraphSection::operations, 0U, 2U);
+    ASSERT_TRUE(cold_operation_page) << (cold_operation_page ? "" : cold_operation_page.error().message);
+    EXPECT_FALSE(cold_operation_page->rows_json.empty());
+    EXPECT_GT(cold_operation_page->total_rows, 0U);
+    EXPECT_NE(cold_operation_page->rows_json.front().find("\"opcode\""), std::string::npos);
+    const auto reused = (*reopened)->start_program_semantics_dfg_build();
+    ASSERT_TRUE(reused) << (reused ? "" : reused.error().message);
+    EXPECT_FALSE(reused->new_run) << "A fresh session did not coalesce a current DFG build: current_revision="
+                                  << (*reopened)->state().revision.value
+                                  << "; requested_revision=" << persisted_task->value().requested_revision
+                                  << "; result_key=" << persisted_task->value().result_key
+                                  << "; published_revision=" << reopened_active->value().source_revision;
+
+    {
+        // Generated-source membership changes the project revision, but it is not an input to local Low P-code DFGs.
+        const auto project_query = (*reopened)->query();
+        recode::runtime::program_analysis::GlobalDfgProjectSourceProvider source_provider{*project_query};
+        const auto find_body_revision = [&](const auto& provider) -> core::Result<std::uint64_t> {
+            std::optional<core::contracts::ProjectModelFunctionCursor> cursor;
+            do {
+                const core::contracts::ProjectModelFunctionCursorPageRequest request{cursor, 128U};
+                const auto page = provider.function_page(request);
+                if (!page)
+                    return std::unexpected(page.error());
+                for (std::size_t index{}; index < page->functions.size(); ++index) {
+                    const auto& function = page->functions[index];
+                    const auto key = function.key.entity.value() + "@" + function.key.entry.space.name() + ":" +
+                                     std::to_string(function.key.entry.offset);
+                    if (key == current_built_function->function_key)
+                        return provider.source_body_revision(function, page->row_sequences[index]);
+                }
+                if (!page->has_more)
+                    break;
+                if (!page->next_cursor || (cursor && *cursor == *page->next_cursor))
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Test source inventory cursor did not advance"));
+                cursor = page->next_cursor;
+            } while (true);
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Selected built function was absent from the source inventory"));
+        };
+        const auto body_revision_before_metadata_change = find_body_revision(source_provider);
+        ASSERT_TRUE(body_revision_before_metadata_change)
+            << (body_revision_before_metadata_change ? "" : body_revision_before_metadata_change.error().message);
+        EXPECT_EQ(*body_revision_before_metadata_change, current_built_function->source_body_revision);
+        const auto functions_before_metadata_change = project_query->functions();
+        const auto metadata_function =
+            std::ranges::find_if(functions_before_metadata_change, [&](const auto& function) {
+                const auto key = function.key.entity.value() + "@" + function.key.entry.space.name() + ":" +
+                                 std::to_string(function.key.entry.offset);
+                return key == current_built_function->function_key;
+            });
+        ASSERT_NE(metadata_function, functions_before_metadata_change.end());
+        const std::span<const core::FunctionSnapshot> one_metadata_function{std::addressof(*metadata_function), 1U};
+        const auto metadata_revision =
+            prepare_test_metadata_only_source_layouts(**reopened, one_metadata_function, (*reopened)->state().revision);
+        ASSERT_TRUE(metadata_revision) << (metadata_revision ? "" : metadata_revision.error().message);
+        EXPECT_GT(metadata_revision->value, current_generation->value().source_revision);
+
+        const auto changed_project_query = (*reopened)->query();
+        recode::runtime::program_analysis::GlobalDfgProjectSourceProvider changed_source_provider{
+            *changed_project_query};
+        const auto body_revision_after_metadata_change = find_body_revision(changed_source_provider);
+        ASSERT_TRUE(body_revision_after_metadata_change)
+            << (body_revision_after_metadata_change ? "" : body_revision_after_metadata_change.error().message);
+        EXPECT_EQ(*body_revision_after_metadata_change, *body_revision_before_metadata_change)
+            << "A source-navigation-only mutation must preserve the complete function plus instruction revision";
+
+        std::string successor_generation_id;
+        {
+            std::optional<core::Result<recode::runtime::task_queue::EnqueueResult>> rebuild_result;
+            try {
+                rebuild_result.emplace((*reopened)->start_program_semantics_dfg_build());
+            } catch (const std::exception& error) {
+                FAIL() << "Starting the metadata-only DFG successor threw: " << error.what();
+            }
+            ASSERT_TRUE(rebuild_result.has_value());
+            const auto& rebuild = *rebuild_result;
+            ASSERT_TRUE(rebuild) << (rebuild ? "" : rebuild.error().message);
+            const auto rebuild_deadline = std::chrono::steady_clock::now() + std::chrono::minutes{3};
+            bool successor_published{};
+            std::string successor_status;
+            std::string successor_error;
+            while (std::chrono::steady_clock::now() < rebuild_deadline) {
+                const auto task = (*reopened)->runtime_program_semantics_task();
+                ASSERT_TRUE(task) << (task ? "" : task.error().message);
+                ASSERT_TRUE(task->has_value());
+                successor_status = task->value().status;
+                successor_error = task->value().last_error;
+                const auto generation = (*reopened)->active_global_dfg_generation();
+                ASSERT_TRUE(generation) << (generation ? "" : generation.error().message);
+                ASSERT_TRUE(generation->has_value());
+                if (task->value().task_id == rebuild->task_id && successor_status == "completed" &&
+                    generation->value().source_revision == (*reopened)->state().revision.value) {
+                    successor_published = true;
+                    successor_generation_id = generation->value().generation_id;
+                    break;
+                }
+                if (successor_status == "failed" || successor_status == "cancelled" || successor_status == "superseded")
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            }
+            ASSERT_TRUE(successor_published)
+                << "Metadata-only DFG successor did not publish: status=" << successor_status
+                << "; error=" << successor_error;
+        }
+        ASSERT_FALSE(successor_generation_id.empty());
+        const auto page_reference_connection =
+            recode::runtime::storage::SqliteConnection::open(config.directory / "projection.sqlite");
+        ASSERT_TRUE(page_reference_connection)
+            << (page_reference_connection ? "" : page_reference_connection.error().message);
+        const auto read_page_references = [&](std::string_view generation_id) {
+            return (*page_reference_connection)->query_text_rows(
+                "SELECT section,page_index,object_id,byte_length FROM program_analysis_dfg_graph_page_v1 "
+                "WHERE generation_id=? AND function_key=? ORDER BY section,page_index;",
+                std::array<std::string, 2U>{std::string{generation_id}, current_built_function->function_key});
+        };
+        const auto source_page_references = read_page_references(current_generation->value().generation_id);
+        ASSERT_TRUE(source_page_references)
+            << (source_page_references ? "" : source_page_references.error().message);
+        ASSERT_FALSE(source_page_references->empty());
+        const auto successor_page_references = read_page_references(successor_generation_id);
+        ASSERT_TRUE(successor_page_references)
+            << (successor_page_references ? "" : successor_page_references.error().message);
+        EXPECT_EQ(*successor_page_references, *source_page_references)
+            << "A source-navigation-only revision must preserve the same immutable DFG page references";
+
+        // Publish a third bundle so the durable cleanup task has history older than its keep-last window.
+        core::DataTypeDescriptor gc_trigger_type;
+        gc_trigger_type.id = "program-analysis-gc-trigger-type";
+        gc_trigger_type.name = "ProgramAnalysisGcTriggerType";
+        gc_trigger_type.kind = core::DataTypeKind::unsigned_integer;
+        gc_trigger_type.size = 4U;
+        gc_trigger_type.alignment = 4U;
+        const auto gc_trigger_revision = (*reopened)->upsert_data_type(gc_trigger_type);
+        ASSERT_TRUE(gc_trigger_revision) << (gc_trigger_revision ? "" : gc_trigger_revision.error().message);
+        const auto gc_trigger_build = (*reopened)->start_program_semantics_dfg_build();
+        ASSERT_TRUE(gc_trigger_build) << (gc_trigger_build ? "" : gc_trigger_build.error().message);
+        const auto gc_trigger_deadline = std::chrono::steady_clock::now() + std::chrono::minutes{3};
+        bool gc_trigger_generation_published{};
+        std::string gc_trigger_status;
+        std::string gc_trigger_error;
+        while (std::chrono::steady_clock::now() < gc_trigger_deadline) {
+            const auto task = (*reopened)->runtime_program_semantics_task();
+            ASSERT_TRUE(task) << (task ? "" : task.error().message);
+            ASSERT_TRUE(task->has_value());
+            gc_trigger_status = task->value().status;
+            gc_trigger_error = task->value().last_error;
+            const auto generation = (*reopened)->active_global_dfg_generation();
+            ASSERT_TRUE(generation) << (generation ? "" : generation.error().message);
+            ASSERT_TRUE(generation->has_value());
+            if (task->value().task_id == gc_trigger_build->task_id && gc_trigger_status == "completed" &&
+                generation->value().source_revision == (*reopened)->state().revision.value) {
+                gc_trigger_generation_published = true;
+                break;
+            }
+            if (gc_trigger_status == "failed" || gc_trigger_status == "cancelled" ||
+                gc_trigger_status == "superseded")
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        ASSERT_TRUE(gc_trigger_generation_published)
+            << "Third DFG generation did not publish: status=" << gc_trigger_status << "; error=" << gc_trigger_error;
+
+        // The worker is a separate durable task; verify it durably reaches artifact reclamation without forcing a
+        // whole-program generation's many page references to be deleted inside this integration-test deadline.
+        const auto gc_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+        bool gc_reached_dfg_cleanup{};
+        std::string gc_status;
+        std::string gc_result;
+        std::string gc_error;
+        std::uint64_t gc_progress{};
+        std::uint32_t gc_attempt{};
+        while (std::chrono::steady_clock::now() < gc_deadline) {
+            const auto tasks = (*reopened)->runtime_task_page(0, 32U, std::nullopt, std::nullopt, std::nullopt,
+                                                              "reclaim_program_analysis");
+            ASSERT_TRUE(tasks) << (tasks ? "" : tasks.error().message);
+            const auto gc_task = std::ranges::find_if(*tasks, [](const auto& task) {
+                return task.deduplication_key == "program_analysis_gc";
+            });
+            if (gc_task != tasks->end()) {
+                gc_status = gc_task->status;
+                gc_result = gc_task->result_key;
+                gc_error = gc_task->last_error;
+                gc_progress = gc_task->progress_completed;
+                gc_attempt = gc_task->attempt_count;
+                if (gc_status == "failed" || gc_status == "cancelled")
+                    break;
+            }
+            const auto gc_progress_state = (*page_reference_connection)->query_text_rows(
+                "SELECT COUNT(*) FROM program_analysis_bundle_retirement_v1 WHERE state IN "
+                "('dfg_cleanup','dfg_artifacts_reclaimed','dfg_retained_shared','dfg_retained_psm_metadata');");
+            ASSERT_TRUE(gc_progress_state) << (gc_progress_state ? "" : gc_progress_state.error().message);
+            gc_reached_dfg_cleanup = !gc_progress_state->empty() && !gc_progress_state->front().empty() &&
+                                     gc_progress_state->front().front() != "0";
+            if (gc_reached_dfg_cleanup)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        const auto gc_retirement_state = (*page_reference_connection)->query_text_rows(
+            "SELECT state,COUNT(*) FROM program_analysis_bundle_retirement_v1 GROUP BY state ORDER BY state;");
+        ASSERT_TRUE(gc_retirement_state) << (gc_retirement_state ? "" : gc_retirement_state.error().message);
+        std::string gc_states;
+        for (const auto& row : *gc_retirement_state)
+            gc_states += (gc_states.empty() ? "" : ",") + row[0] + ":" + row[1];
+        ASSERT_TRUE(gc_reached_dfg_cleanup)
+            << "Program-analysis GC task did not persist DFG cleanup progress: status=" << gc_status
+            << "; result=" << gc_result << "; error=" << gc_error << "; progress=" << gc_progress
+            << "; attempts=" << gc_attempt << "; retirement states=" << gc_states;
+        EXPECT_TRUE(gc_status == "pending" || gc_status == "retry_wait" || gc_status == "running" ||
+                    gc_status == "completed")
+            << "The persistent collector must remain resumable while large generations are cleaned: " << gc_status;
+        EXPECT_GT(gc_attempt, 0U);
+        const auto gc_journal = (*page_reference_connection)->query_text_rows(
+            "SELECT COUNT(*) FROM program_analysis_bundle_retirement_v1 WHERE state='catalog_detached';");
+        ASSERT_TRUE(gc_journal) << (gc_journal ? "" : gc_journal.error().message);
+        ASSERT_EQ(gc_journal->size(), 1U);
+        ASSERT_EQ(gc_journal->front().size(), 1U);
+        EXPECT_EQ(gc_journal->front().front(), "0")
+            << "The durable task must advance every DFG-only retirement past the detached journal phase";
+        const auto gc_dfg_cleanup = (*page_reference_connection)->query_text_rows(
+            "SELECT COUNT(*) FROM program_analysis_bundle_retirement_v1 WHERE state='dfg_cleanup';");
+        ASSERT_TRUE(gc_dfg_cleanup) << (gc_dfg_cleanup ? "" : gc_dfg_cleanup.error().message);
+        ASSERT_EQ(gc_dfg_cleanup->size(), 1U);
+        ASSERT_EQ(gc_dfg_cleanup->front().size(), 1U);
+        EXPECT_GT(std::stoull(gc_dfg_cleanup->front().front()), 0U)
+            << "The task must leave a durable continuation for the remaining graph pages";
+    }
+
+    (*reopened)->close();
+    reopened_runtime->shutdown();
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error) << filesystem_error.message();
+}
+
+TEST(ProjectRuntimeTest, SourceChangeWhilePsmWaitsPublishesOneCoherentLatestBundle) {
+    // This scenario releases the artificial process-slot hold and waits for a full PSM rebuild. Keep ordinary
+    // project tests bounded on hosts where this fixture cannot retain the runtime reserve plus a 1 GiB growth margin.
+    const auto initial_memory = recode::runtime::program_analysis::sample_current_process_memory();
+    if (initial_memory && initial_memory->available_physical_bytes != 0U &&
+        initial_memory->available_physical_bytes <= psm_build_test_minimum_available_physical_bytes) {
+        GTEST_SKIP() << "Latest-bundle PSM integration requires more than "
+                     << psm_build_test_minimum_available_physical_bytes << " bytes of available host memory; observed "
+                     << initial_memory->available_physical_bytes;
+    }
+
+    const auto fixture = std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "analyzers" / "tests" /
+                         "data" / "test_analyzers_integration_core.exe";
+    const auto specification =
+        std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    ProjectConfig config;
+    config.id = core::ProjectId{"psm-source-change-during-admission-project"};
+    config.directory = test_directory();
+    config.automatic_analysis_enabled = false;
+    config.primary_artifact = core::BinaryArtifact{
+        core::ArtifactId{"primary"}, "test.exe", "PE", fixture.string(), 0, "fixture", "x86-64", true};
+    set_primary_test_artifact_identity(config);
+    config.sleigh_specification = specification;
+
+    auto runtime = std::make_shared<RuntimeCore>(RuntimeConfig{recode::runtime::workers::WorkerPoolConfig{2U, 64U}});
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = *opened;
+    const auto loaded = facade->load();
+    ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+
+    // Hold the process slot so the durable task reaches a deterministic boundary after DFG publication but before
+    // PSM input capture. A project revision change at this boundary must fence the stale attempt.
+    auto held_admission = recode::runtime::program_analysis::ProcessPsmBuildAdmission::try_acquire();
+    ASSERT_TRUE(held_admission.has_value());
+    const auto initial_revision = facade->state().revision.value;
+    const auto accepted = facade->start_program_semantic_model_build();
+    ASSERT_TRUE(accepted) << (accepted ? "" : accepted.error().message);
+
+    const auto admission_deadline = std::chrono::steady_clock::now() + std::chrono::minutes{3};
+    bool psm_deferred{};
+    std::string deferred_error;
+    while (std::chrono::steady_clock::now() < admission_deadline) {
+        const auto task = facade->runtime_program_semantics_task(true);
+        ASSERT_TRUE(task) << (task ? "" : task.error().message);
+        ASSERT_TRUE(task->has_value());
+        deferred_error = task->value().last_error;
+        if (task->value().task_id == accepted->task_id && task->value().status == "retry_wait" &&
+            task->value().payload_json.find("build_psm") != std::string::npos) {
+            psm_deferred = true;
+            break;
+        }
+        if (task->value().status == "failed" || task->value().status == "cancelled" ||
+            task->value().status == "superseded")
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    ASSERT_TRUE(psm_deferred) << "The combined task did not reach the admission boundary: " << deferred_error;
+
+    const auto old_dfg = facade->active_global_dfg_generation();
+    ASSERT_TRUE(old_dfg) << (old_dfg ? "" : old_dfg.error().message);
+    ASSERT_TRUE(old_dfg->has_value());
+    EXPECT_EQ(old_dfg->value().source_revision, initial_revision);
+
+    core::DataTypeDescriptor changed_type;
+    changed_type.id = "psm-source-refresh-trigger-type";
+    changed_type.name = "PsmSourceRefreshTriggerType";
+    changed_type.kind = core::DataTypeKind::unsigned_integer;
+    changed_type.size = 4U;
+    changed_type.alignment = 4U;
+    const auto changed_revision = facade->upsert_data_type(std::move(changed_type));
+    ASSERT_TRUE(changed_revision) << (changed_revision ? "" : changed_revision.error().message);
+    ASSERT_GT(changed_revision->value, initial_revision);
+
+    // Releasing the slot lets the stale attempt observe the new project revision. The event coalescer must enqueue
+    // the requested DFG+PSM product set for that revision, while the prior DFG-only bundle remains last-good.
+    held_admission.reset();
+    const auto publication_deadline = std::chrono::steady_clock::now() + std::chrono::minutes{5};
+    bool latest_bundle_published{};
+    std::string observed_status;
+    std::string observed_error;
+    std::string observed_revision;
+    while (std::chrono::steady_clock::now() < publication_deadline) {
+        const auto task = facade->runtime_program_semantics_task(true);
+        ASSERT_TRUE(task) << (task ? "" : task.error().message);
+        ASSERT_TRUE(task->has_value());
+        observed_status = task->value().status;
+        observed_error = task->value().last_error;
+        observed_revision = std::to_string(task->value().requested_revision);
+
+        if (task->value().requested_revision == changed_revision->value && observed_status == "completed" &&
+            task->value().result_key == "psm_generation_published") {
+            const auto dfg = facade->active_global_dfg_generation();
+            ASSERT_TRUE(dfg) << (dfg ? "" : dfg.error().message);
+            ASSERT_TRUE(dfg->has_value());
+            const auto psm = facade->active_program_semantic_model_generation();
+            ASSERT_TRUE(psm) << (psm ? "" : psm.error().message);
+            ASSERT_TRUE(psm->has_value());
+            const auto bundle = facade->active_program_analysis_bundle();
+            ASSERT_TRUE(bundle) << (bundle ? "" : bundle.error().message);
+            ASSERT_TRUE(bundle->has_value());
+
+            EXPECT_EQ(dfg->value().source_revision, changed_revision->value);
+            EXPECT_EQ(psm->value().generation.source_revision, changed_revision->value);
+            EXPECT_TRUE(psm->value().fresh);
+            EXPECT_EQ(psm->value().generation.dfg_generation_id, dfg->value().generation_id);
+            EXPECT_EQ(bundle->value().source_revision, changed_revision->value);
+            EXPECT_EQ(bundle->value().dfg_generation_id, dfg->value().generation_id);
+            ASSERT_TRUE(bundle->value().psm_generation_id.has_value());
+            EXPECT_EQ(*bundle->value().psm_generation_id, psm->value().generation.generation_id);
+            EXPECT_NE(dfg->value().generation_id, old_dfg->value().generation_id);
+            latest_bundle_published = true;
+            break;
+        }
+
+        // A stale attempt may terminate while the coalescer admits the successor. Only fail immediately if the
+        // latest requested revision itself has reached a terminal error state.
+        if (task->value().requested_revision == changed_revision->value &&
+            (observed_status == "failed" || observed_status == "cancelled" || observed_status == "superseded"))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    ASSERT_TRUE(latest_bundle_published)
+        << "No coherent latest-revision DFG/PSM bundle was published: status=" << observed_status
+        << "; requested_revision=" << observed_revision << "; error=" << observed_error;
+
+    facade->close();
+    runtime->shutdown();
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error) << filesystem_error.message();
+}
+
 TEST(ProjectRuntimeTest, FreshOnboardingDefersAutomaticAnalysisUntilExplicitProfileCompletes) {
     const auto fixture = std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "analyzers" / "tests" /
                          "data" / "test_analyzers_integration_core.exe";
@@ -1115,8 +1848,8 @@ TEST(ProjectRuntimeTest, FreshOnboardingDefersAutomaticAnalysisUntilExplicitProf
     std::filesystem::remove_all(config.directory, filesystem_error);
     ASSERT_FALSE(filesystem_error) << filesystem_error.message();
 
-    auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
-        recode::runtime::workers::WorkerPoolConfig{2U, 64U});
+    auto workers =
+        std::make_shared<recode::runtime::workers::WorkerPool>(recode::runtime::workers::WorkerPoolConfig{2U, 64U});
     auto bus = std::make_shared<recode::runtime::event_bus::EventBus>();
     std::mutex observed_mutex;
     std::condition_variable observed_condition;

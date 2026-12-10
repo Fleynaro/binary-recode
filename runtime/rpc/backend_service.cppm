@@ -777,6 +777,48 @@ public:
             return DecompilationIndexRpcService{project_state_.facade}.source_dependents(params);
         if (method == "taskQueue/status")
             return TaskQueueRpcService{project_state_.facade}.status(params);
+        if (method == "programAnalysis/status")
+            return TaskQueueRpcService{project_state_.facade}.program_analysis_status(params);
+        if (method == "programAnalysis/dfg/functions")
+            return TaskQueueRpcService{project_state_.facade}.program_analysis_dfg_functions(params);
+        if (method == "programAnalysis/dfg/functionForId")
+            return TaskQueueRpcService{project_state_.facade}.program_analysis_dfg_function_for_id(params);
+        if (method == "programAnalysis/dfg/functionSummary")
+            return TaskQueueRpcService{project_state_.facade}.program_analysis_dfg_function_summary(params);
+        if (method == "programAnalysis/dfg/functionPage")
+            return TaskQueueRpcService{project_state_.facade}.program_analysis_dfg_function_page(params);
+        if (method == "programAnalysis/dfg/valueFlowPage")
+            return TaskQueueRpcService{project_state_.facade}.program_analysis_dfg_value_flow_page(params);
+        if (method == "programAnalysis/dfg/valueFlowReleaseCursor")
+            return TaskQueueRpcService{project_state_.facade}.program_analysis_dfg_value_flow_release_cursor(params);
+        if (method == "programSemantics/functionGroups")
+            return TaskQueueRpcService{project_state_.facade}.program_semantics_function_groups(params);
+        if (method == "programSemantics/nodeViews")
+            return TaskQueueRpcService{project_state_.facade}.program_semantics_node_views(params);
+        if (method == "programSemantics/groupFields")
+            return TaskQueueRpcService{project_state_.facade}.program_semantics_group_fields(params);
+        if (method == "programSemantics/fieldEvidence")
+            return TaskQueueRpcService{project_state_.facade}.program_semantics_field_evidence(params);
+        if (method == "programSemantics/groupRelations")
+            return TaskQueueRpcService{project_state_.facade}.program_semantics_group_relations(params);
+        if (method == "programSemantics/relations")
+            return TaskQueueRpcService{project_state_.facade}.program_semantics_relations(params);
+        if (method == "programSemantics/proofs")
+            return TaskQueueRpcService{project_state_.facade}.program_semantics_proofs(params);
+        if (method == "programSemantics/explain")
+            return TaskQueueRpcService{project_state_.facade}.program_semantics_explain(params);
+        if (method == "programSemantics/group")
+            return TaskQueueRpcService{project_state_.facade}.program_semantics_group(params);
+        if (method == "programSemantics/context")
+            return TaskQueueRpcService{project_state_.facade}.program_semantics_context(params);
+        if (method == "programSemantics/frontiers")
+            return TaskQueueRpcService{project_state_.facade}.program_semantics_frontiers(params);
+        if (method == "programSemantics/dispatch")
+            return TaskQueueRpcService{project_state_.facade}.program_semantics_dispatch(params);
+        if (method == "programSemantics/tags")
+            return TaskQueueRpcService{project_state_.facade}.program_semantics_tags(params);
+        if (method == "programAnalysis/build")
+            return TaskQueueRpcService{project_state_.facade}.program_analysis_build(params);
         if (method == "taskQueue/startDecompileAll")
             return TaskQueueRpcService{project_state_.facade}.start_decompile_all(params);
         if (method == "taskQueue/control")

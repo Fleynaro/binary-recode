@@ -1087,6 +1087,209 @@ private:
 
 } // namespace detail
 
+/// Provides bounded monotonic scratch allocations from temporary file-backed mappings.
+///
+/// This arena is intended for build-local projections whose lifetime spans several analysis passes. It avoids placing
+/// every retained byte in the process heap while keeping allocator behavior compatible with `std::pmr::vector`. The
+/// operating system may page mapped data in and out; callers must still measure total working-set behavior and keep
+/// the configured byte cap finite. Deallocation is intentionally a no-op, so the owner must be scoped to one build.
+export class SemanticMappedScratchArena final : public std::pmr::memory_resource {
+public:
+    /// Creates a lazy, file-backed monotonic arena with a strict aggregate mapping cap.
+    /// @param temporary_directory Directory for auto-deleted scratch extents; empty selects the OS temp directory.
+    /// @param maximum_bytes Maximum total bytes that may be mapped by this arena.
+    /// @param extent_bytes Preferred size of a new mapping extent; the final extent may be smaller.
+    /// @return A shared arena; no file or mapping is created until its first allocation.
+    /// @errors Returns invalid_argument for zero limits or resource_unavailable when parameters cannot be represented.
+    [[nodiscard]] static Result<std::shared_ptr<SemanticMappedScratchArena>> create(
+        std::filesystem::path temporary_directory, std::size_t maximum_bytes,
+        std::size_t extent_bytes = 64U * 1024U * 1024U) {
+        if (maximum_bytes == 0U || extent_bytes == 0U)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Mapped semantic scratch requires nonzero extent and byte limits"));
+        if (maximum_bytes > detail::query_index_process_spill_byte_limit ||
+            extent_bytes > detail::query_index_process_spill_byte_limit)
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "Mapped semantic scratch exceeds the process spill limit"));
+        try {
+            return std::shared_ptr<SemanticMappedScratchArena>{
+                new SemanticMappedScratchArena{std::move(temporary_directory), maximum_bytes, extent_bytes}};
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "Mapped semantic scratch arena metadata cannot be allocated"));
+        }
+    }
+
+    /// Reports the strict arena limit.
+    [[nodiscard]] std::size_t maximum_bytes() const noexcept { return maximum_bytes_; }
+
+    /// Reports the cumulative payload bytes handed to clients, excluding alignment padding.
+    [[nodiscard]] std::size_t allocated_bytes() const noexcept {
+        std::lock_guard lock{mutex_};
+        return allocated_bytes_;
+    }
+
+    /// Reports the total virtual file-backed extent size currently owned by the arena.
+    [[nodiscard]] std::size_t mapped_bytes() const noexcept {
+        std::lock_guard lock{mutex_};
+        return mapped_bytes_;
+    }
+
+    /// Reports the number of file-backed extents created so far.
+    [[nodiscard]] std::size_t extent_count() const noexcept {
+        std::lock_guard lock{mutex_};
+        return extents_.size();
+    }
+
+    /// Returns the last typed mapping/cap failure observed by a PMR allocation.
+    /// @return Allocation failure diagnostic, or no value after the most recent successful request.
+    [[nodiscard]] std::optional<Error> last_allocation_error() const {
+        std::lock_guard lock{mutex_};
+        return last_allocation_error_;
+    }
+
+private:
+    /// Owns one mmap-backed file extent and the next unused offset within it.
+    struct Extent final {
+        std::shared_ptr<detail::TemporaryMappedIndexFile> file;
+        std::size_t cursor{};
+    };
+
+    SemanticMappedScratchArena(std::filesystem::path temporary_directory, std::size_t maximum_bytes,
+                               std::size_t extent_bytes)
+        : temporary_directory_{std::move(temporary_directory)}, maximum_bytes_{maximum_bytes},
+          preferred_extent_bytes_{extent_bytes} {}
+
+    /// Reserves one suitably aligned monotonic region from the current or next file mapping.
+    /// @param bytes Requested payload size.
+    /// @param alignment Required power-of-two alignment from the standard allocator contract.
+    /// @return Pointer into a stable file mapping, or throws `std::bad_alloc` on cap/I/O failure.
+    void* do_allocate(std::size_t bytes, std::size_t alignment) override {
+        if (alignment == 0U || (alignment & (alignment - 1U)) != 0U) {
+            std::lock_guard lock{mutex_};
+            last_allocation_error_ = Error::make(DiagnosticCode::invalid_argument,
+                                                 "Mapped semantic scratch received invalid alignment");
+            throw std::bad_alloc{};
+        }
+        bytes = std::max<std::size_t>(bytes, 1U);
+        if (bytes > std::numeric_limits<std::size_t>::max() - (alignment - 1U)) {
+            std::lock_guard lock{mutex_};
+            last_allocation_error_ = Error::make(DiagnosticCode::resource_limit_exceeded,
+                                                 "Mapped semantic scratch allocation size overflows address space");
+            throw std::bad_alloc{};
+        }
+
+        std::lock_guard lock{mutex_};
+        if (!extents_.empty()) {
+            if (void* allocation = try_allocate_from(extents_.back(), bytes, alignment)) {
+                allocated_bytes_ = saturating_add(allocated_bytes_, bytes);
+                last_allocation_error_.reset();
+                return allocation;
+            }
+        }
+
+        const auto required_extent = bytes + alignment - 1U;
+        if (mapped_bytes_ > maximum_bytes_ || required_extent > maximum_bytes_ - mapped_bytes_) {
+            last_allocation_error_ = Error::make(DiagnosticCode::resource_limit_exceeded,
+                                                 "Mapped semantic scratch exceeded its configured byte cap");
+            throw std::bad_alloc{};
+        }
+        const auto remaining = maximum_bytes_ - mapped_bytes_;
+        // Keep tiny semantic builds from reserving a full large-corpus extent. Once the first 64 KiB scratch
+        // window fills, subsequent windows use the larger configured preference to reduce mapping/file overhead.
+        constexpr std::size_t initial_extent_bytes = 64U * 1024U;
+        const auto extent_preference = extents_.empty()
+                                           ? std::min(preferred_extent_bytes_, initial_extent_bytes)
+                                           : preferred_extent_bytes_;
+        const auto extent_size = std::min(remaining, std::max(extent_preference, required_extent));
+        if (extent_size == 0U) {
+            last_allocation_error_ = Error::make(DiagnosticCode::resource_limit_exceeded,
+                                                 "Mapped semantic scratch has no remaining extent capacity");
+            throw std::bad_alloc{};
+        }
+
+        auto file = detail::TemporaryMappedIndexFile::create(
+            temporary_directory_, extent_size, 64U * 1024U, 64U * 1024U, false);
+        if (!file) {
+            last_allocation_error_ = file.error();
+            throw std::bad_alloc{};
+        }
+        if (!(*file)->writable_bytes()) {
+            last_allocation_error_ = Error::make(DiagnosticCode::resource_unavailable,
+                                                 "Mapped semantic scratch extent has no writable view");
+            throw std::bad_alloc{};
+        }
+        Extent extent{std::move(*file), 0U};
+        auto* allocation = try_allocate_from(extent, bytes, alignment);
+        if (!allocation) {
+            last_allocation_error_ = Error::make(DiagnosticCode::resource_limit_exceeded,
+                                                 "Mapped semantic scratch extent cannot satisfy aligned allocation");
+            throw std::bad_alloc{};
+        }
+        try {
+            extents_.push_back(std::move(extent));
+        } catch (const std::bad_alloc&) {
+            last_allocation_error_ = Error::make(DiagnosticCode::resource_unavailable,
+                                                 "Mapped semantic scratch extent directory cannot grow");
+            throw;
+        }
+        mapped_bytes_ += extent_size;
+        allocated_bytes_ = saturating_add(allocated_bytes_, bytes);
+        last_allocation_error_.reset();
+        return allocation;
+    }
+
+    /// Monotonic scratch allocations are reclaimed together when the owning arena is destroyed.
+    void do_deallocate(void*, std::size_t, std::size_t) override {}
+
+    /// Uses arena identity, matching the lifetime and allocation domain of `std::pmr` containers.
+    [[nodiscard]] bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override {
+        return this == std::addressof(other);
+    }
+
+    /// Finds aligned space in one stable mapping without changing state on failure.
+    [[nodiscard]] static void* try_allocate_from(Extent& extent, std::size_t bytes, std::size_t alignment) noexcept {
+        const auto capacity = extent.file->writable_mapping_bytes();
+        const auto base = reinterpret_cast<std::uintptr_t>(extent.file->writable_bytes());
+        if (extent.cursor > std::numeric_limits<std::uintptr_t>::max() - base)
+            return nullptr;
+        const auto current = base + extent.cursor;
+        if (current > std::numeric_limits<std::uintptr_t>::max() - (alignment - 1U))
+            return nullptr;
+        const auto aligned_address = (current + alignment - 1U) &
+                                     ~static_cast<std::uintptr_t>(alignment - 1U);
+        const auto aligned_cursor = aligned_address - base;
+        if (aligned_cursor > capacity || bytes > capacity - aligned_cursor)
+            return nullptr;
+        extent.cursor = aligned_cursor + bytes;
+        return extent.file->writable_bytes() + aligned_cursor;
+    }
+
+    /// Adds a payload count without allowing telemetry accounting to wrap.
+    [[nodiscard]] static std::size_t saturating_add(std::size_t left, std::size_t right) noexcept {
+        return right > std::numeric_limits<std::size_t>::max() - left
+            ? std::numeric_limits<std::size_t>::max()
+            : left + right;
+    }
+
+    /// Directory used for auto-deleted scratch extents.
+    std::filesystem::path temporary_directory_;
+    /// Hard aggregate mapped-byte cap for this one build-local arena.
+    std::size_t maximum_bytes_{};
+    /// Preferred extent size; allocations larger than it receive a dedicated larger extent.
+    std::size_t preferred_extent_bytes_{};
+    /// Serializes allocation and metric updates across PMR containers sharing this arena.
+    mutable std::mutex mutex_;
+    /// Stable mappings that own all returned addresses until the arena is destroyed.
+    std::vector<Extent> extents_;
+    /// Total mapped bytes, including unused tails in allocated extents.
+    std::size_t mapped_bytes_{};
+    /// Requested payload bytes handed to containers, excluding alignment padding.
+    std::size_t allocated_bytes_{};
+    /// Typed reason for a failed allocation, consumed by the owning model builder.
+    std::optional<Error> last_allocation_error_;
+};
+
 /// Moves sorted postings and authoritative fixed-layout type-use/role/exact-group/semantic-domain/points-to/escape/
 /// deferred-work, frontier, dispatch, image-read, abstract-region, and external-effect facts into one temporary map
 /// when their combined capacity exceeds the resident budget. Opted-in fact rows and payloads share a bounded page

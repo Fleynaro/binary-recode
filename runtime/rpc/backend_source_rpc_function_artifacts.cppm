@@ -1376,28 +1376,94 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
     for (const auto& function : input.functions)
         functions_by_id.emplace(function.key.entity.value(), std::addressof(function));
     input.function_artifacts.reserve(file.members.size());
-    // When a structure and its methods move to one shared header, an immutable native artifact may still
-    // contain a call include for a callee's former header. The current declaration owner is already in this
-    // implementation's paired header, so suppress those intra-file includes while retaining external callees.
-    const auto omit_intra_file_callee_includes = [&](std::string_view source_text, const auto& callees) {
-        std::unordered_set<std::string> omitted_paths;
-        if (superseded_function_header_paths != nullptr)
-            omitted_paths.insert(superseded_function_header_paths->begin(),
-                                 superseded_function_header_paths->end());
-        for (const auto& callee : callees)
-            if (functions_by_id.contains(callee.function_id) && !callee.header_path.empty())
-                omitted_paths.emplace(std::filesystem::path{callee.header_path}.generic_string());
-        if (omitted_paths.empty())
-            return std::string{source_text};
-
-        std::string filtered;
-        filtered.reserve(source_text.size());
+    // Prepared artifacts may survive a source-file move. Resolve every callee's stable function identity against
+    // current declaration ownership before deciding whether to drop, preserve, or rewrite its include path.
+    std::map<std::string, source::GeneratedArtifactHandle, std::less<>> source_artifacts;
+    for (const auto& member : file.members) {
+        if (replacement_member && *replacement_member == member && !replacement_text.empty())
+            continue;
+        const auto function = functions_by_id.find(member.entity_id);
+        if (function == functions_by_id.end())
+            throw RpcError{-32001, "A function assigned to the generated implementation could not be loaded."};
+        if (replacement_sources != nullptr) {
+            if (const auto prepared = replacement_sources->find(member.entity_id);
+                prepared != replacement_sources->end()) {
+                if (!prepared->second)
+                    throw RpcError{-32001,
+                                   "A prepared function artifact is unavailable for implementation output."};
+                source_artifacts.emplace(member.entity_id, prepared->second);
+                continue;
+            }
+        }
+        const auto artifact = generated_function_artifact(*function->second, nullptr, nullptr, query, nullptr,
+                                                          queue_missing_function_artifacts, false,
+                                                          source::GeneratedFunctionArtifactBuildMode::source_text);
+        if (!artifact || artifact->source.empty())
+            throw MissingGeneratedFunctionArtifact{member.entity_id, "implementation"};
+        source_artifacts.emplace(member.entity_id, artifact);
+    }
+    std::vector<core::GeneratedSourceFileMember> callee_owner_requests;
+    std::unordered_set<std::string> requested_callee_ids;
+    for (const auto& [function_id, artifact] : source_artifacts) {
+        static_cast<void>(function_id);
+        for (const auto& callee : artifact->callee_dependencies)
+            if (!callee.function_id.empty() && requested_callee_ids.emplace(callee.function_id).second)
+                callee_owner_requests.push_back({core::GeneratedSourceEntityKind::function, callee.function_id,
+                                                 core::GeneratedSourceEntityRole::declaration});
+    }
+    std::ranges::sort(callee_owner_requests, {}, &core::GeneratedSourceFileMember::entity_id);
+    std::unordered_map<std::string, std::string> current_callee_header_paths_by_function_id;
+    constexpr auto callee_owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
+    for (std::size_t offset{}; offset < callee_owner_requests.size(); offset += callee_owner_batch_size) {
+        const auto count = std::min(callee_owner_batch_size, callee_owner_requests.size() - offset);
+        const auto owners = query->generated_source_member_owners(
+            std::span<const core::GeneratedSourceFileMember>{callee_owner_requests}.subspan(offset, count));
+        if (!owners)
+            throw RpcError{-32001, "Unable to resolve current callee declaration headers for the generated "
+                                   "implementation: " +
+                                       owners.error().message};
+        for (const auto& owner : *owners) {
+            const auto path = std::filesystem::path{owner.relative_path}.lexically_normal().generic_string();
+            const auto [position, inserted] =
+                current_callee_header_paths_by_function_id.emplace(owner.member.entity_id, path);
+            if (!inserted && position->second != path)
+                throw RpcError{-32001, "A callee function resolves to conflicting current declaration headers."};
+        }
+    }
+    struct CalleeHeaderRewrite final {
+        bool keep_old_path{};
+        std::set<std::string, std::less<>> replacement_paths;
+    };
+    std::unordered_map<std::string, CalleeHeaderRewrite> callee_rewrites_by_old_path;
+    for (const auto& [function_id, artifact] : source_artifacts) {
+        static_cast<void>(function_id);
+        for (const auto& callee : artifact->callee_dependencies) {
+            if (callee.header_path.empty())
+                continue;
+            const auto old_path = std::filesystem::path{callee.header_path}.lexically_normal().generic_string();
+            auto& rewrite = callee_rewrites_by_old_path[old_path];
+            if (functions_by_id.contains(callee.function_id))
+                continue; // All definitions in this grouped implementation share its generated declarations.
+            const auto current = current_callee_header_paths_by_function_id.find(callee.function_id);
+            if (current == current_callee_header_paths_by_function_id.end()) {
+                rewrite.keep_old_path = true; // Preserve a dependency whose current owner is not indexed.
+                continue;
+            }
+            rewrite.replacement_paths.emplace(current->second);
+            if (current->second == old_path)
+                rewrite.keep_old_path = true;
+        }
+    }
+    const auto rewrite_function_includes = [&](std::string_view source_text) {
+        std::string rewritten;
+        rewritten.reserve(source_text.size());
         for (std::size_t line_begin{}; line_begin < source_text.size();) {
             const auto newline = source_text.find('\n', line_begin);
             const auto line_end = newline == std::string_view::npos ? source_text.size() : newline;
             const auto line = source_text.substr(line_begin, line_end - line_begin);
             const auto first = line.find_first_not_of(" \t\r");
             bool omit_line{};
+            std::set<std::string, std::less<>> replacement_paths;
             if (first != std::string_view::npos && line.substr(first).starts_with("#include")) {
                 const auto directive = line.substr(first);
                 const auto quote_begin = directive.find('"');
@@ -1406,18 +1472,43 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
                                            : directive.find('"', quote_begin + 1U);
                 if (quote_begin != std::string_view::npos && quote_end != std::string_view::npos) {
                     const auto include_path = std::filesystem::path{
-                        directive.substr(quote_begin + 1U, quote_end - quote_begin - 1U)}.generic_string();
-                    omit_line = omitted_paths.contains(include_path);
+                        directive.substr(quote_begin + 1U, quote_end - quote_begin - 1U)}
+                                                   .lexically_normal().generic_string();
+                    if (const auto rewrite = callee_rewrites_by_old_path.find(include_path);
+                        rewrite != callee_rewrites_by_old_path.end()) {
+                        replacement_paths = rewrite->second.replacement_paths;
+                        omit_line = !rewrite->second.keep_old_path;
+                        if (rewrite->second.keep_old_path)
+                            replacement_paths.emplace(include_path);
+                    }
+                    const bool current_owner_path = std::ranges::any_of(
+                        current_callee_header_paths_by_function_id,
+                        [&](const auto& entry) { return entry.second == include_path; });
+                    if (!omit_line && !current_owner_path && superseded_function_header_paths != nullptr &&
+                        superseded_function_header_paths->contains(include_path))
+                        omit_line = true;
                 }
             }
             if (!omit_line) {
-                filtered.append(line);
-                if (newline != std::string_view::npos)
-                    filtered.push_back('\n');
+                const auto indentation = first == std::string_view::npos ? std::string_view{} : line.substr(0U, first);
+                if (replacement_paths.empty()) {
+                    rewritten.append(line);
+                    if (newline != std::string_view::npos)
+                        rewritten.push_back('\n');
+                } else {
+                    for (const auto& path : replacement_paths) {
+                        rewritten.append(indentation);
+                        rewritten.append("#include \"");
+                        rewritten.append(path);
+                        rewritten.append("\"");
+                        if (newline != std::string_view::npos)
+                            rewritten.push_back('\n');
+                    }
+                }
             }
             line_begin = newline == std::string_view::npos ? source_text.size() : newline + 1U;
         }
-        return filtered;
+        return rewritten;
     };
     telemetry::Span function_artifact_span{"source.function.implementation.function_artifacts",
                                            telemetry::current_operation_id(), telemetry::SpanKind::internal,
@@ -1428,41 +1519,28 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         const auto function = functions_by_id.find(member.entity_id);
         if (function == functions_by_id.end())
             throw RpcError{-32001, "A function assigned to the generated implementation could not be loaded."};
-        if (replacement_sources != nullptr) {
-            if (const auto prepared = replacement_sources->find(member.entity_id);
-                prepared != replacement_sources->end()) {
-                if (!prepared->second)
-                    throw RpcError{-32001,
-                                   "A prepared function artifact is unavailable for implementation output."};
-                const auto& artifact = *prepared->second;
-                input.function_artifacts.push_back(
-                    {member.entity_id,
-                     omit_intra_file_callee_includes(artifact.source, artifact.callee_dependencies),
-                     artifact.signature,
-                     resolved_function_namespace(*function->second)});
-                continue;
-            }
-        }
         if (replacement_member && *replacement_member == member && !replacement_text.empty()) {
             input.function_artifacts.push_back(
-                {member.entity_id, std::string{replacement_text}, function->second->signature,
+                {member.entity_id, rewrite_function_includes(replacement_text), function->second->signature,
                  resolved_function_namespace(*function->second)});
             continue;
         }
-        const auto artifact = generated_function_artifact(*function->second, nullptr, nullptr, query, nullptr,
-                                                          queue_missing_function_artifacts, false,
-                                                          source::GeneratedFunctionArtifactBuildMode::source_text);
-        if (!artifact || artifact->source.empty())
+        const auto artifact_position = source_artifacts.find(member.entity_id);
+        if (artifact_position == source_artifacts.end() || !artifact_position->second ||
+            artifact_position->second->source.empty())
             throw MissingGeneratedFunctionArtifact{member.entity_id, "implementation"};
+        const auto& artifact = *artifact_position->second;
         input.function_artifacts.push_back(
-            {member.entity_id,
-             omit_intra_file_callee_includes(artifact->source, artifact->callee_dependencies), artifact->signature,
+            {member.entity_id, rewrite_function_includes(artifact.source), artifact.signature,
              resolved_function_namespace(*function->second)});
-        function_artifact_source_bytes += artifact->source.size();
-        for (const auto& callee : artifact->callee_dependencies) {
+        function_artifact_source_bytes += artifact.source.size();
+        for (const auto& callee : artifact.callee_dependencies) {
             if (functions_by_id.contains(callee.function_id) || callee.header_path.empty())
                 continue;
-            const std::filesystem::path callee_header{callee.header_path};
+            const auto current_owner = current_callee_header_paths_by_function_id.find(callee.function_id);
+            const std::filesystem::path callee_header{
+                current_owner == current_callee_header_paths_by_function_id.end() ? callee.header_path
+                                                                                  : current_owner->second};
             if (callee_header.is_absolute() || callee_header.has_root_name() || callee_header.has_root_directory() ||
                 callee_header.extension() != ".h" ||
                 std::ranges::any_of(callee_header, [](const auto& component) {

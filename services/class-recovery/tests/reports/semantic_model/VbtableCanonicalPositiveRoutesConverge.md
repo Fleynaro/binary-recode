@@ -33,9 +33,9 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-34386d6b673b6d7c...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-881521cea9ce09b2...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-fe280b226506005f...` |
-| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-b8d70aea4804ab37...` |
+| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-9b683baca2309db2...` |
 | Derived complete image-set identity | `unavailable` |
 | Known mapped bytes / regions / relocations | 96 B / 3 / 2 |
 | All provider-mapped modules fully covered | no / unknown coverage |
@@ -45,8 +45,8 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 | Start | Size | Exact byte digest | Relocation-normalized digest | Permissions | Byte order | Coordinate stability |
 |---|---:|---|---|---|---|---|
 | `ram:0x880000 (absolute fallback)` | 80 B | `gdf-machine-data-region-sha256-v1-5b6fb58e61fa4759...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-21800a5beaffcab3...` | read-only, non-executable | little-endian | absolute fallback |
-| `ram:0x8a0000 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-e79fe87e71b4b5d4...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-a09d0a91b79e66c2...` | read-only, non-executable | little-endian | absolute fallback |
-| `ram:0x8a0100 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-f976b84a6792a2ba...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-6e8c15034159b478...` | read-only, non-executable | little-endian | absolute fallback |
+| `ram:0x8a0000 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-e79fe87e71b4b5d4...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-e79fe87e71b4b5d4...` | read-only, non-executable | little-endian | absolute fallback |
+| `ram:0x8a0100 (absolute fallback)` | 8 B | `gdf-machine-data-region-sha256-v1-f976b84a6792a2ba...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-f976b84a6792a2ba...` | read-only, non-executable | little-endian | absolute fallback |
 
 ### Loader relocation facts
 

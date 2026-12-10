@@ -14,6 +14,35 @@ not themselves the semantic evidence or the authority for a recovered type.
 
 ## Modules
 
+- [semantic_query_index_spill.cppm](semantic_query_index_spill.cppm) also exposes `SemanticMappedScratchArena`, a
+  build-scoped monotonic PMR allocator backed by auto-deleted file mappings. It creates extents lazily, never lets one
+  allocation cross extent boundaries, checks a strict aggregate mapping cap, and reports mapped/payload bytes and
+  extent count. `FunctionWorkGraphProjection` uses it for its outer CFG, operation, value, memory-access, call-boundary,
+  entry-read, and guard row arrays plus flattened operand and PHI-edge arenas whenever the graph-projection byte budget
+  is enabled. Nested strings and vectors inside copied source records, fallback guard maps, and downstream semantic
+  worklists remain heap-backed. A zero byte budget retains the heap-backed compatibility path. The arena is released
+  after all graph consumers finish; it does not
+  outlive the build or become part of the durable PSM. Mapped pages remain OS-managed and can still contribute to the
+  process working set, while scratch files consume temporary-disk space up to the configured cap. This is a measured
+  P2 implementation slice, not proof that whole-build solver/model residency is bounded: other `FunctionWork`
+  vectors, graph-derived worklists, model rows, and the fully materialized snapshot callback remain resident.
+  Alignment, extent, cap, PMR-container, and cleanup coverage lives in
+  [the isolated spill tests](../tests/class_recovery_query_index_spill_indirect_tests.cppm), runnable with
+  `build.bat class_recovery_spill --test --gtest_filter=ClassRecoveryQueryIndexSpillTest.MappedScratchArena*`.
+  `ClassRecoveryResidencyTest.MappedProjectionScratchPreservesHeapBuildSemantics` compares the mapped and uncapped
+  heap paths and checks release telemetry in [class_recovery_tests.cppm](../tests/class_recovery_tests.cppm). Detached
+  CFG blocks use compact `FunctionWorkBlock` rows containing only the stable block ID, loop-header bit, and spans into
+  two shared arenas: function-relative instruction offsets and operation IDs. Projection construction reserves the
+  exact arena totals before binding spans and rejects instruction addresses outside the owning function's address
+  space. This removes four nested vector headers and their per-block allocations from each copied block; compact
+  verified blocks retain only the block head (and the function entry coordinate when it differs), while unverified
+  fallback blocks retain their full ordered operation membership. The CFG release-stage metric reports its retained
+  capacity estimate and explicitly marks that row references were cleared but monotonic mapped backing is not
+  physically released until the graph-projection scope ends. The same distinction applies to local entry-read and
+  memory-access rows: after their final semantic consumer, their PMR vectors are cleared and the release spans report
+  zero remaining rows, but mark `physical_release_completed=false`; the shared mapping is reclaimed only when the
+  complete graph projection and its scratch arena are destroyed. These lifecycle spans report retained vector-capacity
+  estimates rather than bytes already returned to the OS.
 - [semantic_node_identity_collision_index.cppm](semantic_node_identity_collision_index.cppm) keeps a sorted 32-bit
   occurrence-handle directory plus one 64-bit lexical key per graph-backed node for exact duplicate durable-anchor
   validation. The key is captured while each identity string is resident; current versioned node digests use their
@@ -43,7 +72,9 @@ not themselves the semantic evidence or the authority for a recovered type.
 - [class_recovery_service.cppm](class_recovery_service.cppm) implements automatic inventory scanning, stable
   provenance, conservative relation aggregation, function-scoped typed guard atoms, compact occurrence postings, and
   paged node/group/field/relation explanation queries. The published model is derived from Global DFG and machine
-  metadata; no client-authored type or field proposal API is provided.
+  metadata; no client-authored type or field proposal API is provided. `ClassRecoveryBuildPolicy::on_stage` is an
+  optional best-effort callback at bounded whole-build stage transitions; it supports runtime resource attribution
+  and is excluded from semantic policy identity and model contents.
   Source-module lookup uses binary search over the validated address-sorted module manifest. Digest-only machine-data
   rows are associated with modules in linear passes using compact row-index ranges, avoiding per-module scans and
   temporary per-module pointer vectors. The published data manifest stores region, relocation, and module-coverage
@@ -279,7 +310,11 @@ not themselves the semantic evidence or the authority for a recovered type.
   stores its 64-bit instruction offset and reconstructs the full address from the owning function key. The handoff
   rejects a graph that violates this invariant, and operation identity/fingerprint generation uses the reconstructed
   address. Nonredundant P-code input/output descriptors live in graph-owned arenas, and memory-space names share
-  the same build-local interner; each operation stores three 32-bit descriptor handles. In the 10,000-function
+  the same build-local interner; each operation stores three 32-bit descriptor handles. Whether those descriptors
+  were safely elided because SSA already represents the exact storage is now an inline bit in the compact operation
+  row; the former retained byte-per-operation side vector is gone. Graph handoff reuses one temporary byte vector to
+  compute each function's flags, then releases its capacity before identity indexing. This keeps the handoff scratch
+  bounded by the largest individual function rather than the entire corpus. In the 10,000-function
   density sample this changes a 288-byte source operation row to a 96-byte projected row: 96,000,000 fixed row
   bytes across 500,000 operations, including 16,000,000 bytes from repeated address-space objects embedded in those
   rows. The sample's COPY outputs are exactly represented by SSA rows, so they add no
@@ -469,8 +504,8 @@ not themselves the semantic evidence or the authority for a recovered type.
   No image bytes are copied into the PSM. Aggregate spans and lifecycle logs report bounded region,
   relocation, byte, and coverage counts. The published three fact families use compact pageable rows and flat text
   arenas; canonical snapshot values and model identity remain storage-policy independent.
- - [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v57 value-only model
-   generations and reads schemas v2-v57 independently of source graph residency. Schema v49 merges exact-value/domain
+ - [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v58 value-only model
+   generations and reads schemas v2-v58 independently of source graph residency. Schema v49 merges exact-value/domain
   memberships into stable node identity rows and rebuilds a compact reverse occurrence map during bounded streaming
   decode; schema v50 adds the shared-field-slot compatibility rule without changing row layout. Schema v51 persists
   the distinct `type_assignability` relation kind for write-to-read constraints. Schema v52 persists the bounded
@@ -497,6 +532,9 @@ not themselves the semantic evidence or the authority for a recovered type.
   optional cancellation probe, check it at table and parser intervals of 256 rows/events, and abort JSON or CBOR
   output at 64 KiB boundaries while enforcing the existing 256 MiB limit. Compatibility APIs write into a returned
   bounded string; build-to-publish writes compact CBOR through a fixed 64 KiB buffer into a store-owned file sink.
+  Node-anchor uniqueness validation sorts fixed-width digest keys and reacquires canonical identity material only
+  when digests match; a dedicated span records its row count and duration without retaining a map node and two strings
+  per occurrence.
   Exact-value-group and semantic-domain validation reads paged header rows through checked `read()` results; their
   member and rule arenas are traversed through `SemanticRowRangeView`, preserving the portable snapshot tables.
   Encoding now emits every top-level relation array one row at a time; it does not retain the full serialized-model JSON
@@ -565,7 +603,7 @@ not themselves the semantic evidence or the authority for a recovered type.
 - [semantic_snapshot_quota_ledger.cppm](semantic_snapshot_quota_ledger.cppm) owns the per-repository SQLite projection
   for immutable generation sizes, aggregate payload quota, and the single pending publish/erase recovery intent. It
   streams a legacy repository exactly once with O(1) per-entry memory, then serves quota and locator lookups through
-  indexed SQL queries. The ledger stores metadata only; encoded snapshot payloads stay in content-addressed files.
+  indexed SQL queries, including bounded locator keyset pages used by background PSM-orphan reconciliation. The ledger stores metadata only; encoded snapshot payloads stay in content-addressed files.
 - [semantic_snapshot_store.cppm](semantic_snapshot_store.cppm) implements the injected
   `ISemanticSnapshotStore` capability as an immutable file-backed artifact repository. It derives stable SHA-256
   locators from exact encoded bytes, enforces per-generation and aggregate payload limits, verifies content on reload,
@@ -574,7 +612,7 @@ not themselves the semantic evidence or the authority for a recovered type.
   Windows and `flock` on Unix-like systems). Both use the same lock file, shared-reader/exclusive-writer semantics, crash release,
   a 30-second ceiling, and cancellation polling; spans identify the bounded lock backend. Publish and erase take
   exclusive locks; steady-state loads share access, while first-use migration and journal recovery upgrade
-  to exclusive ownership. SQLite keeps one compact row per generation and a single byte total, so quota checks stay
+  to exclusive ownership. The store exposes a lock-protected bounded locator page for runtime mark-and-sweep; catalog ownership is revalidated before a candidate is erased. SQLite keeps one compact row per generation and a single byte total, so quota checks stay
   O(1) after migration. The accounted quota covers snapshot payload plus legacy-untracked bytes, not SQLite metadata
   or transient rollback-journal bytes. With 200,000 generation rows, metadata is expected to occupy tens of megabytes
   on disk, and the one-time import rollback journal can also grow with imported-row count. Each SQLite connection
@@ -584,7 +622,8 @@ not themselves the semantic evidence or the authority for a recovered type.
   migration, and before rename. Failed staging cleanup retains the durable journal for later recovery. The callback
   must not reenter the same store while its repository lock is held. Test-enabled builds expose a nested
   `TestFaultPoint` overload for deterministic ENOSPC coverage at scratch flush/close, staging creation, streamed-file
-  promotion, and final generation rename; production builds omit this test seam. The codec remains responsible for
+  promotion, and final generation rename, plus an after-rename callback for child-process crash recovery tests;
+  production builds omit these test seams. The codec remains responsible for
   semantic schema validation; repository paths and graph-body residency are not inferred or retained.
 - The build span and required lifecycle log include aggregate typed-guard route, atom, incomplete-route, masked-
   operand, exact address-adjustment, pointer-call prepass, and rebased field-view counts. These stage metrics make path widening, receiver
@@ -604,7 +643,19 @@ not themselves the semantic evidence or the authority for a recovered type.
   IDs, then re-resolve graph-local rows at the consuming stage. This removes cross-stage pointers into graph vectors;
   `FunctionWork` now stores a detached projection of the operation, value, memory, call, CFG, guard, and ABI facts used
   by later stages. Each source body is acquired through one move-only Global DFG lease and released after projection;
-  the `class_recovery.compact_graph_handoff` span reports aggregate function/operation/value counts. Detached SSA
+  those handoff leases now also release the Global DFG directory's LRU reference, avoiding up to its configured
+  resident-body budget of duplicate service-owned graph payload during this copy stage. External leases remain valid,
+  and later resolver queries may repopulate the cache, so this reduces handoff overlap but does not close the P2
+  whole-build memory gate. The admission estimate now also includes the capacity of typed guard-alternative and atom
+  vectors retained through copied shared guard owners; compact guards are charged once per nonempty block and the
+  per-operation fallback is conservatively charged once per map row. This closes an estimate blind spot, not the
+  allocator/RSS accounting gap or the corpus-proportional `FunctionWork` residency issue.
+  Each detached graph is owned by exactly one `FunctionWork`, so its owner is now a `unique_ptr` instead of a
+  `shared_ptr`; no pass copies the owner. On 64-bit builds this saves one pointer word (8 bytes) in every work row,
+  or 1.6 MB across 200,000 functions, and removes the per-graph shared-ownership control block. The compile-time
+  ownership invariant and residency span/test report the unique ownership and pointer-slot size. This is a bounded
+  per-function reduction, not a closure of the P2 whole-build gate.
+  The `class_recovery.compact_graph_handoff` span reports aggregate function/operation/value counts. Detached SSA
   values preserve forward inputs and PHI associations but omit Global DFG's reverse `uses` accelerator: Class
   Recovery derives dependency roles from forward operation/value inputs and does not query those reverse lists. The
   vector member remains in each value object, but its nested allocation and rows are omitted. The handoff reports

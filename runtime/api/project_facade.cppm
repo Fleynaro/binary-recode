@@ -12,11 +12,17 @@ import recode.runtime.project.state;
 import recode.runtime.workers.task;
 import recode.runtime.task_queue.sqlite_store;
 import recode.runtime.decompilation_index.index;
+import recode.runtime.program_analysis.source_provider;
+import recode.runtime.program_analysis.analysis_catalog;
+import recode.runtime.program_analysis.graph_page_codec;
+import recode.runtime.program_analysis.graph_repository;
+import recode.runtime.program_analysis.graph_page_store;
 
 export namespace recode::runtime::api {
 
 namespace task_queue = recode::runtime::task_queue;
 namespace decompilation_index = recode::runtime::decompilation_index;
+namespace program_analysis = recode::runtime::program_analysis;
 
 /// Exposes a narrow native C++ project API without leaking runtime/service implementation types.
 class ProjectFacade final {
@@ -394,6 +400,242 @@ public:
     [[nodiscard]] core::Result<core::DecodedInstruction>
     decode_instruction(const core::contracts::DecodeRequest& request) const {
         return session_->decode_instruction(request);
+    }
+
+    /// Builds one local Global DFG from revision-fenced project Low P-code and the active project ABI.
+    /// @param function Function snapshot returned by this facade's project query.
+    /// @param function_row_sequence Durable row sequence belonging to that exact snapshot.
+    /// @param policy Per-function resource limits.
+    /// @return Immutable graph stored under the session's bounded Global DFG residency policy.
+    [[nodiscard]] core::Result<std::shared_ptr<const core::contracts::GlobalDfgLocalGraph>>
+    build_global_dfg_function(const core::FunctionSnapshot& function, std::uint64_t function_row_sequence,
+                              program_analysis::GlobalDfgFunctionSourcePolicy policy = {}) {
+        return session_->build_global_dfg_function(function, function_row_sequence, policy);
+    }
+
+    /// Reads the active durable DFG-only generation summary without loading its function inventory.
+    [[nodiscard]] core::Result<std::optional<program_analysis::ActiveDfgGeneration>>
+    active_global_dfg_generation() const {
+        return session_->active_global_dfg_generation();
+    }
+
+    /// Reads the active durable PSM snapshot and its freshness against the active DFG generation.
+    [[nodiscard]] core::Result<std::optional<program_analysis::ActivePsmGeneration>>
+    active_program_semantic_model_generation() const {
+        return session_->active_program_semantic_model_generation();
+    }
+
+    /// Reads one bounded PSM group page for a function identity through the indexed projection.
+    [[nodiscard]] core::Result<program_analysis::PsmFunctionGroupIndexPage>
+    program_semantic_model_function_groups(std::string_view generation_id, std::string_view function_key,
+                                          std::optional<std::uint32_t> after_group_id,
+                                          std::uint32_t limit) const {
+        return session_->program_semantic_model_function_groups(
+            generation_id, function_key, after_group_id, limit);
+    }
+
+    /// Resolves one graph-local DFG node to the contextual PSM views that contain it.
+    [[nodiscard]] core::Result<program_analysis::PsmNodeViewIndexPage> program_semantic_model_node_views(
+        std::string_view generation_id, std::string_view function_key, std::string_view node_kind,
+        std::uint64_t local_id, std::optional<std::uint32_t> after_group_id, std::uint32_t limit) const {
+        return session_->program_semantic_model_node_views(
+            generation_id, function_key, node_kind, local_id, after_group_id, limit);
+    }
+
+    /// Reads one bounded field-evidence page for a selected PSM object group.
+    [[nodiscard]] core::Result<program_analysis::PsmFieldIndexPage>
+    program_semantic_model_group_fields(std::string_view generation_id, std::uint32_t group_id,
+                                        std::optional<std::uint32_t> after_field_index,
+                                        std::uint32_t limit) const {
+        return session_->program_semantic_model_group_fields(
+            generation_id, group_id, after_field_index, limit);
+    }
+
+    /// Reads one bounded page of field observations located through a stable DFG provenance anchor.
+    [[nodiscard]] core::Result<program_analysis::PsmFieldAnchorIndexPage>
+    program_semantic_model_field_evidence(
+        std::string_view generation_id, program_analysis::PsmFieldAnchorKind anchor_kind,
+        std::string_view stable_anchor, std::optional<program_analysis::PsmFieldAnchorCursor> after_cursor,
+        std::uint32_t limit) const {
+        return session_->program_semantic_model_field_evidence(
+            generation_id, anchor_kind, stable_anchor, after_cursor, limit);
+    }
+
+    /// Reads one bounded page of outgoing related object-group IDs through the project query surface.
+    [[nodiscard]] core::Result<program_analysis::PsmGroupRelationIndexPage>
+    program_semantic_model_group_relations(std::string_view generation_id, std::uint32_t group_id,
+                                           std::optional<std::uint32_t> after_related_group_id,
+                                           std::uint32_t limit) const {
+        return session_->program_semantic_model_group_relations(
+            generation_id, group_id, after_related_group_id, limit);
+    }
+
+    /// Reads one bounded, indexed PSM relation page for a stable DFG node in either direction.
+    [[nodiscard]] core::Result<program_analysis::PsmSemanticRelationIndexPage>
+    program_semantic_model_relations(
+        std::string_view generation_id, std::string_view function_key, std::string_view node_kind,
+        std::uint64_t local_id, std::string_view direction, std::optional<std::uint8_t> relation_kind,
+        std::optional<program_analysis::PsmSemanticRelationCursor> after_cursor, std::uint32_t limit) const {
+        return session_->program_semantic_model_relations(
+            generation_id, function_key, node_kind, local_id, direction, relation_kind, after_cursor, limit);
+    }
+
+    /// Reads a keyset page of proof-DAG items for one relation without loading neighboring relations.
+    [[nodiscard]] core::Result<program_analysis::PsmSemanticProofIndexPage>
+    program_semantic_model_proofs(std::string_view generation_id, std::uint32_t relation_index,
+                                  std::optional<program_analysis::PsmSemanticProofCursor> after_cursor,
+                                  std::uint32_t limit) const {
+        return session_->program_semantic_model_proofs(generation_id, relation_index, after_cursor, limit);
+    }
+
+    /// Reads one bounded group summary and its page of contributing functions from the persisted PSM index.
+    [[nodiscard]] core::Result<program_analysis::PsmGroupSummaryPage>
+    program_semantic_model_group_summary(std::string_view generation_id, std::uint32_t group_id,
+                                         std::optional<std::string_view> after_function_key,
+                                         std::uint32_t limit) const {
+        return session_->program_semantic_model_group_summary(
+            generation_id, group_id, after_function_key, limit);
+    }
+
+    /// Reads one generation-pinned typed PSM context payload by its deduplicated context ID.
+    [[nodiscard]] core::Result<std::optional<std::string>> program_semantic_model_context(
+        std::string_view generation_id, std::uint32_t context_id) const {
+        return session_->program_semantic_model_context(generation_id, context_id);
+    }
+
+    /// Reads one bounded page of indexed PSM frontiers filtered by a function, group, or stable reason code.
+    [[nodiscard]] core::Result<program_analysis::PsmFrontierIndexPage> program_semantic_model_frontiers(
+        std::string_view generation_id, std::optional<std::string_view> function_key,
+        std::optional<std::uint32_t> group_id, std::optional<std::string_view> reason,
+        std::optional<std::uint32_t> after_frontier_index, std::uint32_t limit) const {
+        return session_->program_semantic_model_frontiers(
+            generation_id, function_key, group_id, reason, after_frontier_index, limit);
+    }
+
+    /// Reads one bounded page of indexed indirect-call target candidates and their machine provenance.
+    [[nodiscard]] core::Result<program_analysis::PsmDispatchIndexPage> program_semantic_model_dispatch(
+        std::string_view generation_id, std::string_view function_key,
+        std::optional<std::string_view> callsite_anchor,
+        std::optional<std::string_view> after_callsite_anchor, std::uint32_t limit) const {
+        return session_->program_semantic_model_dispatch(
+            generation_id, function_key, callsite_anchor, after_callsite_anchor, limit);
+    }
+
+    /// Reads one PSM CALLIND resolution fact by exact Global DFG operation identity.
+    [[nodiscard]] core::Result<std::optional<program_analysis::PsmDispatchIndexRow>>
+    program_semantic_model_dispatch_for_operation(std::string_view generation_id,
+        std::string_view function_key, std::uint64_t operation_local_id) const {
+        return session_->program_semantic_model_dispatch_for_operation(
+            generation_id, function_key, operation_local_id);
+    }
+
+    /// Reads a keyset page of semantic-tag assignments from a sealed PSM generation.
+    [[nodiscard]] core::Result<program_analysis::PsmTagAssignmentIndexPage> program_semantic_model_tags(
+        std::string_view generation_id, std::optional<std::string_view> tag,
+        std::optional<std::uint64_t> after_assignment_index, std::uint32_t limit) const {
+        return session_->program_semantic_model_tags(generation_id, tag, after_assignment_index, limit);
+    }
+
+    /// Reads the atomically selected DFG/PSM generation manifest.
+    [[nodiscard]] core::Result<std::optional<program_analysis::ActiveAnalysisBundle>>
+    active_program_analysis_bundle() const {
+        return session_->active_program_analysis_bundle();
+    }
+
+    /// Atomically pins the selected analysis bundle for a query that may continue across RPC pages.
+    [[nodiscard]] core::Result<program_analysis::ProgramAnalysisBundleReadPin>
+    pin_active_program_analysis_bundle(std::string_view owner_id,
+                                       std::chrono::milliseconds lease_duration = std::chrono::minutes{5}) {
+        return session_->pin_active_program_analysis_bundle(owner_id, lease_duration);
+    }
+
+    /// Renews a live continuation pin without reviving an expired lease.
+    [[nodiscard]] core::Result<program_analysis::ProgramAnalysisBundleReadPin>
+    renew_program_analysis_bundle_pin(std::uint64_t pin_id, std::string_view owner_id,
+                                      std::chrono::milliseconds lease_duration = std::chrono::minutes{5}) {
+        return session_->renew_program_analysis_bundle_pin(pin_id, owner_id, lease_duration);
+    }
+
+    /// Checks the durable cursor pin before the runtime releases its process-local value-flow worklist.
+    [[nodiscard]] core::Result<void> validate_program_analysis_bundle_pin(
+        std::uint64_t pin_id, std::string_view owner_id, std::string_view bundle_id) const {
+        return session_->validate_program_analysis_bundle_pin(pin_id, owner_id, bundle_id);
+    }
+
+    /// Releases the bundle pin owned by one completed or abandoned continuation.
+    [[nodiscard]] core::Result<void> release_program_analysis_bundle_pin(std::uint64_t pin_id,
+                                                                         std::string_view owner_id) {
+        return session_->release_program_analysis_bundle_pin(pin_id, owner_id);
+    }
+
+    /// Reads one bounded function-membership page from a sealed Global DFG generation.
+    [[nodiscard]] core::Result<program_analysis::DfgGenerationFunctionPage>
+    global_dfg_generation_function_page(std::string_view generation_id,
+                                        std::optional<std::string_view> after_function_key,
+                                        std::uint32_t limit) const {
+        return session_->global_dfg_generation_function_page(generation_id, after_function_key, limit);
+    }
+
+    /// Reads one exact membership row from a sealed DFG generation without paging through its function inventory.
+    [[nodiscard]] core::Result<program_analysis::DfgGenerationFunction>
+    global_dfg_generation_function(std::string_view generation_id, std::string_view function_key) const {
+        return session_->global_dfg_generation_function(generation_id, function_key);
+    }
+
+    /// Resolves body-backed members at one exact code address through SQLite's generation-local entry index.
+    [[nodiscard]] core::Result<std::vector<program_analysis::DfgGenerationFunction>>
+    global_dfg_generation_functions_at_entry(std::string_view generation_id, std::string_view address_space,
+                                             std::uint64_t entry_offset, std::uint32_t limit) const {
+        return session_->global_dfg_generation_functions_at_entry(
+            generation_id, address_space, entry_offset, limit);
+    }
+
+    /// Acquires one exact local graph body from the active DFG generation, restoring it from durable Low P-code if cold.
+    [[nodiscard]] core::Result<core::contracts::GlobalDfgLocalGraphLease>
+    lease_global_dfg_generation_function(std::string_view generation_id, std::string_view function_key) const {
+        return session_->lease_global_dfg_generation_function(generation_id, function_key);
+    }
+
+    /// Reads a generation-pinned local graph section page from its durable ObjectStore representation.
+    [[nodiscard]] core::Result<program_analysis::DfgGraphSectionPage>
+    global_dfg_generation_function_section_page(std::string_view generation_id, std::string_view function_key,
+                                                program_analysis::DfgGraphSection section, std::uint64_t offset,
+                                                std::uint32_t page_size) const {
+        return session_->global_dfg_generation_function_section_page(
+            generation_id, function_key, section, offset, page_size);
+    }
+
+    /// Reads one page from the Global DFG's canonical transparent bit-range value-flow traversal.
+    [[nodiscard]] core::Result<core::contracts::GlobalDfgValueFlowPage> global_dfg_value_flow_page(
+        const core::contracts::GlobalDfgValueFlowPageRequest& request) const {
+        return session_->global_dfg_value_flow_page(request);
+    }
+
+    /// Reads the current Global DFG query revision without copying the function inventory or graph bodies.
+    [[nodiscard]] core::Result<std::uint64_t> global_dfg_target_snapshot_version() const {
+        return session_->global_dfg_target_snapshot_version();
+    }
+
+    /// Releases an abandoned cursor while keeping the service's process-wide byte/session budgets available.
+    [[nodiscard]] core::Result<void> release_global_dfg_value_flow_cursor(
+        const core::contracts::GlobalDfgValueFlowCursor& cursor) const {
+        return session_->release_global_dfg_value_flow_cursor(cursor);
+    }
+
+    /// Reads the durable project semantic-analysis task, if this project has requested one.
+    [[nodiscard]] core::Result<std::optional<task_queue::TaskRecord>>
+    runtime_program_semantics_task(bool include_psm = false) const {
+        return session_->runtime_program_semantics_task(include_psm);
+    }
+
+    /// Starts or coalesces the current project's explicit DFG-only analysis build.
+    [[nodiscard]] core::Result<task_queue::EnqueueResult> start_program_semantics_dfg_build() {
+        return session_->start_program_semantics_dfg_build();
+    }
+
+    /// Starts or coalesces DFG construction followed by the project-wide Program Semantic Model build.
+    [[nodiscard]] core::Result<task_queue::EnqueueResult> start_program_semantic_model_build() {
+        return session_->start_program_semantic_model_build();
     }
 
     /// Reads a bounded byte range from the immutable primary PE image through its lock-free read handle.

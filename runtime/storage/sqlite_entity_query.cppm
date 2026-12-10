@@ -1080,6 +1080,109 @@ public:
                                            std::move(next_cursor), has_more, std::move(*events)};
     }
 
+    /// Reads one bounded address-index page from exact function-body ranges with an exclusive keyset cursor.
+    /// @param request Normalized body ranges, prior address cursor, and maximum page size.
+    /// @return Verified instruction events and the last address key, or an integrity/storage diagnostic.
+    [[nodiscard]] core::Result<SqliteEntityEventCursorPage>
+    instruction_ranges_cursor_page(const contracts::ProjectModelInstructionRangeCursorPageRequest& request) const {
+        telemetry::Span span{"storage.sqlite_entity_query.instruction_ranges_cursor_page",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(request.limit));
+        span.attribute("recode.storage.sqlite.range_count",
+                       static_cast<std::int64_t>(request.ranges.ranges().size()));
+        if (!connection_ || !event_store_ || request.ranges.empty() ||
+            request.ranges.ranges().size() > contracts::maximum_project_model_partition_rows || request.limit == 0U ||
+            request.limit > contracts::maximum_project_model_enumeration_page_size ||
+            (request.cursor && (request.cursor->address.space.empty() || request.cursor->entity_id.empty() ||
+                                request.cursor->entity_id.size() > 4096U ||
+                                !request.ranges.contains(request.cursor->address)))) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Indexed function-body instruction cursor request is outside its supported bounds");
+            span.fail(error, "validate_instruction_ranges_cursor");
+            return std::unexpected(error);
+        }
+
+        std::string predicate;
+        std::vector<std::string> parameters{project_.value()};
+        parameters.reserve(1U + request.ranges.ranges().size() * 3U + 4U);
+        for (const auto& range : request.ranges.ranges()) {
+            if (range.start.space.empty() || range.end.space != range.start.space ||
+                range.start.offset > range.end.offset) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Function-body query contains an invalid address range");
+                span.fail(error, "validate_instruction_range");
+                return std::unexpected(error);
+            }
+            if (!predicate.empty())
+                predicate += " OR ";
+            predicate += "(space=? AND address_key BETWEEN ? AND ?)";
+            parameters.push_back(range.start.space.name());
+            parameters.push_back(padded_decimal(range.start.offset));
+            parameters.push_back(padded_decimal(range.end.offset));
+        }
+        std::string sql =
+            "SELECT event_id,entity_id,space,address_key FROM instruction_current_by_address WHERE project_id=? AND (" +
+            predicate + ")";
+        if (request.cursor) {
+            sql += " AND (space,address_key,entity_id)>(?,?,?)";
+            parameters.push_back(request.cursor->address.space.name());
+            parameters.push_back(padded_decimal(request.cursor->address.offset));
+            parameters.push_back(request.cursor->entity_id);
+        }
+        sql += " ORDER BY space,address_key,entity_id LIMIT ?;";
+        parameters.push_back(std::to_string(request.limit + 1U));
+
+        const auto selected = connection_->query_text_rows_without_span(sql, parameters);
+        if (!selected) {
+            span.fail(selected.error(), "read_instruction_range_cursor_rows");
+            return std::unexpected(selected.error());
+        }
+        const auto has_more = selected->size() > request.limit;
+        const auto selected_count = std::min(request.limit, selected->size());
+        std::vector<std::vector<std::string>> references;
+        references.reserve(selected_count);
+        std::optional<contracts::ProjectModelAddressCursor> next_cursor;
+        for (std::size_t index{}; index < selected_count; ++index) {
+            const auto& row = selected->at(index);
+            if (row.size() != 4U || row[0].empty() || row[1].empty() || row[2].empty() || row[3].empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Function-body cursor returned a malformed indexed row");
+                span.fail(error, "validate_instruction_range_cursor_row");
+                return std::unexpected(error);
+            }
+            references.push_back({row[0], row[1]});
+            if (index + 1U == selected_count) {
+                std::uint64_t offset{};
+                const auto first_nonzero = row[3].find_first_not_of('0');
+                const auto decimal = first_nonzero == std::string::npos ? std::string_view{"0"}
+                                                                        : std::string_view{row[3]}.substr(first_nonzero);
+                const auto [end, parse_error] =
+                    std::from_chars(decimal.data(), decimal.data() + decimal.size(), offset);
+                if (parse_error != std::errc{} || end != decimal.data() + decimal.size()) {
+                    const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Function-body cursor has an invalid address key");
+                    span.fail(error, "parse_instruction_range_cursor_address");
+                    return std::unexpected(error);
+                }
+                next_cursor = contracts::ProjectModelAddressCursor{
+                    core::Address{core::AddressSpaceId{row[2]}, offset}, row[1]};
+            }
+        }
+        auto events = read_verified_events(references, "instruction", "ListingStateChanged");
+        if (!events) {
+            span.fail(events.error(), "hydrate_instruction_range_cursor_events");
+            return std::unexpected(events.error());
+        }
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(events->size()));
+        span.attribute("recode.storage.sqlite.page.has_more", has_more);
+        span.result(events->empty() ? "empty" : has_more ? "range_cursor_more" : "range_cursor_end");
+        return SqliteEntityEventCursorPage{contracts::ProjectModelAddressPageKind::instruction_events,
+                                           std::move(next_cursor), has_more, std::move(*events)};
+    }
+
     /// Reads one exact-name page from the function or symbol composite index without scanning unrelated entities.
     /// @param search Exact case-sensitive entity name and namespace request.
     /// @param offset Zero-based position in stable entity-ID order.

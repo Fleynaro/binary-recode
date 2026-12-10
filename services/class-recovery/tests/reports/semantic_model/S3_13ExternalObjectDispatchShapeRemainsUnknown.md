@@ -15,7 +15,7 @@ An externally supplied object is read at +0x00, the resulting pointer is derefer
 | Memory accesses / transparent queries | 2 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 14 / 2 / 15 / 3 |
+| Relations / fields / type uses / frontiers | 14 / 2 / 15 / 4 |
 | Source instructions / exact encodings / observed bytes | 6 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -241,6 +241,7 @@ flowchart LR
 
 ## Unresolved frontiers
 
+- **static_dispatch_symbolic_input** at `fx_external_virtual_call/O5`: Static CALLIND evaluation found no concrete target and could not resolve every target-expression dependency. First unresolved value ID: 5.
 - **call_target_unresolved** at `fx_external_virtual_call/O5`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **local_store_not_proven_reaching** at `fx_external_virtual_call/O2` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
 - **local_store_not_proven_reaching** at `fx_external_virtual_call/O4` / G1 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

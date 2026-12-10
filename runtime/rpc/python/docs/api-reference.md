@@ -930,7 +930,7 @@ Python call: `client.rpc.source.resolve_symbol(...)`.
 
 **Parameters.** `ResolveSymbolRequest`: `documentPath`, zero-based `line`, zero-based `character`; optional `globalId` and one-line `globalDeclarationText` let the open editor identify a global without a full-header scan. Optional `functionId` selects one function inside a shared generated C++ file; it uses one function-identity lookup and one reverse generated-file owner lookup, avoiding a project-wide function-path scan.
 
-**Result and behavior.** 
+**Result and behavior.**
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -938,9 +938,9 @@ See [`API.md` method details](../../API.md) for the authoritative runtime contra
 
 Python call: `client.rpc.source.rename_symbol(...)`.
 
-**Parameters.** `RenameSymbolRequest`: `symbolId`, `newName`.
+**Parameters.** `RenameSymbolRequest`: `symbolId`, `newName`; type-member edits also supply `ownerTypeId` from `source/resolveSymbol`.
 
-**Result and behavior.** `MutationResponse`: entity ID, changed/removed/invalidated files, new source version. The selected owner file is queued immediately when it can be regenerated without a direct function artifact refresh; indexed dependent-file discovery continues in the durable coordinator.
+**Result and behavior.** `MutationResponse`: entity ID, changed/removed/invalidated files, new source version, and optional `publicationPending`. Function/type/global identities use direct indexed lookup. A field, enum value, or signature parameter is resolved only inside its supplied owner descriptor; the request does not enumerate the project type catalog. Type-member renames enqueue the exact owner header for durable regeneration and return before rendering it; global renames enqueue their exact generated header as well. The source-change notification follows publication. Cost is O(log N + selected owner members) plus one bounded mutation and one queued file seed.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -958,9 +958,9 @@ See [`API.md` method details](../../API.md) for the authoritative runtime contra
 
 Python call: `client.rpc.source.set_symbol_type(...)`.
 
-**Parameters.** `SetSymbolTypeRequest`: `symbolId`, `typeId`; optional `ownerTypeId`, `targetKind` (`field`, `parameter`, `local`, `return-type`, `typedef`, `global`).
+**Parameters.** `SetSymbolTypeRequest`: `symbolId`, `typeId`; `ownerTypeId` is required for type fields, signature members, parameters, typedefs, and returns; `targetKind` may be `field`, `parameter`, `local`, `return-type`, `typedef`, or `global`.
 
-**Result and behavior.** `MutationResponse`. For `targetKind: global`, `symbolId` is the stable global ID; the selected type is applied to its declaration in `globals/default.h` and the header is invalidated. For a mapped single-storage `targetKind: local`, `symbolId` is a function-scoped local ID derived from storage and first use; the selected variable facts are committed, then the owning function's source is regenerated and published by the durable task queue. The RPC returns invalidation paths without waiting for decompilation or file publication. Mapped locals in `unique` space are supported when their stable mapped identity includes a first-use address. Dynamic-only and split-storage local type assignments are rejected because their storage cannot be represented by the native variable provider. Global and local source presentation overlays are process-local. Use `source/resolveSymbol` or source-map data to get the exact editable entity ID.
+**Result and behavior.** `MutationResponse`. For `targetKind: global`, `symbolId` is the stable global ID; the selected type is applied to its declaration in `globals/default.h` and the header is invalidated. For a mapped single-storage `targetKind: local`, `symbolId` is a function-scoped local ID derived from storage and first use; the selected variable facts are committed, then the owning function's source is regenerated and published by the durable task queue. The RPC returns invalidation paths without waiting for decompilation or file publication. Mapped locals in `unique` space are supported when their stable mapped identity includes a first-use address. Dynamic-only and split-storage local type assignments are rejected because their storage cannot be represented by the native variable provider. Global and local source presentation overlays are process-local. Use `source/resolveSymbol` to get the exact editable entity ID and owner.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -968,9 +968,9 @@ See [`API.md` method details](../../API.md) for the authoritative runtime contra
 
 Python call: `client.rpc.source.set_enum_value(...)`.
 
-**Parameters.** `SetEnumValueRequest`: `symbolId`, signed 64-bit enum `value` encoded as a decimal string.
+**Parameters.** `SetEnumValueRequest`: `symbolId`, signed 64-bit enum `value` encoded as a decimal string, and `ownerTypeId` from `source/resolveSymbol`.
 
-**Result and behavior.** `MutationResponse`.
+**Result and behavior.** `MutationResponse`. Loads and validates only the selected enum descriptor, commits its mutation, and queues its exact owner header. Work is O(log N + selected enum members); publication does not block the RPC.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -978,9 +978,9 @@ See [`API.md` method details](../../API.md) for the authoritative runtime contra
 
 Python call: `client.rpc.source.set_bit_field_size(...)`.
 
-**Parameters.** `SetBitFieldSizeRequest`: `symbolId`, positive integer `bitSize`.
+**Parameters.** `SetBitFieldSizeRequest`: `symbolId`, positive integer `bitSize`, and `ownerTypeId` from `source/resolveSymbol`.
 
-**Result and behavior.** `MutationResponse`. Updates an existing structure bit-field, rejecting ordinary fields, widths that exceed the field's integer storage, and invalid overlapping layouts.
+**Result and behavior.** `MutationResponse`. Loads only the selected structure, rejecting ordinary fields, widths that exceed the field's integer storage, and invalid overlapping layouts; commits the descriptor and queues its exact owner header. Work is O(log N + selected structure fields); publication does not block the RPC.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -1050,7 +1050,7 @@ Python call: `client.rpc.type.update(...)`.
 
 **Parameters.** `TypeUpdateRequest`: required `typeId`; optional `expectedRevision` and editable type fields from `TypeCreateRequest`, including field bit ranges.
 
-**Result and behavior.** `TypeMutationResponse`. `expectedRevision` enables optimistic concurrency. Physical file ownership is managed independently through `source/entity/location/set`, so changing a type descriptor never creates a special file binding.
+**Result and behavior.** `TypeMutationResponse`. `expectedRevision` enables optimistic concurrency. Physical file ownership is managed independently through `source/entity/location/set`. Updating an assigned type queues its exact declaration header and returns before materialization; the worker sends the source-change notification after publication. The write cost is the selected descriptor plus bounded dependency invalidation and one file seed, independent of unrelated project types or files.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -1060,7 +1060,7 @@ Python call: `client.rpc.type.delete(...)`.
 
 **Parameters.** `TypeDeleteRequest`: `typeId`; optional `expectedRevision`, `dependencyPolicy` (`reject` or `replace-with-undefined`).
 
-**Result and behavior.** `TypeMutationResponse`; dependent types/functions and generic source-file changes are reported. The type's current declaration membership is removed from its owning file, and affected function work is queued.
+**Result and behavior.** `TypeMutationResponse`; type dependents are checked with one reverse-index page instead of enumerating the full type catalog. The type's current declaration membership is removed from its owning file, and affected function work is queued.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -1068,9 +1068,9 @@ See [`API.md` method details](../../API.md) for the authoritative runtime contra
 
 Python call: `client.rpc.type.impact(...)`.
 
-**Parameters.** `TypeImpactRequest`: `typeId`; optional `expectedRevision` and proposed `change: TypeUpdateRequest`.
+**Parameters.** `TypeImpactRequest`: `typeId`; optional `expectedRevision`, proposed `change: TypeUpdateRequest`, `limit` (default 200, maximum 1,000), `typeCursor`, and `functionCursor`.
 
-**Result and behavior.** `TypeImpact`: affected type/function/file IDs, generated paths, and typed references without applying the proposed change.
+**Result and behavior.**
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
@@ -1121,6 +1121,216 @@ Python call: `client.rpc.source.dependents(...)`.
 **Parameters.** `{ entityKind, entityId?
 
 **Result and behavior.** entityName?, facet?, afterSourceFile?, limit? }`; provide exactly one of `entityId` or `entityName` for semantic entities, using the same name-resolution rules as `function/dependents`. `includeFile` requires `entityId` with an exact project-relative source path. `afterSourceFile` is `{ fileId }` from the preceding response; `limit` defaults to 100 and is bounded to 500. | `{ entityKind, entityId, sourceFiles, nextCursor, pendingSourceFiles, incompleteSourceFiles }`. For semantic entities, `entityId` is the canonical stable dependency identity resolved by the backend. Each source file contains its generic file record identity and current project-relative path. Semantic lookups query the source-file entity reverse index; `includeFile` resolves generic file IDs at the path through `source_file_state_path_lookup` and queries direct include edges in one bounded set-oriented lookup. The file page then uses one set-oriented snapshot query for at most 500 returned identities, with no per-file RPC or query. Cost grows with the requested page and path-owner count, not with unrelated project files. `pendingSourceFiles` and `incompleteSourceFiles` summarize publication state so the UI can show that indexed source coverage is still settling.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programAnalysis/build`
+
+Python call: `client.rpc.program_analysis.build(...)`.
+
+**Parameters.** `{ products? }`; `products` is a nonempty unique subset of `global_dfg` and `program_semantic_model`, omitted to request Global DFG only. Requesting PSM automatically includes its DFG prerequisite.
+
+**Result and behavior.** Admits or coalesces the durable program-analysis task and returns `{ taskId, coalesced, newRun, products }` with the effective product set. Building and publication run asynchronously; use `programAnalysis/status` and task queue controls for progress and lifecycle.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programAnalysis/status`
+
+Python call: `client.rpc.program_analysis.status(...)`.
+
+**Parameters.** `{}`
+
+**Result and behavior.** O(1) active DFG/PSM generation summaries, bundle identity, current/stale freshness and the durable build attempt (`state`, `taskId`, phase, progress, pause state and last error). It does not enumerate functions or hydrate graph/model contents.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programAnalysis/dfg/functions`
+
+Python call: `client.rpc.program_analysis.dfg_functions(...)`.
+
+**Parameters.** `{ generationId, afterFunctionKey?, pageSize?, readerPin? }`; page size defaults to 64 and is bounded to 128.
+
+**Result and behavior.** A keyset page of generation membership rows with built/external/unavailable state and graph/body revisions. `nextFunctionKey` is exclusive for the next request.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programAnalysis/dfg/functionForId`
+
+Python call: `client.rpc.program_analysis.dfg_function_for_id(...)`.
+
+**Parameters.** `{ generationId, functionId }`
+
+**Result and behavior.** Exact project function metadata and its stable membership key in the active fresh generation. The function identity lookup and generation membership are indexed point reads; no membership scan is performed.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programAnalysis/dfg/functionSummary`
+
+Python call: `client.rpc.program_analysis.dfg_function_summary(...)`.
+
+**Parameters.** `{ generationId, functionKey }`
+
+**Result and behavior.** Exact graph identity/revision and bounded renderer counts/completeness flags. The generation must be the active fresh generation.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programAnalysis/dfg/functionPage`
+
+Python call: `client.rpc.program_analysis.dfg_function_page(...)`.
+
+**Parameters.** `{ generationId, functionKey, section, offset?, pageSize?, readerPin? }`; page size defaults to 64 and is bounded to 128. Sections are `blocks`, `cfgEdges`, `operations`, `values`, `memoryAccesses`, and `callBoundaries`.
+
+**Result and behavior.** A stable-offset page of one immutable local graph section with total count, graph revision, and `nextOffset` when more rows remain, capped to 1 MiB serialized JSON. Each row retains local IDs and explicit adjacency/operand references; storage ranges and addresses use structured values. The runtime verifies the active generation, source revision, and function membership, then reads the overlapping 64-row ObjectStore page objects through the SQLite section directory; it does not lease or restore the whole graph body for this endpoint. Stored objects are capped at 8 MiB and their checksum/integrity is verified by ObjectStore. A generation built before durable section pages were introduced must be rebuilt if its page directory is absent; the endpoint does not fall back to whole-body serialization. Invalid section paging arguments return `-32602`; stale generation, missing page, and corrupt object errors remain server-side product errors.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programAnalysis/dfg/valueFlowPage`
+
+Python call: `client.rpc.program_analysis.dfg_value_flow_page(...)`.
+
+**Parameters.** `{ generationId, functionKey, valueId, direction?, ranges?, limit?, workItems? }` to start, or `{ generationId, functionKey, cursor, direction?, limit?, workItems? }` to continue. Direction is `forward` or `backward`; limits are capped at 256 returned rows, 512 expanded work items, and 1 MiB serialized JSON per request.
+
+**Result and behavior.** One page of canonical nodes, transparent source-to-destination value-flow transitions, half-open bit-range mappings, operation witnesses, guards, call chains and structured frontiers. `nextCursor` is process-local service state wrapped with generation/root identity and a durable reader pin for its exact published DFG/PSM bundle; pass it back unchanged. The pin lease lasts five minutes and is renewed on each continuation. Exact copies, computed influence and unresolved relations remain separately labeled. Traversal is delegated to the existing Global DFG `value_flow_page` implementation. On a new cursorless request, runtime uses the generation-local indexed entry-address catalog and the pinned bundle's PSM dispatch index to restore direct and resolved indirect callees up to 128 graphs, 256 unique target-entry lookups, 4096 call boundaries, and depth 8 before pinning the traversal snapshot; cursor continuations do not repeat this expansion. If one of those bounds is reached, runtime passes a `call_target_expansion_limit` query-preparation reason into Global DFG; every cursor page is marked incomplete and carries a structured frontier for that omitted call-graph coverage. A process restart or bounded-cache eviction expires the process-local cursor; its durable reader pin is released explicitly, on terminal continuation, or after its lease expires.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programAnalysis/dfg/valueFlowReleaseCursor`
+
+Python call: `client.rpc.program_analysis.dfg_value_flow_release_cursor(...)`.
+
+**Parameters.** `{ cursor }`, using the exact cursor returned by `valueFlowPage`.
+
+**Result and behavior.** Idempotently discards the cursor's retained service-local worklist/result buffer and releases the durable reader pin for the exact bundle. The response reports `releasedOrAlreadyExpired`; process restart and bounded-cache eviction still expire continuations, while an abandoned pin becomes reclaimable after its five-minute lease. This endpoint does not change persisted analysis products.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programSemantics/functionGroups`
+
+Python call: `client.rpc.program_semantics.function_groups(...)`.
+
+**Parameters.** `{ psmGenerationId, functionKey, afterGroupId?, limit?, readerPin? }`; limit defaults to 64 and is bounded to 128.
+
+**Result and behavior.** A keyset page of semantic object-group summaries contributed by one function. Reads the normalized SQLite PSM index under the immutable generation key; it does not deserialize the whole snapshot. Group rows include root/field counts, related groups, incompleteness, stack ambiguity, layout shape, and abstract region.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programSemantics/nodeViews`
+
+Python call: `client.rpc.program_semantics.node_views(...)`.
+
+**Parameters.** `{ psmGenerationId, functionKey, nodeKind, localId, afterGroupId?, limit?, readerPin? }`; `nodeKind` is `value`, `operation`, `global_memory`, or `implicit_entry_port`; `localId` is either a nonnegative JavaScript-safe integer or a canonical decimal uint64 string, required for IDs above `2^53-1`; `afterGroupId` is an exclusive unsigned-32-bit keyset cursor; `limit` defaults to 64 and is bounded to 128.
+
+**Result and behavior.** Finds semantic object groups where this exact full-width local DFG identity is a group root or a directly observed field operation/content endpoint. The response echoes `localId` as a JSON number when exact in JavaScript and otherwise as its canonical decimal string. The normalized posting table stores the exact uint64 identity as decimal text in `(psmGenerationId,functionKey,nodeKind,localId,groupId)`; equality lookup remains a composite primary-key seek and group continuation is keyset bounded. Other response and publication semantics are unchanged: the endpoint does not deserialize the PSM snapshot, and a generation without sealed node-view postings returns rebuild-required.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programSemantics/group`
+
+Python call: `client.rpc.program_semantics.group(...)`.
+
+**Parameters.** `{ psmGenerationId, groupId, afterFunctionKey?, limit?, readerPin? }`; limit defaults to 32 and is bounded to 32.
+
+**Result and behavior.** One persisted group summary plus a keyset page of contributing function identities and per-function root counts. The header is read by `(generation, group)` primary key; contributors use the covering `(generation, group, function)` index. It does not deserialize the PSM snapshot or enumerate unrelated groups/functions. A 32-row cap keeps the response under 1 MiB even when function keys approach their maximum stored size.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programSemantics/context`
+
+Python call: `client.rpc.program_semantics.context(...)`.
+
+**Parameters.** `{ psmGenerationId, contextId }`.
+
+**Result and behavior.** One deduplicated context record containing caller alternatives, conjunctive context references, stable operand anchors, typed branch predicates, bit widths/masks, and route-specific AND/OR guards. The lookup uses `(generation, context)` primary key and is available only after both the context projection and PSM query index are sealed. Contexts are projected once from the model during publication; the request never loads the PSM snapshot. The response is capped at 1 MiB.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programSemantics/frontiers`
+
+Python call: `client.rpc.program_semantics.frontiers(...)`.
+
+**Parameters.** `{ psmGenerationId, functionKey?, groupId?, reason?, afterFrontierIndex?, limit?, readerPin? }`; choose at most one selector.
+
+**Result and behavior.** Keyset page of unresolved PSM prerequisites with reason, explanation, stable occurrence anchor, optional object group/context and exact bit interval. Uses the generation primary key or one of the `(generation,function,frontier)`, `(generation,group,frontier)`, `(generation,reason,frontier)` indexes; `limit` is 1–128 and the response is capped at 1 MiB. The query reads only the selected PSM generation and returns the continuation index when more matching rows remain.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programSemantics/groupFields`
+
+Python call: `client.rpc.program_semantics.group_fields(...)`.
+
+**Parameters.** `{ psmGenerationId, groupId, afterFieldIndex?, limit?, readerPin? }`; limit defaults to 64 and is bounded to 128.
+
+**Result and behavior.** A keyset page of byte/bit field observations for one semantic object group, including packed-bit source/destination mappings, array stride terms, guards, evidence strength, context ID, and stable Global DFG operation/content anchors. Responses are capped at 1 MiB.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programSemantics/fieldEvidence`
+
+Python call: `client.rpc.program_semantics.field_evidence(...)`.
+
+**Parameters.** `{ psmGenerationId, anchorKind, stableAnchor, cursor?, limit?, readerPin? }`; `anchorKind` is `operation` or `content`; `cursor` is `{ groupId, fieldIndex }`; limit defaults to 64 and is bounded to 128.
+
+**Result and behavior.** Reverse lookup from one stable Low P-code operation or value anchor to every matching field observation, without requiring a group ID. Results are ordered by `(groupId, fieldIndex)` and use a dedicated generation/anchor composite index for each anchor kind. The response preserves byte/bit ranges, guards, evidence strength, contexts, and both provenance anchors; `nextCursor` carries the composite continuation key. Responses are capped at 1 MiB.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programSemantics/groupRelations`
+
+Python call: `client.rpc.program_semantics.group_relations(...)`.
+
+**Parameters.** `{ psmGenerationId, groupId, afterRelatedGroupId?, limit?, readerPin? }`; limit defaults to 64 and is bounded to 128.
+
+**Result and behavior.** A keyset page of outgoing semantic object-group relation targets. The normalized SQLite index stores each directed edge once; callers can follow a target by requesting its own group page. Responses are capped at 1 MiB.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programSemantics/relations`
+
+Python call: `client.rpc.program_semantics.relations(...)`.
+
+**Parameters.** `{ psmGenerationId, functionKey, nodeKind, localId, direction, relationKind?, afterCursor?, limit?, readerPin? }`; `localId` follows the exact safe-integer/decimal-uint64 rule used by `nodeViews`; direction is `incoming` or `outgoing`, relationKind is a supported semantic relation name, and limit defaults to 8 with a maximum of 16.
+
+**Result and behavior.** Reads typed relations adjacent to one exact function-local DFG node. Rows retain full-width source/destination identities, stable anchors, exact bit ranges, boundary/context, certainty, guard, transformation and a proof-item count. SQLite stores endpoint local IDs as decimal text and seeks the composite `(generation,function,nodeKind,localId,relationKind,relationIndex)` source/destination indexes by exact equality. Large endpoint local IDs and proof occurrence local IDs cross JSON as canonical decimal strings; safe ones remain numbers. `afterCursor` carries `{ relationKind, relationIndex }`. Publication remains generation-pinned and sealed; responses are capped at 1 MiB.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programSemantics/proofs`
+
+Python call: `client.rpc.program_semantics.proofs(...)`.
+
+**Parameters.** `{ psmGenerationId, relationIndex, afterProofIndex?, limit?, readerPin? }`; the proof cursor is the last returned zero-based `proofIndex`; `limit` defaults to 8 and is bounded to 16.
+
+**Result and behavior.** Reads one keyset page of proof-DAG items for exactly one semantic relation, including support occurrences, rule/composition headers, provenance and premises. The query seeks by `(generation,relationIndex,proofIndex)` and never materializes neighboring relations. Proof items are stored separately from compact relation rows; each item is capped at 8 KiB and a response at 1 MiB. Missing relation identities return an empty page, while an unsealed generation is not readable.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programSemantics/explain`
+
+Python call: `client.rpc.program_semantics.explain(...)`.
+
+**Parameters.** `{ psmGenerationId, relationIndex, afterProofIndex?, limit?, readerPin? }`; limit defaults to 8 and is bounded to 16.
+
+**Result and behavior.** Reads one indexed relation claim and one keyset page of its proof DAG in a single catalog operation. Each proof item has an explicit parent reference to the relation or a relation-local support bundle, so clients can render the AND/OR structure without guessing links from item order. `nextCursor` continues the proof stream; this is a bounded single-relation explanation and does not recursively expand arbitrary related claims. The relation row uses `(generation,relationIndex)` and proof rows use `(generation,relationIndex,proofIndex)`; only the requested claim and at most 16 proof items are read. Large local IDs preserve the canonical decimal uint64 wire representation; responses are capped at 1 MiB. Missing relation identities return `relation: null` with an empty proof page; an unsealed generation is not readable.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programSemantics/dispatch`
+
+Python call: `client.rpc.program_semantics.dispatch(...)`.
+
+**Parameters.** `{ psmGenerationId, functionKey, callsiteAnchor?
+
+**Result and behavior.** afterCallsiteAnchor?, limit?, readerPin? }`; choose at most one selector; limit defaults to 32 and is bounded to 128. | Reads one function-scoped keyset page of CALLIND target facts with candidate functions/entries, image reads, relocation resolution, value-flow witnesses and explicit residual uncertainty. Address-space offsets preserve uint64 exactly: safe values are JSON numbers and larger offsets are decimal strings. The `(generation,function,callsite)` primary key supports exact lookup and continuation. Facts are projected during PSM publication, hidden until the generation seals, and returned without decoding the PSM snapshot; response cap is 1 MiB.
+
+See [`API.md` method details](../../API.md) for the authoritative runtime contract.
+
+## `programSemantics/tags`
+
+Python call: `client.rpc.program_semantics.tags(...)`.
+
+**Parameters.** `{ psmGenerationId, tag?, afterAssignmentIndex?, limit?, readerPin? }`; `tag` is an exact optional filter, `afterAssignmentIndex` is a safe integer or canonical uint64 decimal string, and `limit` defaults to 64 (maximum 128).
+
+**Result and behavior.** Reads persisted semantic-tag assignments that belong to the immutable PSM snapshot, returning tag, semantic domain, context, and MUST/MAY/HYPOTHESIS/UNKNOWN strength. This is not a user-seeded `TagOverlay`: responses state `source: "psm_generation"` and `overlayId: null`. Rows are projected during PSM publication and read from `(generation, assignment)` or the `(generation, tag, assignment)` index after sealing. The keyset cursor is exact uint64 and the response cap is 1 MiB.
 
 See [`API.md` method details](../../API.md) for the authoritative runtime contract.
 
