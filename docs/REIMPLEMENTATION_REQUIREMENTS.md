@@ -35,26 +35,26 @@ When evidence conflicts, prefer the later explicit product decision over an earl
 
 ## Contents
 
-1. Product mission and principles
-2. Canonical program model and durable project state
-3. Input, project lifecycle and Ghidra migration
-4. Disassembly, IR, and reference semantics
-5. Analysis, function discovery and recognition
-6. Decompilation and semantic fidelity
-7. Types, symbols, namespaces and semantic editing
-8. Recovered-source model, ownership and publication
-9. C++ source correctness and executable construction
-10. MASM and binary reconstruction
-11. Editor experience and semantic navigation
-12. Durable background work and incremental refresh
-13. Debugger and execution observation
-14. Recording and trace statistics
-15. Isolated function snapshots, tests and emulation
-16. Editable source and native runtime validation
-17. API, automation and observability
-18. Performance, resource bounds and reliability
-19. Verification and port completion
-20. Decisions not to carry forward, open scope and traceability
+1. [Product mission and principles](#1-product-mission-and-principles)
+2. [Canonical program model and durable project state](#2-canonical-program-model-and-durable-project-state)
+3. [Input, project lifecycle and Ghidra migration](#3-input-project-lifecycle-and-ghidra-migration)
+4. [Disassembly, IR, and reference semantics](#4-disassembly-ir-and-reference-semantics)
+5. [Analysis, function discovery and recognition](#5-analysis-function-discovery-and-recognition)
+6. [Decompilation and semantic fidelity](#6-decompilation-and-semantic-fidelity)
+7. [Types, symbols, namespaces and semantic editing](#7-types-symbols-namespaces-and-semantic-editing)
+8. [Recovered-source model, ownership and publication](#8-recovered-source-model-ownership-and-publication)
+9. [C++ source correctness and executable construction](#9-c-source-correctness-and-executable-construction)
+10. [MASM and binary reconstruction](#10-masm-and-binary-reconstruction)
+11. [Editor experience and semantic navigation](#11-editor-experience-and-semantic-navigation)
+12. [Durable background work and incremental refresh](#12-durable-background-work-and-incremental-refresh)
+13. [Debugger and execution observation](#13-debugger-and-execution-observation)
+14. [Recording and trace statistics](#14-recording-and-trace-statistics)
+15. [Isolated function snapshots, tests and emulation](#15-isolated-function-snapshots-tests-and-emulation)
+16. [Editable source and native runtime validation](#16-editable-source-and-native-runtime-validation)
+17. [API, automation and observability](#17-api-automation-and-observability)
+18. [Performance, resource bounds and reliability](#18-performance-resource-bounds-and-reliability)
+19. [Verification and port completion](#19-verification-and-port-completion)
+20. [Decisions not to carry forward, open scope and traceability](#20-decisions-not-to-carry-forward-open-scope-and-traceability)
 
 ## 1. Product mission and principles
 
@@ -67,6 +67,21 @@ ReCode exists to reverse engineer a program into readable source that can eventu
 The user must be able to work incrementally: start with incomplete analysis; improve one function, type or global; use the new knowledge in other functions; inspect its original machine implementation; and validate it without first reconstructing the entire executable. A whole-program reconstruction may remain incomplete, but incompleteness must be explicit.
 
 **Acceptance:** using a representative Windows x64 fixture, an analyst opens/imports the binary, finds a function, corrects a signature and type, inspects affected callers, opens generated files with normal editor navigation, builds the selected recovered output and compares execution. The workflow survives close/reopen.
+
+```mermaid
+flowchart LR
+    Input["PE or saved GZF"] --> Model["Durable analyzed project"]
+    Model --> Study["Listing, search, CFG and SSA"]
+    Study --> Edit["Analyst semantic edits"]
+    Edit --> Model
+    Model --> Lift["Function artifacts and managed source"]
+    Lift --> Build["Selected C++ or MASM build"]
+    Model --> Debug["Live or recorded execution"]
+    Debug --> Tests["Function snapshots and replay"]
+    Build --> Compare["Behavioral validation"]
+    Tests --> Compare
+    Compare -. "new evidence and corrections" .-> Edit
+```
 
 ### RC-VIS-02 — Own the product architecture, use Ghidra as a technical foundation (MUST)
 
@@ -638,7 +653,7 @@ Follow the project's performance investigation discipline: reproduce the actual 
 
 ## 19. Verification and port completion
 
-**Historical evidence:** [history L58–60](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L58-L60); [history L70–77](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L70-L77); [history L102–111](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L102-L111); [history L145–151](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L145-L151); [history L169–169](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L169-L169); [history L220–222](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L220-L222); [history L273–285](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L273-L285); [history L363–366](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L363-L366); [history L387–396](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L387-L396); [history L425–427](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L425-L427); [history L457–465](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L457-L465); [history L529–539](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L529-L539); [history L657–701](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L657-L701); [history L737–742](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L737-L742); [history L797–798](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L797-L798); [history L1062–1068](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L1062-L1068); [history L1170–1175](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L1170-L1175); [history L1250–1253](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L1250-L1253); [history L1325–1338](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L1325-L1338); [history L1359–1368](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L1359-L1368); [RPC Backend Integration Execution Report](../tasks/2026-09-22_13-21-55_rpc-backend-integration.md); [Task Execution Report: Repeatable Analysis Implementation](../tasks/2026-11-27_22-52-26_repeatable-analysis-implementation.md); [Compilable Decompiler Integration](../tasks/2026-12-07_03-06-52_compilable-decompiler-integration.md); [Revalidate Latest Compiler Fixes](../tasks/2026-12-08_00-06-20_revalidate-latest-compiler-fixes.md).
+**Historical evidence:** [history L58–60](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L58-L60); [history L70–77](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L70-L77); [history L102–111](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L102-L111); [history L145–151](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L145-L151); [history L169–169](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L169-L169); [history L220–222](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L220-L222); [history L273–285](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L273-L285); [history L363–366](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L363-L366); [history L387–396](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L387-L396); [history L425–427](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L425-L427); [history L457–465](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L457-L465); [history L529–539](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L529-L539); [history L657–701](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L657-L701); [history L737–742](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L737-L742); [history L797–798](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L797-L798); [history L1062–1068](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L1062-L1068); [history L1170–1175](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L1170-L1175); [history L1250–1253](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L1250-L1253); [history L1325–1338](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L1325-L1338); [history L1359–1368](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L1359-L1368); [RPC Backend Integration Execution Report](../tasks/2026-09-22_13-21-55_rpc-backend-integration.md); [Task Execution Report: Repeatable Analysis Implementation](../tasks/2026-11-27_22-52-26_repeatable-analysis-implementation.md); [Compilable Decompiler Integration](../tasks/2026-12-07_03-06-52_compilable-decompiler-integration.md); [Revalidate Latest Compiler Fixes (history summary)](https://github.com/Fleynaro/binary-recode/blob/0cd373f1726513cc72db9b428c5189c7bd1c13a6/PROJECT_DEVELOPMENT_HISTORY.md#L1366).
 
 ### RC-QA-01 — Test contracts, algorithms and real cross-layer behavior (MUST)
 
@@ -661,6 +676,21 @@ Use stable English Markdown/JSON golden reports, explicit verify versus delibera
 Validate generated headers and translation units individually and the selected complete manifest as a linked executable or applicable library. Test MASM-only assembly/link, mixed builds, and native execution with appropriate fixture inputs. Report diagnostics and selected artifact set precisely. Use isolated snapshots to compare expected inputs, outputs, side effects and call behavior; use live/trace comparisons for integration behavior. No generated fixture patches, fabricated stubs or skipped functions may be hidden in a passing result. Compileability, editor navigation, linkability, isolated test equivalence and whole-program runtime equivalence are distinct claims.
 
 **Acceptance:** a build record names all selected files, compile and link outcomes, unresolved symbol/ABI diagnostics and actual run results. A compiler pass with unresolved links remains a failed link gate; an assembly-only successful fixture does not prove arbitrary recovered C++ is equivalent.
+
+```mermaid
+flowchart TD
+    Model["Pinned canonical model"] --> C["Compile selected headers and TUs"]
+    Model --> M["Assemble selected MASM"]
+    C --> L["Link the manifest-selected executable"]
+    M --> L
+    L --> R["Execute and compare observable behavior"]
+    Trace["Recorded invocation"] --> Snap["Schema and snapshot"]
+    Snap --> Native["Native editable-function test"]
+    Snap --> VM["P-code VM comparison"]
+    Native --> Evidence["Scoped conformance evidence"]
+    VM --> Evidence
+    R --> Evidence
+```
 
 ### RC-QA-04 — Reimplementation delivery and evidence discipline (MUST)
 
